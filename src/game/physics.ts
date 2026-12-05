@@ -64,6 +64,7 @@ export class FirstPersonController {
   private coyoteTimer = 0;
   private jumpBufferTimer = 0;
   private jumpCutApplied = false;
+  private microStunTimer = 0;
 
   public setSpawnPoint(point: THREE.Vector3): void {
     this.spawnPoint.copy(point);
@@ -84,8 +85,14 @@ export class FirstPersonController {
     this.coyoteTimer = 0;
     this.jumpBufferTimer = 0;
     this.jumpCutApplied = false;
+    this.microStunTimer = 0;
     this.landingImpulse = 0;
     this.walkCycle = 0;
+  }
+
+  public triggerMicroStun(duration = 0.28): void {
+    this.microStunTimer = Math.max(this.microStunTimer, duration);
+    this.landingImpulse = Math.max(this.landingImpulse, 0.08);
   }
 
   public getTargetEyeHeight(): number {
@@ -178,6 +185,10 @@ export class FirstPersonController {
       this.subStep(subDt, input, map, events);
     }
 
+    if (this.microStunTimer > 0) {
+      this.microStunTimer = Math.max(0, this.microStunTimer - dt);
+    }
+
     const horizSpeed = Math.hypot(this.vx, this.vz);
     if (this.grounded && horizSpeed > 0.5) {
       const rate = this.sprinting ? 2.55 : this.crouching ? 1.65 : 2.15;
@@ -237,11 +248,12 @@ export class FirstPersonController {
       wishZ /= wishLen;
     }
 
-    const moveSpeed = this.crouching
+    const baseMoveSpeed = this.crouching
       ? FirstPersonController.CROUCH_SPEED
       : this.sprinting
         ? FirstPersonController.SPRINT_SPEED
         : FirstPersonController.WALK_SPEED;
+    const moveSpeed = this.microStunTimer > 0 ? baseMoveSpeed * 0.35 : baseMoveSpeed;
     const targetVx = wishLen > 0 ? wishX * moveSpeed : 0;
     const targetVz = wishLen > 0 ? wishZ * moveSpeed : 0;
 

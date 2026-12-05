@@ -14,6 +14,12 @@ import watergunEquipUrl from './song/watergun/Équipement du watergun.mp4?url';
 import watergunReloadUrl from './song/watergun/Un rechargement pistolet à haut.mp4?url';
 import watergunShootUrl from './song/watergun/tire.mp4?url';
 
+const musicModules = import.meta.glob('./song/music/*.{mp4,mp3,wav,ogg,m4a,webm}', {
+  eager: true,
+  query: '?url',
+  import: 'default',
+}) as Record<string, string>;
+
 export type MovementAudioMode = 'idle' | 'walk' | 'sprint' | 'crouch';
 
 export const DEFAULT_AUDIO_VOLUMES: AudioVolumes = {
@@ -30,6 +36,8 @@ export const DEFAULT_AUDIO_VOLUMES: AudioVolumes = {
  */
 export class SoundEngine {
   private ambientAudio: HTMLAudioElement | null = null;
+  private musicTracks: HTMLAudioElement[] = [];
+  private currentMusic: HTMLAudioElement | null = null;
   private walkAudio: HTMLAudioElement | null = null;
   private sprintAudio: HTMLAudioElement | null = null;
   private crouchAudio: HTMLAudioElement | null = null;
@@ -47,11 +55,21 @@ export class SoundEngine {
   private lastLandIndex = -1;
   private unlocked = false;
   private ambientDesired = false;
+  private disposed = false;
   private currentMode: MovementAudioMode = 'idle';
 
   constructor() {
     if (typeof window !== 'undefined') {
       this.ambientAudio = this.createTrack(familyDinnerUrl, true, this.volumes.ambiance);
+      const musicUrls = Object.values(musicModules);
+      this.musicTracks = musicUrls.map((url) => {
+        const track = this.createTrack(url, false, this.volumes.musique);
+        track.addEventListener('ended', () => {
+          if (this.disposed || !this.ambientDesired || this.currentMusic !== track) return;
+          this.startRandomMusic();
+        });
+        return track;
+      });
       this.walkAudio = this.createTrack(marcheUrl, true, this.volumes.mouvements);
       this.sprintAudio = this.createTrack(courirUrl, true, this.volumes.mouvements);
       this.crouchAudio = this.createTrack(accroupieUrl, true, this.volumes.mouvements);
@@ -80,6 +98,9 @@ export class SoundEngine {
   public setVolumes(next: AudioVolumes): void {
     this.volumes = { ...next };
     this.applyTrackVolume(this.ambientAudio, this.volumes.ambiance);
+    for (const el of this.musicTracks) {
+      this.applyTrackVolume(el, this.volumes.musique);
+    }
     this.applyTrackVolume(this.walkAudio, this.volumes.mouvements);
     this.applyTrackVolume(this.sprintAudio, this.volumes.mouvements);
     this.applyTrackVolume(this.crouchAudio, this.volumes.mouvements);
@@ -104,12 +125,29 @@ export class SoundEngine {
     }
   }
 
+  private startRandomMusic(): void {
+    if (this.disposed || !this.ambientDesired || this.musicTracks.length === 0) return;
+    const idx = Math.floor(Math.random() * this.musicTracks.length);
+    const next = this.musicTracks[idx];
+    if (this.currentMusic && this.currentMusic !== next) {
+      this.currentMusic.pause();
+      this.currentMusic.currentTime = 0;
+    }
+    this.currentMusic = next;
+    next.currentTime = 0;
+    next.volume = this.baseVolumes.get(next) ?? this.volumes.musique;
+    const p = next.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => {
+        // Will start on first user gesture via unlock()
+      });
+    }
+  }
+
   public setAmbientPlaying(active: boolean): void {
     this.ambientDesired = active;
-    if (!this.ambientAudio) return;
-
     if (active) {
-      if (this.ambientAudio.paused) {
+      if (this.ambientAudio && this.ambientAudio.paused) {
         const p = this.ambientAudio.play();
         if (p && typeof p.catch === 'function') {
           p.catch(() => {
@@ -117,14 +155,27 @@ export class SoundEngine {
           });
         }
       }
+      if (!this.currentMusic) {
+        this.startRandomMusic();
+      } else if (this.currentMusic.paused) {
+        this.playTrack(this.currentMusic);
+      }
     } else {
       this.pauseTrack(this.ambientAudio);
+      this.pauseTrack(this.currentMusic);
     }
   }
 
   public unlock(): void {
-    if (this.ambientDesired && this.ambientAudio && this.ambientAudio.paused) {
-      this.playTrack(this.ambientAudio);
+    if (this.ambientDesired) {
+      if (this.ambientAudio && this.ambientAudio.paused) {
+        this.playTrack(this.ambientAudio);
+      }
+      if (!this.currentMusic) {
+        this.startRandomMusic();
+      } else if (this.currentMusic.paused) {
+        this.playTrack(this.currentMusic);
+      }
     }
 
     if (this.unlocked) return;
@@ -297,9 +348,11 @@ export class SoundEngine {
   }
 
   public dispose(): void {
+    this.disposed = true;
     this.stopAll();
     const all = [
       this.ambientAudio,
+      ...this.musicTracks,
       this.walkAudio,
       this.sprintAudio,
       this.crouchAudio,
@@ -317,6 +370,8 @@ export class SoundEngine {
       }
     }
     this.ambientAudio = null;
+    this.musicTracks = [];
+    this.currentMusic = null;
     this.walkAudio = null;
     this.sprintAudio = null;
     this.crouchAudio = null;

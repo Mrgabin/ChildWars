@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js';
+import type { PropProjectileHit, RandomPropManager } from './props';
 import type { LoadedMap } from './world';
 
 const SPLAT_PALETTE = [
@@ -40,6 +41,7 @@ const _e2 = new THREE.Vector3();
 const _triNormal = new THREE.Vector3();
 const _hitNormal = new THREE.Vector3();
 const _helper = new THREE.Object3D();
+const _invMatrix = new THREE.Matrix4();
 
 function createRandomSplatTexture(seed: number): THREE.CanvasTexture {
   const size = 256;
@@ -210,7 +212,7 @@ export class WaterSplatSystem {
     });
   }
 
-  public update(dt: number, map: LoadedMap): void {
+  public update(dt: number, map: LoadedMap, randomProps?: RandomPropManager | null): void {
     for (let i = this.pearls.length - 1; i >= 0; i--) {
       const p = this.pearls[i];
       p.age += dt;
@@ -227,6 +229,18 @@ export class WaterSplatSystem {
         const dir = _stepVec.clone().divideScalar(stepLen);
         _ray.set(p.pos, dir);
         const hit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
+        const mapDist = hit ? hit.distance : Infinity;
+
+        const propHit = randomProps
+          ? randomProps.raycastProjectile(p.pos, dir, stepLen + 0.03)
+          : null;
+
+        if (propHit && propHit.distance < mapDist && propHit.distance <= stepLen + 0.03) {
+          this.createPropConformalSplat(propHit, p.color);
+          propHit.prop.applyProjectileImpact(dir, 5.4);
+          this.removePearlAt(i);
+          continue;
+        }
 
         if (hit && hit.distance <= stepLen + 0.025) {
           if (hit.face) {
@@ -377,7 +391,65 @@ export class WaterSplatSystem {
     });
   }
 
-  public clear(): void {
+  private createPropConformalSplat(propHit: PropProjectileHit, color: number): void {
+    const prop = propHit.prop;
+    const hitPoint = propHit.point;
+    const hitNormal = propHit.normal;
+    const maxSplat = Math.max(0.14, prop.radius * 1.45);
+    const splatW = Math.min(maxSplat, (0.22 + Math.random() * 0.14) * this.splatScale);
+    const splatH = Math.min(maxSplat, (0.22 + Math.random() * 0.14) * this.splatScale);
+    const splatDepth = Math.min(0.14 * Math.max(1, this.splatScale), prop.radius * 1.1);
+    const size = new THREE.Vector3(splatW, splatH, splatDepth);
+
+    _helper.position.copy(hitPoint);
+    _lookTarget.copy(hitPoint).add(hitNormal);
+    _helper.lookAt(_lookTarget);
+    _helper.rotateZ(Math.random() * Math.PI * 2);
+
+    propHit.hitMesh.updateMatrixWorld(true);
+    const decalGeom = new DecalGeometry(propHit.hitMesh, hitPoint, _helper.rotation, size);
+    const posAttr = decalGeom.attributes.position;
+    if (!posAttr || posAttr.count === 0) {
+      decalGeom.dispose();
+      return;
+    }
+
+    // Offset slightly along world normal before converting into hitMesh's local space
+    for (let i = 0; i < posAttr.count; i++) {
+      posAttr.setXYZ(
+        i,
+        posAttr.getX(i) + hitNormal.x * 0.0025,
+        posAttr.getY(i) + hitNormal.y * 0.0025,
+        posAttr.getZ(i) + hitNormal.z * 0.0025,
+      );
+    }
+    _invMatrix.copy(propHit.hitMesh.matrixWorld).invert();
+    decalGeom.applyMatrix4(_invMatrix);
+    decalGeom.computeBoundingSphere();
+
+    const tex = this.splatTextures[Math.floor(Math.random() * this.splatTextures.length)];
+    const material = new THREE.MeshStandardMaterial({
+      color,
+      map: tex,
+      transparent: true,
+      alphaTest: 0.08,
+      depthWrite: false,
+      roughness: 0.16,
+      metalness: 0.04,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -4,
+      polygonOffsetUnits: -4,
+    });
+
+    const decalMesh = new THREE.Mesh(decalGeom, material);
+    decalMesh.renderOrder = 2;
+    decalMesh.raycast = () => {};
+    propHit.hitMesh.add(decalMesh);
+    prop.addAttachedDecal(decalMesh, decalGeom, material);
+  }
+
+  public clear(randomProps?: RandomPropManager | null): void {
     for (const p of this.pearls) {
       p.mesh.removeFromParent();
       p.material.dispose();
@@ -390,6 +462,8 @@ export class WaterSplatSystem {
       d.material.dispose();
     }
     this.decals = [];
+
+    randomProps?.clearAllDecals();
   }
 
   public dispose(): void {

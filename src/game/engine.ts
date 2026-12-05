@@ -3,7 +3,9 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { SoundEngine, type MovementAudioMode } from './audio';
 import { WaterGunProp } from './item';
 import { FirstPersonController, type StepEvent } from './physics';
+import { RandomPropManager } from './props';
 import { WaterSplatSystem } from './splats';
+import { ToothpickSystem } from './toothpicks';
 import {
   DEFAULT_GAME_SETTINGS,
   type AudioVolumes,
@@ -11,6 +13,7 @@ import {
   type GameSettings,
   type HeldPose,
   type HudState,
+  type WeaponKind,
 } from './types';
 import { loadGameMap, type LoadedMap } from './world';
 
@@ -28,8 +31,10 @@ export class GameEngine {
   private camera: THREE.PerspectiveCamera;
   private envRenderTarget: THREE.WebGLRenderTarget;
   private map: LoadedMap | null = null;
-  private waterGun: WaterGunProp | null = null;
+  private weapons: WaterGunProp[] = [];
+  private randomProps: RandomPropManager | null = null;
   private splats: WaterSplatSystem;
+  private toothpicks: ToothpickSystem | null = null;
   private controller = new FirstPersonController();
   private sound = new SoundEngine();
 
@@ -54,6 +59,7 @@ export class GameEngine {
   private lastPointerX = 0;
   private lastPointerY = 0;
   private pointerLocked = false;
+  private pendingPointerLock = false;
   private suppressNextUnlockPause = false;
   private calibratingGun = false;
   private settings: GameSettings = { ...DEFAULT_GAME_SETTINGS };
@@ -130,15 +136,54 @@ export class GameEngine {
       this.currentEyeHeight = this.controller.getTargetEyeHeight();
       this.updateCameraTransform(0.016, false);
 
-      this.waterGun = await WaterGunProp.load(
+      const avoidSpots: THREE.Vector3[] = [loadedMap.spawnPoint.clone()];
+      const waterGun = await WaterGunProp.load(
+        'watergun',
         this.scene,
         loadedMap,
         maxAniso,
         this.isSoftwareGl,
+        avoidSpots,
       );
       if (this.disposed) {
-        this.waterGun.dispose();
-        this.waterGun = null;
+        waterGun.dispose();
+        return;
+      }
+      this.weapons.push(waterGun);
+      avoidSpots.push(new THREE.Vector3(waterGun.x, waterGun.y, waterGun.z));
+
+      const woodGun = await WaterGunProp.load(
+        'woodgun',
+        this.scene,
+        loadedMap,
+        maxAniso,
+        this.isSoftwareGl,
+        avoidSpots,
+      );
+      if (this.disposed) {
+        woodGun.dispose();
+        return;
+      }
+      this.weapons.push(woodGun);
+      avoidSpots.push(new THREE.Vector3(woodGun.x, woodGun.y, woodGun.z));
+
+      this.toothpicks = await ToothpickSystem.load(this.scene, maxAniso, this.isSoftwareGl);
+      if (this.disposed) {
+        this.toothpicks.dispose();
+        this.toothpicks = null;
+        return;
+      }
+
+      this.randomProps = await RandomPropManager.loadAll(
+        this.scene,
+        loadedMap,
+        avoidSpots,
+        maxAniso,
+        this.isSoftwareGl,
+      );
+      if (this.disposed) {
+        this.randomProps.dispose();
+        this.randomProps = null;
         return;
       }
 
@@ -169,10 +214,26 @@ export class GameEngine {
     return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
   }
 
+  private getHeldWeapon(): WaterGunProp | null {
+    return this.weapons.find((w) => w.state === 'held') ?? null;
+  }
+
+  private getTargetedWeapon(): WaterGunProp | null {
+    return this.weapons.find((w) => w.canPickup()) ?? null;
+  }
+
   private emitState(force: boolean): void {
     const now = performance.now();
     if (!force && now - this.lastStateEmit < 100) return;
     this.lastStateEmit = now;
+
+    const heldWeapon = this.getHeldWeapon();
+    const targetedWeapon = this.getTargetedWeapon();
+    const heldProp = this.randomProps?.heldProp ?? null;
+    const pickupPromptLabel = targetedWeapon
+      ? targetedWeapon.promptLabel
+      : (this.randomProps?.targetedProp?.label ?? null);
+    const heldItemLabel = heldWeapon ? heldWeapon.label : (heldProp?.label ?? null);
 
     this.callbacks.onStateChange({
       pointerLocked: this.pointerLocked,
@@ -181,13 +242,18 @@ export class GameEngine {
       noclip: this.controller.noclip,
       crouching: this.controller.crouching,
       sprinting: this.controller.sprinting,
-      hasWaterGun: this.waterGun?.state === 'held',
-      canPickupWaterGun: Boolean(this.waterGun?.canPickup()),
-      calibratingGun: this.calibratingGun && this.waterGun?.state === 'held',
-      aimingGun: Boolean(this.waterGun?.state === 'held' && this.waterGun.aiming),
-      waterGunAmmo: this.waterGun?.ammo ?? WaterGunProp.MAX_AMMO,
-      waterGunMaxAmmo: WaterGunProp.MAX_AMMO,
-      reloadingWaterGun: Boolean(this.waterGun?.state === 'held' && this.waterGun.isReloading),
+      heldWeaponKind: heldWeapon?.kind ?? null,
+      heldItemLabel,
+      pickupPromptLabel,
+      calibratingGun: this.calibratingGun && Boolean(heldWeapon),
+      calibratingProp: this.calibratingGun && Boolean(heldProp),
+      heldPropId: heldProp?.id ?? null,
+      heldPropScale: heldProp?.scaleMultiplier ?? 1,
+      heldPropSizeMeters: heldProp ? heldProp.baseTargetSize * heldProp.scaleMultiplier : 0,
+      aimingGun: Boolean(heldWeapon && heldWeapon.aiming),
+      waterGunAmmo: heldWeapon?.ammo ?? WaterGunProp.MAX_AMMO,
+      waterGunMaxAmmo: heldWeapon?.maxAmmo ?? WaterGunProp.MAX_AMMO,
+      reloadingWaterGun: Boolean(heldWeapon && heldWeapon.isReloading),
       x: this.controller.x,
       y: this.controller.y,
       z: this.controller.z,
@@ -205,30 +271,41 @@ export class GameEngine {
   }
 
   public clearSplats(): void {
-    this.splats.clear();
+    this.splats.clear(this.randomProps);
+    this.toothpicks?.clear();
   }
 
-  public setHeldPose(pose: HeldPose): void {
-    this.waterGun?.setHeldPose(pose);
+  public setHeldPose(kind: WeaponKind, pose: HeldPose): void {
+    this.weapons.find((w) => w.kind === kind)?.setHeldPose(pose);
   }
 
-  public setAimPose(pose: HeldPose): void {
-    this.waterGun?.setAimPose(pose);
+  public setAimPose(kind: WeaponKind, pose: HeldPose): void {
+    this.weapons.find((w) => w.kind === kind)?.setAimPose(pose);
   }
 
   public setAimingGun(active: boolean): void {
-    if (!this.waterGun || this.waterGun.state !== 'held') return;
-    this.waterGun.setAiming(active);
+    const held = this.getHeldWeapon();
+    if (!held) return;
+    held.setAiming(active);
     this.emitState(true);
   }
 
+  public setHeldPropScale(scale: number): void {
+    if (this.randomProps?.setHeldScale(scale)) {
+      this.emitState(true);
+    }
+  }
+
   public setCalibratingGun(active: boolean): void {
-    const next = active && this.waterGun?.state === 'held';
+    const hasHeld = Boolean(this.getHeldWeapon()) || Boolean(this.randomProps?.heldProp);
+    const next = active && hasHeld;
     this.calibratingGun = next;
     if (next) {
+      this.pendingPointerLock = false;
       this.clearInputs();
       this.exitPointerLock();
     } else if (this.phase === 'playing') {
+      this.pendingPointerLock = true;
       this.requestPointerLock();
     }
     this.emitState(true);
@@ -241,11 +318,13 @@ export class GameEngine {
       this.sound.unlock();
       this.clock.getDelta();
       if (!this.calibratingGun) {
+        this.pendingPointerLock = true;
         this.requestPointerLock();
       }
     } else {
+      this.pendingPointerLock = false;
       this.clearInputs();
-      this.sound.stopAll();
+      this.sound.stopMovement();
       this.exitPointerLock();
     }
   }
@@ -256,8 +335,12 @@ export class GameEngine {
     this.yaw = 0;
     this.pitch = -0.04;
     this.calibratingGun = false;
-    this.splats.clear();
-    this.waterGun?.resetToGround(this.scene);
+    this.splats.clear(this.randomProps);
+    this.toothpicks?.clear();
+    for (const w of this.weapons) {
+      w.resetToGround(this.scene);
+    }
+    this.randomProps?.resetAll(this.scene);
     this.sound.stopMovement();
     this.emitState(true);
   }
@@ -306,8 +389,13 @@ export class GameEngine {
     this.ctrlDown = e.ctrlKey;
 
     if (e.code === 'Escape') {
+      e.preventDefault();
       this.callbacks.onRequestPause();
       return;
+    }
+
+    if (this.pendingPointerLock && !this.pointerLocked && !this.calibratingGun && !e.repeat) {
+      this.requestPointerLock();
     }
 
     // Prevent browser shortcuts (e.g. Ctrl+S, Ctrl+D, Ctrl+Z while crouching with Ctrl+ZQSD)
@@ -333,35 +421,53 @@ export class GameEngine {
       return;
     }
 
-    // Toggle held weapon calibration (G)
+    // Toggle held item calibration / size editor (G)
     if (e.code === 'KeyG' && !e.repeat) {
-      if (this.waterGun && this.waterGun.state === 'held') {
+      if (Boolean(this.getHeldWeapon()) || Boolean(this.randomProps?.heldProp)) {
         this.setCalibratingGun(!this.calibratingGun);
       }
       return;
     }
 
-    // Pickup watergun (E) / Drop watergun (F) / Reload watergun (R)
+    // Pickup utility gun or random prop (E) / Drop held item (F) / Reload weapon (R)
     if (e.code === 'KeyE' && !e.repeat) {
-      if (this.waterGun && this.waterGun.canPickup()) {
-        this.waterGun.pickup(this.camera);
-        this.sound.playWatergunEquip();
-        this.emitState(true);
+      const handsFree = !this.getHeldWeapon() && !this.randomProps?.heldProp;
+      if (handsFree) {
+        const targetedWeapon = this.getTargetedWeapon();
+        if (targetedWeapon) {
+          targetedWeapon.pickup(this.camera);
+          if (targetedWeapon.kind === 'watergun') {
+            this.sound.playWatergunEquip();
+          }
+          this.emitState(true);
+        } else if (this.randomProps?.pickupTargeted(this.camera)) {
+          this.emitState(true);
+        }
       }
       return;
     }
     if (e.code === 'KeyF' && !e.repeat) {
-      if (this.waterGun && this.waterGun.state === 'held') {
+      const heldWeapon = this.getHeldWeapon();
+      if (heldWeapon) {
         this.calibratingGun = false;
-        this.waterGun.drop(this.scene, this.camera, this.controller, this.yaw, this.pitch);
+        heldWeapon.drop(this.scene, this.camera, this.controller, this.yaw, this.pitch);
+        this.sound.playDrop();
+        this.emitState(true);
+      } else if (
+        this.randomProps?.dropHeld(this.scene, this.camera, this.controller, this.yaw, this.pitch)
+      ) {
+        this.calibratingGun = false;
         this.sound.playDrop();
         this.emitState(true);
       }
       return;
     }
     if (e.code === 'KeyR' && !e.repeat) {
-      if (this.waterGun && this.waterGun.startReload()) {
-        this.sound.playWatergunReload();
+      const heldWeapon = this.getHeldWeapon();
+      if (heldWeapon && heldWeapon.startReload()) {
+        if (heldWeapon.kind === 'watergun') {
+          this.sound.playWatergunReload();
+        }
         this.emitState(true);
       }
       return;
@@ -434,6 +540,7 @@ export class GameEngine {
 
     if (nowLocked) {
       this.suppressNextUnlockPause = false;
+      this.pendingPointerLock = false;
     } else if (unlockedFromGame) {
       if (this.suppressNextUnlockPause) {
         this.suppressNextUnlockPause = false;
@@ -448,34 +555,58 @@ export class GameEngine {
     e.preventDefault();
   };
 
-  private fireHeldWaterGun(): void {
-    if (!this.waterGun || this.waterGun.state !== 'held') return;
-    const res = this.waterGun.tryFire();
+  private fireHeldWeapon(): void {
+    const weapon = this.getHeldWeapon();
+    if (!weapon) return;
+    const res = weapon.tryFire();
     if (res === 'fired') {
       const aimOrigin = new THREE.Vector3();
       this.camera.getWorldPosition(aimOrigin);
       const aimDir = new THREE.Vector3(0, 0, -1).applyEuler(
         new THREE.Euler(this.pitch, this.yaw, 0, 'YXZ'),
       );
+      let bestDist = 40;
       let targetPoint = aimOrigin.clone().addScaledVector(aimDir, 40);
       if (this.map) {
         const aimRay = new THREE.Ray(aimOrigin, aimDir);
         const hit = this.map.bvh.raycastFirst(aimRay, THREE.DoubleSide);
-        if (hit && hit.distance > 0.35 && hit.distance < 40) {
+        if (hit && hit.distance > 0.35 && hit.distance < bestDist) {
+          bestDist = hit.distance;
           targetPoint = hit.point.clone();
         }
       }
+      const propHit = this.randomProps?.raycastProjectile(aimOrigin, aimDir, bestDist);
+      if (propHit && propHit.distance > 0.35 && propHit.distance < bestDist) {
+        targetPoint = propHit.point.clone();
+      }
       const muzzlePos = new THREE.Vector3();
-      this.waterGun.getMuzzleWorldPosition(muzzlePos);
+      weapon.getMuzzleWorldPosition(muzzlePos);
       const shotDir = targetPoint.sub(muzzlePos).normalize();
-      this.splats.spawnShot(muzzlePos, shotDir);
-      this.sound.playWatergunShoot();
+      if (weapon.kind === 'watergun') {
+        this.splats.spawnShot(muzzlePos, shotDir);
+        this.sound.playWatergunShoot();
+      } else {
+        this.toothpicks?.spawnShot(muzzlePos, shotDir);
+      }
     } else if (res === 'empty') {
-      if (this.waterGun.startReload()) {
+      if (weapon.startReload() && weapon.kind === 'watergun') {
         this.sound.playWatergunReload();
       }
     }
     this.emitState(true);
+  }
+
+  private performPrimaryHandAction(): void {
+    if (this.getHeldWeapon()) {
+      this.fireHeldWeapon();
+      return;
+    }
+    if (
+      this.randomProps?.throwHeld(this.scene, this.camera, this.controller, this.yaw, this.pitch)
+    ) {
+      this.calibratingGun = false;
+      this.emitState(true);
+    }
   }
 
   private onCanvasPointerDown = (e: PointerEvent): void => {
@@ -484,8 +615,9 @@ export class GameEngine {
 
     if (e.button === 2) {
       e.preventDefault();
-      if (this.waterGun && this.waterGun.state === 'held') {
-        this.waterGun.setAiming(!this.waterGun.aiming);
+      const weapon = this.getHeldWeapon();
+      if (weapon) {
+        weapon.setAiming(!weapon.aiming);
         this.emitState(true);
       }
       return;
@@ -494,7 +626,7 @@ export class GameEngine {
     if (this.calibratingGun || e.button !== 0) return;
 
     if (this.pointerLocked) {
-      this.fireHeldWaterGun();
+      this.performPrimaryHandAction();
       return;
     }
 
@@ -539,7 +671,7 @@ export class GameEngine {
     ) {
       const moved = Math.hypot(e.clientX - this.pointerDownX, e.clientY - this.pointerDownY);
       if (moved < 6) {
-        this.fireHeldWaterGun();
+        this.performPrimaryHandAction();
       }
     }
     this.isDraggingLook = false;
@@ -635,7 +767,33 @@ export class GameEngine {
     }
 
     if (this.phase === 'paused') {
-      this.sound.stopAll();
+      // Keep world physics, props, projectiles & ambient audio running while pause menu is open
+      this.sound.stopMovement();
+      this.stepEvents.length = 0;
+      this.controller.step(
+        dt,
+        {
+          forward: 0,
+          right: 0,
+          vertical: 0,
+          sprint: false,
+          crouch: false,
+          jumpHeld: false,
+          jumpJustPressed: false,
+          yaw: this.yaw,
+        },
+        this.map,
+        this.stepEvents,
+      );
+      this.updateCameraTransform(dt, false);
+      for (const w of this.weapons) {
+        w.update(dt, this.controller, this.map, this.controller.walkCycle, false);
+        w.setCursorTargeted(false);
+      }
+      this.randomProps?.update(dt, this.controller, this.map, this.controller.walkCycle, false);
+      this.splats.update(dt, this.map, this.randomProps);
+      this.toothpicks?.update(dt, this.map, this.randomProps);
+      this.randomProps?.updateCursorTarget(this.camera, this.map, false);
       return;
     }
 
@@ -688,17 +846,42 @@ export class GameEngine {
     this.sound.updateMovementAudio(audioMode);
 
     this.updateCameraTransform(dt, this.controller.sprinting);
-    const prevTargeted = this.waterGun?.cursorTargeted ?? false;
-    this.waterGun?.update(
+    const prevWeaponTarget = this.getTargetedWeapon();
+    const prevPropTarget = this.randomProps?.targetedProp ?? null;
+    for (const w of this.weapons) {
+      w.update(dt, this.controller, this.map, this.controller.walkCycle, isMovingHoriz);
+    }
+    this.randomProps?.update(
       dt,
       this.controller,
       this.map,
       this.controller.walkCycle,
       isMovingHoriz,
     );
-    const nowTargeted = Boolean(this.waterGun?.updateCursorTarget(this.camera, this.map));
-    this.splats.update(dt, this.map);
-    this.emitState(prevTargeted !== nowTargeted);
+    const handsFree = !this.getHeldWeapon() && !this.randomProps?.heldProp;
+    let bestWeapon: WaterGunProp | null = null;
+    let bestWeaponDist = Infinity;
+    if (handsFree) {
+      for (const w of this.weapons) {
+        const dist = w.raycastCursor(this.camera, this.map);
+        if (dist !== null && dist < bestWeaponDist) {
+          bestWeaponDist = dist;
+          bestWeapon = w;
+        }
+      }
+    }
+    for (const w of this.weapons) {
+      w.setCursorTargeted(w === bestWeapon);
+    }
+    const nowPropTarget =
+      this.randomProps?.updateCursorTarget(
+        this.camera,
+        this.map,
+        handsFree && !bestWeapon,
+      ) ?? null;
+    this.splats.update(dt, this.map, this.randomProps);
+    this.toothpicks?.update(dt, this.map, this.randomProps);
+    this.emitState(prevWeaponTarget !== bestWeapon || prevPropTarget !== nowPropTarget);
   }
 
   private updateCameraTransform(dt: number, isSprinting: boolean): void {
@@ -714,7 +897,8 @@ export class GameEngine {
 
     this.bobOffset = THREE.MathUtils.damp(this.bobOffset, bobTarget, 14, dt);
 
-    const isAiming = this.waterGun?.state === 'held' && this.waterGun.aiming;
+    const heldWeapon = this.getHeldWeapon();
+    const isAiming = Boolean(heldWeapon && heldWeapon.aiming);
     const baseFov = isAiming ? Math.max(45, this.settings.fov - 11) : this.settings.fov;
     const targetFov = baseFov + (isSprinting && horizSpeed > 5.0 && !isAiming ? 6.0 : 0);
     if (Math.abs(this.currentFov - targetFov) > 0.02) {
@@ -777,7 +961,12 @@ export class GameEngine {
     this.unbindEvents();
     this.exitPointerLock();
     this.splats.dispose();
-    this.waterGun?.dispose();
+    this.toothpicks?.dispose();
+    for (const w of this.weapons) {
+      w.dispose();
+    }
+    this.weapons = [];
+    this.randomProps?.dispose();
     this.map?.dispose();
     this.envRenderTarget.dispose();
     this.sound.dispose();

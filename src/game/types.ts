@@ -32,6 +32,8 @@ export interface HeldPose {
   scale: number;
 }
 
+export type WeaponKind = 'watergun' | 'woodgun';
+
 export interface HudState {
   pointerLocked: boolean;
   loaded: boolean;
@@ -39,9 +41,14 @@ export interface HudState {
   noclip: boolean;
   crouching: boolean;
   sprinting: boolean;
-  hasWaterGun: boolean;
-  canPickupWaterGun: boolean;
+  heldWeaponKind: WeaponKind | null;
+  heldItemLabel: string | null;
+  pickupPromptLabel: string | null;
   calibratingGun: boolean;
+  calibratingProp: boolean;
+  heldPropId: string | null;
+  heldPropScale: number;
+  heldPropSizeMeters: number;
   aimingGun: boolean;
   waterGunAmmo: number;
   waterGunMaxAmmo: number;

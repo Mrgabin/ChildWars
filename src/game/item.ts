@@ -1,9 +1,10 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { FirstPersonController } from './physics';
-import type { HeldPose } from './types';
+import type { HeldPose, WeaponKind } from './types';
 import type { LoadedMap } from './world';
-import watergunUrl from './Objet/watergun.glb?url';
+import watergunUrl from './Objet/utiliter/watergun.glb?url';
+import woodgunUrl from './Objet/utiliter/woodgun.glb?url';
 
 export const DEFAULT_HELD_POSE: HeldPose = {
   posX: 0.28,
@@ -25,6 +26,69 @@ export const DEFAULT_AIM_POSE: HeldPose = {
   scale: 0.92,
 };
 
+export const DEFAULT_WOODGUN_HELD_POSE: HeldPose = {
+  posX: 0.28,
+  posY: -0.17,
+  posZ: -0.52,
+  rotX: -14,
+  rotY: -174,
+  rotZ: -6,
+  scale: 0.92,
+};
+
+export const DEFAULT_WOODGUN_AIM_POSE: HeldPose = {
+  posX: 0.13,
+  posY: -0.16,
+  posZ: -0.44,
+  rotX: -16,
+  rotY: -170,
+  rotZ: 0,
+  scale: 0.92,
+};
+
+interface WeaponSpec {
+  url: string;
+  label: string;
+  promptLabel: string;
+  targetSize: number;
+  preRotY: number;
+  muzzleLocal: [number, number, number];
+  maxAmmo: number;
+  reloadDuration: number;
+  fireCooldown: number;
+  defaultHeldPose: HeldPose;
+  defaultAimPose: HeldPose;
+}
+
+const WEAPON_SPECS: Record<WeaponKind, WeaponSpec> = {
+  watergun: {
+    url: watergunUrl,
+    label: 'Pistolet à eau',
+    promptLabel: 'le pistolet à eau',
+    targetSize: 0.52,
+    preRotY: 0,
+    muzzleLocal: [0, 0.055, 0.24],
+    maxAmmo: 40,
+    reloadDuration: 4.0,
+    fireCooldown: 0.1,
+    defaultHeldPose: DEFAULT_HELD_POSE,
+    defaultAimPose: DEFAULT_AIM_POSE,
+  },
+  woodgun: {
+    url: woodgunUrl,
+    label: 'Pistolet en bois',
+    promptLabel: 'le pistolet en bois',
+    targetSize: 0.42,
+    preRotY: Math.PI / 2,
+    muzzleLocal: [0, 0.06, 0.21],
+    maxAmmo: 20,
+    reloadDuration: 2.0,
+    fireCooldown: 0.2,
+    defaultHeldPose: DEFAULT_WOODGUN_HELD_POSE,
+    defaultAimPose: DEFAULT_WOODGUN_AIM_POSE,
+  },
+};
+
 export type WaterGunState = 'ground' | 'held';
 
 const _capsuleSeg = new THREE.Line3();
@@ -41,6 +105,14 @@ const _down = new THREE.Vector3(0, -1, 0);
 const _up = new THREE.Vector3(0, 1, 0);
 
 export class WaterGunProp {
+  public readonly kind: WeaponKind;
+  public readonly label: string;
+  public readonly promptLabel: string;
+  public readonly maxAmmo: number;
+  public readonly reloadDuration: number;
+  public readonly fireCooldown: number;
+  private readonly muzzleLocal: THREE.Vector3;
+
   public state: WaterGunState = 'ground';
   public root = new THREE.Group();
   private meshPivot = new THREE.Group();
@@ -55,19 +127,17 @@ export class WaterGunProp {
   private angVel = 0;
   private grounded = false;
 
-  public static readonly MAX_AMMO = 12;
-  public static readonly RELOAD_DURATION = 4.0;
-  public static readonly FIRE_COOLDOWN = 0.1;
+  public static readonly MAX_AMMO = 40;
 
   private spawnX = 0;
   private spawnY = 0;
   private spawnZ = 0;
-  private heldPose: HeldPose = { ...DEFAULT_HELD_POSE };
-  private aimPose: HeldPose = { ...DEFAULT_AIM_POSE };
-  private currentPose: HeldPose = { ...DEFAULT_HELD_POSE };
+  private heldPose: HeldPose;
+  private aimPose: HeldPose;
+  private currentPose: HeldPose;
   public aiming = false;
   public cursorTargeted = false;
-  public ammo = WaterGunProp.MAX_AMMO;
+  public ammo: number;
   public reloadTimer = 0;
   private fireCooldownTimer = 0;
   private recoilKick = 0;
@@ -84,19 +154,33 @@ export class WaterGunProp {
   private outlineMeshes: THREE.Mesh[] = [];
   private disposables: { dispose: () => void }[] = [];
 
-  private constructor() {
+  private constructor(kind: WeaponKind, spec: WeaponSpec) {
+    this.kind = kind;
+    this.label = spec.label;
+    this.promptLabel = spec.promptLabel;
+    this.maxAmmo = spec.maxAmmo;
+    this.reloadDuration = spec.reloadDuration;
+    this.fireCooldown = spec.fireCooldown;
+    this.muzzleLocal = new THREE.Vector3(...spec.muzzleLocal);
+    this.heldPose = { ...spec.defaultHeldPose };
+    this.aimPose = { ...spec.defaultAimPose };
+    this.currentPose = { ...spec.defaultHeldPose };
+    this.ammo = spec.maxAmmo;
     this.root.add(this.meshPivot);
   }
 
   public static async load(
+    kind: WeaponKind,
     scene: THREE.Scene,
     map: LoadedMap,
     maxAnisotropy: number,
     isSoftwareGl: boolean,
+    avoidSpots: THREE.Vector3[] = [],
   ): Promise<WaterGunProp> {
-    const prop = new WaterGunProp();
+    const spec = WEAPON_SPECS[kind];
+    const prop = new WaterGunProp(kind, spec);
     const loader = new GLTFLoader();
-    const gltf = await loader.loadAsync(watergunUrl);
+    const gltf = await loader.loadAsync(spec.url);
     const raw = gltf.scene;
 
     const sourceMeshes: THREE.Mesh[] = [];
@@ -111,22 +195,26 @@ export class WaterGunProp {
         for (const m of mats) {
           if (!m) continue;
           const std = m as THREE.MeshStandardMaterial;
-          // Convert KHR_materials_pbrSpecularGlossiness emissive-baked skin cleanly
-          if (std.emissiveMap) {
-            std.map = std.emissiveMap;
-            std.map.colorSpace = THREE.SRGBColorSpace;
+          if (kind === 'watergun') {
+            // Convert KHR_materials_pbrSpecularGlossiness emissive-baked skin cleanly
+            if (std.emissiveMap) {
+              std.map = std.emissiveMap;
+              std.map.colorSpace = THREE.SRGBColorSpace;
+              std.map.anisotropy = Math.min(4, maxAnisotropy);
+              std.map.needsUpdate = true;
+              std.color.setHex(0xffffff);
+              std.emissive.setHex(0xffffff);
+              std.emissiveIntensity = 0.25;
+            } else {
+              std.color.setHex(0xd96b34);
+              std.emissiveIntensity = 0.25;
+            }
+            std.roughness = 0.36;
+            std.metalness = 0.1;
+          } else if (std.map) {
             std.map.anisotropy = Math.min(4, maxAnisotropy);
             std.map.needsUpdate = true;
-            std.color.setHex(0xffffff);
-            std.emissive.setHex(0xffffff);
-            std.emissiveIntensity = 0.25;
-          } else {
-            // Orange accent material
-            std.color.setHex(0xd96b34);
-            std.emissiveIntensity = 0.25;
           }
-          std.roughness = 0.36;
-          std.metalness = 0.1;
           std.needsUpdate = true;
         }
       }
@@ -137,11 +225,15 @@ export class WaterGunProp {
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z, 0.001);
-    const scale = 0.52 / maxDim;
+    const scale = spec.targetSize / maxDim;
 
     raw.scale.setScalar(scale);
     raw.position.set(-center.x * scale, -center.y * scale, -center.z * scale);
-    prop.meshPivot.add(raw);
+
+    const alignWrapper = new THREE.Group();
+    alignWrapper.rotation.y = spec.preRotY;
+    alignWrapper.add(raw);
+    prop.meshPivot.add(alignWrapper);
 
     const outlineMat = new THREE.ShaderMaterial({
       uniforms: {
@@ -178,8 +270,8 @@ export class WaterGunProp {
       prop.outlineMeshes.push(outlineMesh);
     }
 
-    // Find an open floor spot near spawn (never trapped under table or obstacles)
-    const dropPos = prop.findOpenFloorSpot(map);
+    // Find an open floor spot near spawn (never trapped under table or overlapping other utility guns)
+    const dropPos = prop.findOpenFloorSpot(map, avoidSpots);
     prop.spawnX = dropPos.x;
     prop.spawnY = dropPos.y + WaterGunProp.REST_HALF_HEIGHT;
     prop.spawnZ = dropPos.z;
@@ -205,22 +297,32 @@ export class WaterGunProp {
     return prop;
   }
 
-  private findOpenFloorSpot(map: LoadedMap): THREE.Vector3 {
+  private findOpenFloorSpot(map: LoadedMap, avoidSpots: THREE.Vector3[]): THREE.Vector3 {
     const sp = map.spawnPoint;
     const candidates: [number, number][] = [
       [0, -1.6],
-      [1.2, -1.4],
-      [-1.2, -1.4],
+      [1.15, -1.4],
+      [-1.15, -1.4],
       [1.8, -0.6],
       [-1.8, -0.6],
       [0, 1.5],
       [1.4, 1.2],
       [-1.4, 1.2],
+      [2.1, -1.3],
+      [-2.1, -1.3],
     ];
 
     for (const [ox, oz] of candidates) {
       const px = sp.x + ox;
       const pz = sp.z + oz;
+
+      const tooClose = avoidSpots.some((u) => {
+        const dx = u.x - px;
+        const dz = u.z - pz;
+        return dx * dx + dz * dz < 0.85 * 0.85;
+      });
+      if (tooClose) continue;
+
       _ray.set(new THREE.Vector3(px, sp.y + 1.2, pz), _down);
       const floorHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
       if (!floorHit) continue;
@@ -234,14 +336,14 @@ export class WaterGunProp {
       return new THREE.Vector3(px, floorHit.point.y, pz);
     }
 
-    return new THREE.Vector3(sp.x, sp.y, sp.z - 1.1);
+    return new THREE.Vector3(sp.x + (this.kind === 'woodgun' ? 0.95 : 0), sp.y, sp.z - 1.15);
   }
 
   public resetToGround(scene: THREE.Scene): void {
     this.state = 'ground';
     this.aiming = false;
     this.setCursorTargeted(false);
-    this.ammo = WaterGunProp.MAX_AMMO;
+    this.ammo = this.maxAmmo;
     this.reloadTimer = 0;
     this.fireCooldownTimer = 0;
     this.recoilKick = 0;
@@ -251,7 +353,7 @@ export class WaterGunProp {
     this.vx = 0;
     this.vy = 0;
     this.vz = 0;
-    this.yaw = 0.55;
+    this.yaw = this.kind === 'woodgun' ? -0.45 : 0.55;
     this.angVel = 0;
     this.grounded = true;
 
@@ -260,7 +362,7 @@ export class WaterGunProp {
     this.applyGroundTransform();
   }
 
-  private setCursorTargeted(active: boolean): void {
+  public setCursorTargeted(active: boolean): void {
     if (this.cursorTargeted === active) return;
     this.cursorTargeted = active;
     for (const m of this.outlineMeshes) {
@@ -268,18 +370,14 @@ export class WaterGunProp {
     }
   }
 
-  public updateCursorTarget(camera: THREE.Camera, map: LoadedMap): boolean {
-    if (this.state !== 'ground') {
-      this.setCursorTargeted(false);
-      return false;
-    }
+  public raycastCursor(camera: THREE.Camera, map: LoadedMap): number | null {
+    if (this.state !== 'ground') return null;
 
     const dx = camera.position.x - this.x;
     const dy = camera.position.y - this.y;
     const dz = camera.position.z - this.z;
     if (dx * dx + dy * dy + dz * dz > (WaterGunProp.PICKUP_RANGE + 0.8) ** 2) {
-      this.setCursorTargeted(false);
-      return false;
+      return null;
     }
 
     this.root.updateMatrixWorld(true);
@@ -288,20 +386,25 @@ export class WaterGunProp {
     _raycaster.far = WaterGunProp.PICKUP_RANGE;
 
     const hits = _raycaster.intersectObject(this.meshPivot, true);
-    if (hits.length === 0) {
-      this.setCursorTargeted(false);
-      return false;
-    }
+    if (hits.length === 0) return null;
 
     const gunDist = hits[0].distance;
     const mapHit = map.bvh.raycastFirst(_raycaster.ray, THREE.DoubleSide);
     if (mapHit && mapHit.distance < gunDist - 0.05) {
+      return null;
+    }
+
+    return gunDist;
+  }
+
+  public updateCursorTarget(camera: THREE.Camera, map: LoadedMap, handsFree = true): boolean {
+    if (!handsFree) {
       this.setCursorTargeted(false);
       return false;
     }
-
-    this.setCursorTargeted(true);
-    return true;
+    const hit = this.raycastCursor(camera, map) !== null;
+    this.setCursorTargeted(hit);
+    return hit;
   }
 
   public canPickup(): boolean {
@@ -310,7 +413,7 @@ export class WaterGunProp {
 
   public getMuzzleWorldPosition(out: THREE.Vector3): THREE.Vector3 {
     this.meshPivot.updateMatrixWorld(true);
-    out.set(0, 0.055, 0.24);
+    out.copy(this.muzzleLocal);
     return this.meshPivot.localToWorld(out);
   }
 
@@ -346,24 +449,23 @@ export class WaterGunProp {
     if (this.state !== 'held' || this.isReloading || this.fireCooldownTimer > 0) return 'busy';
     if (this.ammo <= 0) return 'empty';
     this.ammo -= 1;
-    this.fireCooldownTimer = WaterGunProp.FIRE_COOLDOWN;
+    this.fireCooldownTimer = this.fireCooldown;
     this.recoilKick = 1;
     return 'fired';
   }
 
   public startReload(): boolean {
-    if (this.state !== 'held' || this.isReloading || this.ammo >= WaterGunProp.MAX_AMMO) {
+    if (this.state !== 'held' || this.isReloading || this.ammo >= this.maxAmmo) {
       return false;
     }
-    this.reloadTimer = WaterGunProp.RELOAD_DURATION;
+    this.reloadTimer = this.reloadDuration;
     this.aiming = false;
     return true;
   }
 
   private applyHeldTransform(bobX: number, bobY: number): void {
     const p = this.currentPose;
-    const reloadProgress =
-      this.reloadTimer > 0 ? 1 - this.reloadTimer / WaterGunProp.RELOAD_DURATION : 0;
+    const reloadProgress = this.reloadTimer > 0 ? 1 - this.reloadTimer / this.reloadDuration : 0;
     const reloadWave = this.reloadTimer > 0 ? Math.sin(reloadProgress * Math.PI) : 0;
 
     const kickZ = this.recoilKick * 0.032;
@@ -457,7 +559,7 @@ export class WaterGunProp {
       if (this.reloadTimer > 0) {
         this.reloadTimer = Math.max(0, this.reloadTimer - dt);
         if (this.reloadTimer === 0) {
-          this.ammo = WaterGunProp.MAX_AMMO;
+          this.ammo = this.maxAmmo;
         }
       }
       this.recoilKick = THREE.MathUtils.damp(this.recoilKick, 0, 18, dt);
@@ -480,37 +582,23 @@ export class WaterGunProp {
       return;
     }
 
-    // 1. Player walking over / pushing the watergun on the ground
+    // 1. Player can walk over utility guns; stepping on them shifts them lightly underfoot
     const dx = this.x - player.x;
     const dz = this.z - player.z;
-    const dy = this.y - (player.y + 0.32);
-    const minDist = FirstPersonController.RADIUS + 0.24;
+    const dy = this.y - (player.y + 0.12);
+    const stepRadius = FirstPersonController.RADIUS + 0.14;
     const distSq = dx * dx + dz * dz;
 
-    if (Math.abs(dy) < 0.7 && distSq < minDist * minDist) {
-      const dist = Math.sqrt(distSq) || 0.001;
-      const nx = dx / dist;
-      const nz = dz / dist;
-      const overlap = minDist - dist;
-
-      // Push gun gently out of player's path
-      this.x += nx * overlap * 0.85;
-      this.z += nz * overlap * 0.85;
-
+    if (Math.abs(dy) < 0.45 && distSq < stepRadius * stepRadius) {
       const playerSpeed = Math.hypot(player.vx, player.vz);
-      const pushMag = Math.max(2.0, playerSpeed * 1.15);
-      // Combine radial push with player movement direction
-      const dirX = playerSpeed > 0.4 ? (nx * 0.55 + (player.vx / playerSpeed) * 0.45) : nx;
-      const dirZ = playerSpeed > 0.4 ? (nz * 0.55 + (player.vz / playerSpeed) * 0.45) : nz;
-      const dLen = Math.hypot(dirX, dirZ) || 1;
-
-      this.vx = (dirX / dLen) * pushMag;
-      this.vz = (dirZ / dLen) * pushMag;
-      if (this.grounded) {
-        this.vy = 0.85;
-        this.grounded = false;
+      if (playerSpeed > 0.25) {
+        const dist = Math.sqrt(distSq) || 0.001;
+        const nx = dx / dist;
+        const nz = dz / dist;
+        this.vx = THREE.MathUtils.damp(this.vx, player.vx * 0.28 + nx * 0.45, 10, dt);
+        this.vz = THREE.MathUtils.damp(this.vz, player.vz * 0.28 + nz * 0.45, 10, dt);
+        this.angVel = (nx * player.vz - nz * player.vx) * 0.45;
       }
-      this.angVel = (nx * player.vz - nz * player.vx) * 0.9;
     }
 
     // 2. Gravity, friction & BVH collision substeps
@@ -601,7 +689,7 @@ export class WaterGunProp {
   private applyGroundTransform(): void {
     this.root.position.set(this.x, this.y, this.z);
     this.root.rotation.set(0, this.yaw, 0);
-    // Lay watergun flat on its side when resting on the floor/table
+    // Lay gun flat on its side when resting on the floor/table
     this.meshPivot.rotation.set(0, 0, Math.PI / 2);
   }
 

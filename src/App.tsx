@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DEFAULT_AUDIO_VOLUMES } from './game/audio';
 import { GameEngine } from './game/engine';
-import { DEFAULT_AIM_POSE, DEFAULT_HELD_POSE } from './game/item';
+import {
+  DEFAULT_AIM_POSE,
+  DEFAULT_HELD_POSE,
+  DEFAULT_WOODGUN_AIM_POSE,
+  DEFAULT_WOODGUN_HELD_POSE,
+} from './game/item';
 import {
   DEFAULT_GAME_SETTINGS,
   type AudioVolumes,
@@ -9,6 +14,7 @@ import {
   type GameSettings,
   type HeldPose,
   type HudState,
+  type WeaponKind,
 } from './game/types';
 
 function wrapDeg(deg: number): number {
@@ -29,20 +35,29 @@ export default function App() {
     noclip: false,
     crouching: false,
     sprinting: false,
-    hasWaterGun: false,
-    canPickupWaterGun: false,
+    heldWeaponKind: null,
+    heldItemLabel: null,
+    pickupPromptLabel: null,
     calibratingGun: false,
+    calibratingProp: false,
+    heldPropId: null,
+    heldPropScale: 1,
+    heldPropSizeMeters: 0,
     aimingGun: false,
-    waterGunAmmo: 12,
-    waterGunMaxAmmo: 12,
+    waterGunAmmo: 40,
+    waterGunMaxAmmo: 40,
     reloadingWaterGun: false,
     x: 0,
     y: 0,
     z: 0,
   });
 
-  const [heldPose, setHeldPose] = useState<HeldPose>(() => ({ ...DEFAULT_HELD_POSE }));
-  const [aimPose, setAimPose] = useState<HeldPose>(() => ({ ...DEFAULT_AIM_POSE }));
+  const [weaponPoses, setWeaponPoses] = useState<
+    Record<WeaponKind, { held: HeldPose; aim: HeldPose }>
+  >(() => ({
+    watergun: { held: { ...DEFAULT_HELD_POSE }, aim: { ...DEFAULT_AIM_POSE } },
+    woodgun: { held: { ...DEFAULT_WOODGUN_HELD_POSE }, aim: { ...DEFAULT_WOODGUN_AIM_POSE } },
+  }));
   const [audioVolumes, setAudioVolumes] = useState<AudioVolumes>(() => ({
     ...DEFAULT_AUDIO_VOLUMES,
   }));
@@ -50,68 +65,95 @@ export default function App() {
     ...DEFAULT_GAME_SETTINGS,
   }));
   const [copied, setCopied] = useState(false);
+  const [copiedProp, setCopiedProp] = useState(false);
   const [copiedAudio, setCopiedAudio] = useState(false);
   const [copiedSettings, setCopiedSettings] = useState(false);
 
   const phaseRef = useRef<GamePhase>(phase);
   phaseRef.current = phase;
 
+  const activeWeaponKind: WeaponKind = hudState.heldWeaponKind ?? 'watergun';
   const isAimMode = hudState.aimingGun;
-  const activePose = isAimMode ? aimPose : heldPose;
+  const activePose = isAimMode
+    ? weaponPoses[activeWeaponKind].aim
+    : weaponPoses[activeWeaponKind].held;
 
   const updatePoseField = useCallback(
     <K extends keyof HeldPose>(key: K, value: HeldPose[K]) => {
-      if (isAimMode) {
-        setAimPose((prev) => {
-          const next = { ...prev, [key]: value };
-          engineRef.current?.setAimPose(next);
-          return next;
-        });
-      } else {
-        setHeldPose((prev) => {
-          const next = { ...prev, [key]: value };
-          engineRef.current?.setHeldPose(next);
-          return next;
-        });
-      }
+      const kind = activeWeaponKind;
+      const slot = isAimMode ? 'aim' : 'held';
+      setWeaponPoses((prev) => {
+        const nextPose = { ...prev[kind][slot], [key]: value };
+        if (slot === 'aim') {
+          engineRef.current?.setAimPose(kind, nextPose);
+        } else {
+          engineRef.current?.setHeldPose(kind, nextPose);
+        }
+        return {
+          ...prev,
+          [kind]: {
+            ...prev[kind],
+            [slot]: nextPose,
+          },
+        };
+      });
     },
-    [isAimMode],
+    [activeWeaponKind, isAimMode],
   );
 
   const rotateAxisBy90 = useCallback(
     (axis: 'rotX' | 'rotY' | 'rotZ') => {
-      if (isAimMode) {
-        setAimPose((prev) => {
-          const next = { ...prev, [axis]: wrapDeg(prev[axis] + 90) };
-          engineRef.current?.setAimPose(next);
-          return next;
-        });
-      } else {
-        setHeldPose((prev) => {
-          const next = { ...prev, [axis]: wrapDeg(prev[axis] + 90) };
-          engineRef.current?.setHeldPose(next);
-          return next;
-        });
-      }
+      const kind = activeWeaponKind;
+      const slot = isAimMode ? 'aim' : 'held';
+      setWeaponPoses((prev) => {
+        const nextPose = { ...prev[kind][slot], [axis]: wrapDeg(prev[kind][slot][axis] + 90) };
+        if (slot === 'aim') {
+          engineRef.current?.setAimPose(kind, nextPose);
+        } else {
+          engineRef.current?.setHeldPose(kind, nextPose);
+        }
+        return {
+          ...prev,
+          [kind]: {
+            ...prev[kind],
+            [slot]: nextPose,
+          },
+        };
+      });
     },
-    [isAimMode],
+    [activeWeaponKind, isAimMode],
   );
 
   const resetActivePose = useCallback(() => {
-    if (isAimMode) {
-      const next = { ...DEFAULT_AIM_POSE };
-      setAimPose(next);
-      engineRef.current?.setAimPose(next);
+    const kind = activeWeaponKind;
+    const slot = isAimMode ? 'aim' : 'held';
+    const base =
+      kind === 'woodgun'
+        ? slot === 'aim'
+          ? DEFAULT_WOODGUN_AIM_POSE
+          : DEFAULT_WOODGUN_HELD_POSE
+        : slot === 'aim'
+          ? DEFAULT_AIM_POSE
+          : DEFAULT_HELD_POSE;
+    const nextPose = { ...base };
+    if (slot === 'aim') {
+      engineRef.current?.setAimPose(kind, nextPose);
     } else {
-      const next = { ...DEFAULT_HELD_POSE };
-      setHeldPose(next);
-      engineRef.current?.setHeldPose(next);
+      engineRef.current?.setHeldPose(kind, nextPose);
     }
-  }, [isAimMode]);
+    setWeaponPoses((prev) => ({
+      ...prev,
+      [kind]: {
+        ...prev[kind],
+        [slot]: nextPose,
+      },
+    }));
+  }, [activeWeaponKind, isAimMode]);
 
   const poseCode = useMemo(
     () =>
       JSON.stringify({
+        weapon: activeWeaponKind,
         mode: isAimMode ? 'aim' : 'hip',
         pos: [
           Number(activePose.posX.toFixed(2)),
@@ -121,7 +163,7 @@ export default function App() {
         rotDeg: [activePose.rotX, activePose.rotY, activePose.rotZ],
         scale: Number(activePose.scale.toFixed(2)),
       }),
-    [activePose, isAimMode],
+    [activePose, activeWeaponKind, isAimMode],
   );
 
   const copyTextWithFallback = useCallback(async (text: string) => {
@@ -144,6 +186,22 @@ export default function App() {
     setCopied(true);
     window.setTimeout(() => setCopied(false), 2000);
   }, [copyTextWithFallback, poseCode]);
+
+  const propSizeCode = useMemo(
+    () =>
+      JSON.stringify({
+        objet: hudState.heldItemLabel ?? hudState.heldPropId ?? 'Objet',
+        scale: Number(hudState.heldPropScale.toFixed(2)),
+        sizeMeters: Number(hudState.heldPropSizeMeters.toFixed(2)),
+      }),
+    [hudState.heldItemLabel, hudState.heldPropId, hudState.heldPropScale, hudState.heldPropSizeMeters],
+  );
+
+  const copyPropSizeCode = useCallback(async () => {
+    await copyTextWithFallback(propSizeCode);
+    setCopiedProp(true);
+    window.setTimeout(() => setCopiedProp(false), 2000);
+  }, [copyTextWithFallback, propSizeCode]);
 
   const updateAudioVolume = useCallback((key: keyof AudioVolumes, value: number) => {
     setAudioVolumes((prev) => {
@@ -250,6 +308,7 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (phaseRef.current === 'paused' && e.code === 'Escape') {
+        e.preventDefault();
         resumeGame();
       }
     };
@@ -302,14 +361,16 @@ export default function App() {
             </span>
           </div>
 
-          {/* Left-side live watergun calibration drawer */}
-          {hudState.hasWaterGun && hudState.calibratingGun && (
+          {/* Left-side live weapon calibration drawer */}
+          {hudState.heldWeaponKind && hudState.calibratingGun && (
             <div
               className="absolute top-12 left-3 w-72 max-h-[calc(100vh-5rem)] overflow-y-auto rounded-lg border border-slate-700/80 p-3 space-y-2.5 text-xs pointer-events-auto"
               style={{ background: 'rgba(10, 14, 22, 0.92)' }}
             >
               <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-                <span className="font-semibold text-amber-300">Réglage du pistolet</span>
+                <span className="font-semibold text-amber-300 truncate pr-2">
+                  Réglage — {hudState.heldItemLabel}
+                </span>
                 <button
                   type="button"
                   onClick={(e) => {
@@ -480,6 +541,99 @@ export default function App() {
             </div>
           )}
 
+          {/* Left-side live size editor drawer for any held random prop [G] */}
+          {!hudState.heldWeaponKind && hudState.heldItemLabel && hudState.calibratingProp && (
+            <div
+              className="absolute top-12 left-3 w-72 rounded-lg border border-slate-700/80 p-3 space-y-3 text-xs pointer-events-auto"
+              style={{ background: 'rgba(10, 14, 22, 0.92)' }}
+            >
+              <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                <span className="font-semibold text-sky-300 truncate pr-2">
+                  Taille — {hudState.heldItemLabel}
+                </span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    engineRef.current?.setCalibratingGun(false);
+                  }}
+                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[11px] text-slate-200 cursor-pointer shrink-0"
+                >
+                  Fermer [G]
+                </button>
+              </div>
+
+              <label className="block space-y-1">
+                <div className="flex justify-between text-[11px]">
+                  <span className="text-slate-300">Taille (Échelle)</span>
+                  <span className="font-mono tabular-nums text-sky-200">
+                    {hudState.heldPropScale.toFixed(2)}× ({hudState.heldPropSizeMeters.toFixed(2)} m)
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.25}
+                  max={3.5}
+                  step={0.05}
+                  value={hudState.heldPropScale}
+                  onChange={(e) => engineRef.current?.setHeldPropScale(Number(e.target.value))}
+                  className="w-full accent-sky-400 cursor-pointer"
+                />
+              </label>
+
+              <div className="grid grid-cols-4 gap-1.5">
+                {[0.5, 1, 1.5, 2.5].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      engineRef.current?.setHeldPropScale(preset);
+                    }}
+                    className={`py-1 rounded border text-[11px] font-mono cursor-pointer transition-colors ${
+                      Math.abs(hudState.heldPropScale - preset) < 0.03
+                        ? 'bg-sky-500 text-slate-950 border-sky-400 font-bold'
+                        : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                    }`}
+                  >
+                    {preset}×
+                  </button>
+                ))}
+              </div>
+
+              <div className="pt-1.5 border-t border-slate-800 space-y-1.5">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                  Code taille à me renvoyer
+                </div>
+                <pre className="select-all font-mono text-[10px] leading-snug bg-slate-950 border border-slate-800 rounded p-2 text-sky-200 break-all whitespace-pre-wrap">
+                  {propSizeCode}
+                </pre>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      copyPropSizeCode();
+                    }}
+                    className="flex-1 py-1.5 rounded bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-[11px] cursor-pointer transition-colors"
+                  >
+                    {copiedProp ? 'Code copié !' : 'Copier le code'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      engineRef.current?.setHeldPropScale(1);
+                    }}
+                    className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-medium text-[11px] cursor-pointer transition-colors"
+                  >
+                    Réinitialiser
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Crosshair */}
           <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 opacity-80">
             <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
@@ -492,14 +646,14 @@ export default function App() {
           </div>
 
           {/* Contextual pickup prompt (only visible when cursor highlights the object in blue) */}
-          {hudState.canPickupWaterGun && (
+          {hudState.pickupPromptLabel && (
             <div className="absolute left-1/2 top-[56%] -translate-x-1/2 px-3.5 py-1.5 rounded bg-slate-950/90 border border-sky-400/80 text-xs font-semibold text-sky-200 whitespace-nowrap">
-              [E] Ramasser le pistolet à eau
+              [E] Ramasser {hudState.pickupPromptLabel}
             </div>
           )}
 
-          {/* Bottom-right provisional ammo readout when holding watergun */}
-          {hudState.hasWaterGun && (
+          {/* Bottom-right provisional ammo readout when holding a weapon */}
+          {hudState.heldWeaponKind && (
             <div className="absolute bottom-3 right-3 px-3 py-1.5 rounded bg-slate-950/80 border border-slate-700/70 text-xs font-mono tabular-nums flex items-center gap-2.5">
               {hudState.reloadingWaterGun ? (
                 <span className="text-amber-300 font-semibold">Rechargement...</span>
@@ -525,11 +679,15 @@ export default function App() {
           <div className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded bg-slate-950/75 border border-slate-700/60 text-[11px] text-slate-200 whitespace-nowrap">
             {hudState.calibratingGun
               ? 'Réglage actif · Clic droit Visée/Normal · [G] Fermer et reprendre la vue'
-              : hudState.hasWaterGun
-                ? `${hudState.aimingGun ? 'Visée active' : 'Pistolet en main'} · [Clic G] Tirer · [Clic D] Viser · [R] Recharger · [F] Lâcher · [G] Ajuster`
-                : hudState.pointerLocked
-                  ? 'ZQSD · Maj Courir · Ctrl Accroupir · Espace Saut · [E] Ramasser · Échap Pause'
-                  : 'Cliquez (ou glissez) pour orienter · ZQSD · [E] Ramasser · Échap Pause'}
+              : hudState.calibratingProp
+                ? 'Réglage de la taille actif · [G] Fermer et reprendre la vue'
+                : hudState.heldWeaponKind
+                  ? `${hudState.aimingGun ? 'Visée active' : hudState.heldItemLabel} · [Clic G] Tirer · [Clic D] Viser · [R] Recharger · [F] Lâcher · [G] Ajuster`
+                  : hudState.heldItemLabel
+                    ? `${hudState.heldItemLabel} en main · [Clic G] Lancer · [F] Lâcher · [G] Taille · ZQSD`
+                    : hudState.pointerLocked
+                      ? 'ZQSD · Maj Courir · Ctrl Accroupir · Espace Saut · [E] Ramasser · Échap Pause'
+                      : 'Cliquez (ou glissez) pour orienter · ZQSD · [E] Ramasser · Échap Pause'}
           </div>
         </div>
       )}
@@ -563,7 +721,7 @@ export default function App() {
                     {(
                       [
                         ['ambiance', 'Son ambiance'],
-                        ['musique', 'Son musique (à venir)'],
+                        ['musique', 'Son musique'],
                         ['armes', 'Son armes'],
                         ['objets', 'Son objets'],
                         ['mouvements', 'Son déplacements & sauts'],
@@ -745,11 +903,11 @@ export default function App() {
                 <span className="font-mono text-amber-300">E / F</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Tirer / Viser</span>
+                <span className="text-slate-400">Tirer/Lancer</span>
                 <span className="font-mono text-amber-300">Clic G/D</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Rech. / Pos.</span>
+                <span className="text-slate-400">Rech. / Taille</span>
                 <span className="font-mono text-amber-300">R / G</span>
               </div>
               <div className="flex justify-between">
