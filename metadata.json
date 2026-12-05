@@ -1,0 +1,6 @@
+{
+  "name": "Bastion 3D — Exploration FPS",
+  "description": "Carte 3D interactive avec personnage jouable à la première personne, déplacements ZQSD fluides, collisions glissantes et saut précis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
