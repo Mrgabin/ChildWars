@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js';
+import type { BombProp } from './bomb';
 import type { PropProjectileHit, RandomPropManager } from './props';
+import type { RemotePlayerHit, RemotePlayerManager } from './remotePlayers';
 import type { LoadedMap } from './world';
 
 const SPLAT_PALETTE = [
@@ -21,6 +23,7 @@ interface ActivePearl {
   vel: THREE.Vector3;
   color: number;
   age: number;
+  fromRemote: boolean;
 }
 
 interface ActiveDecal {
@@ -39,6 +42,31 @@ interface ActiveSmokePuff {
   startScale: number;
   endScale: number;
   startOpacity: number;
+}
+
+interface ActiveExplosionLight {
+  light: THREE.PointLight;
+  age: number;
+  maxAge: number;
+  peakIntensity: number;
+}
+
+interface ActiveShockwave {
+  mesh: THREE.Mesh;
+  material: THREE.MeshBasicMaterial;
+  age: number;
+  maxAge: number;
+  startScale: number;
+  endScale: number;
+}
+
+interface ActiveSpark {
+  mesh: THREE.Mesh;
+  material: THREE.MeshBasicMaterial;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  age: number;
+  maxAge: number;
 }
 
 const _ray = new THREE.Ray();
@@ -215,18 +243,23 @@ export class WaterSplatSystem {
   private scene: THREE.Scene;
   private pearlGeometry: THREE.BufferGeometry;
   private smokeGeometry: THREE.BufferGeometry;
+  private shockwaveGeometry: THREE.BufferGeometry;
+  private sparkGeometry: THREE.BufferGeometry;
   private splatTextures: THREE.CanvasTexture[] = [];
   private sootTextures: THREE.CanvasTexture[] = [];
   private pearls: ActivePearl[] = [];
   private decals: ActiveDecal[] = [];
   private ashDecals: ActiveDecal[] = [];
   private smokePuffs: ActiveSmokePuff[] = [];
+  private explosionLights: ActiveExplosionLight[] = [];
+  private shockwaves: ActiveShockwave[] = [];
+  private sparks: ActiveSpark[] = [];
   private colorCursor = 0;
-  private maxDecals = 64;
+  private maxDecals = 150;
   private splatScale = 1;
 
-  private static readonly MAX_PEARLS = 52;
-  private static readonly MAX_ASH_DECALS = 72;
+  private static readonly MAX_PEARLS = 130;
+  private static readonly MAX_ASH_DECALS = 120;
   private static readonly PEARL_SPEED = 28;
   private static readonly PEARL_GRAVITY = -9.5;
 
@@ -235,7 +268,11 @@ export class WaterSplatSystem {
     // Elongated bead/pearl geometry (stretched along +Z so lookAt aims tip forward)
     this.pearlGeometry = new THREE.SphereGeometry(0.022, 10, 8);
     this.pearlGeometry.scale(1, 1, 2.75);
-    this.smokeGeometry = new THREE.SphereGeometry(0.28, 10, 8);
+    this.smokeGeometry = new THREE.SphereGeometry(0.32, 10, 8);
+    this.shockwaveGeometry = new THREE.RingGeometry(0.68, 1.0, 28);
+    this.shockwaveGeometry.rotateX(-Math.PI / 2);
+    this.sparkGeometry = new THREE.SphereGeometry(0.02, 6, 5);
+    this.sparkGeometry.scale(1, 1, 4.2);
 
     for (let i = 0; i < 8; i++) {
       this.splatTextures.push(createRandomSplatTexture(i));
@@ -282,7 +319,7 @@ export class WaterSplatSystem {
     this.splatScale = Math.max(0.4, Math.min(2.5, scale));
   }
 
-  public spawnShot(origin: THREE.Vector3, direction: THREE.Vector3): void {
+  public spawnShot(origin: THREE.Vector3, direction: THREE.Vector3, fromRemote = false): void {
     if (this.pearls.length >= WaterSplatSystem.MAX_PEARLS) {
       const oldest = this.pearls.shift();
       if (oldest) {
@@ -317,6 +354,7 @@ export class WaterSplatSystem {
       vel: direction.clone().normalize().multiplyScalar(WaterSplatSystem.PEARL_SPEED),
       color,
       age: 0,
+      fromRemote,
     });
   }
 
@@ -325,67 +363,168 @@ export class WaterSplatSystem {
     map: LoadedMap,
     randomProps?: RandomPropManager | null,
   ): void {
-    // 1. Expanding blast flash + billowing ash/smoke puffs
-    const flashMat = new THREE.MeshStandardMaterial({
-      color: 0xffb347,
-      emissive: 0xff6a00,
-      emissiveIntensity: 2.2,
-      roughness: 0.4,
-      transparent: true,
-      opacity: 0.9,
-      depthWrite: false,
-    });
-    const flashMesh = new THREE.Mesh(this.smokeGeometry, flashMat);
-    flashMesh.position.copy(origin);
-    flashMesh.scale.setScalar(0.6);
-    flashMesh.raycast = () => {};
-    this.scene.add(flashMesh);
-    this.smokePuffs.push({
-      mesh: flashMesh,
-      material: flashMat,
-      vel: new THREE.Vector3(0, 0.3, 0),
+    // 1. Dynamic blast light illuminating the dining room
+    const blastLight = new THREE.PointLight(0xff7a1a, 18, 14, 1.6);
+    blastLight.position.set(origin.x, origin.y + 0.35, origin.z);
+    this.scene.add(blastLight);
+    this.explosionLights.push({
+      light: blastLight,
       age: 0,
-      maxAge: 0.22,
-      startScale: 0.6,
-      endScale: 3.4,
-      startOpacity: 0.92,
+      maxAge: 0.55,
+      peakIntensity: 18,
     });
 
-    for (let i = 0; i < 14; i++) {
-      const dark = Math.random() < 0.7;
+    // 2. Expanding shockwave ring
+    const waveMat = new THREE.MeshBasicMaterial({
+      color: 0xffc864,
+      transparent: true,
+      opacity: 0.88,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const waveMesh = new THREE.Mesh(this.shockwaveGeometry, waveMat);
+    waveMesh.position.set(origin.x, origin.y + 0.08, origin.z);
+    waveMesh.scale.setScalar(0.35);
+    waveMesh.raycast = () => {};
+    this.scene.add(waveMesh);
+    this.shockwaves.push({
+      mesh: waveMesh,
+      material: waveMat,
+      age: 0,
+      maxAge: 0.38,
+      startScale: 0.35,
+      endScale: 5.8,
+    });
+
+    // 3. White-hot inner core flash + big rising stylized fireballs/flames
+    const coreMat = new THREE.MeshStandardMaterial({
+      color: 0xfff5cc,
+      emissive: 0xffcf55,
+      emissiveIntensity: 3.4,
+      roughness: 0.2,
+      transparent: true,
+      opacity: 0.96,
+      depthWrite: false,
+    });
+    const coreMesh = new THREE.Mesh(this.smokeGeometry, coreMat);
+    coreMesh.position.copy(origin);
+    coreMesh.scale.setScalar(0.75);
+    coreMesh.raycast = () => {};
+    this.scene.add(coreMesh);
+    this.smokePuffs.push({
+      mesh: coreMesh,
+      material: coreMat,
+      vel: new THREE.Vector3(0, 0.7, 0),
+      age: 0,
+      maxAge: 0.28,
+      startScale: 0.75,
+      endScale: 4.5,
+      startOpacity: 0.96,
+    });
+
+    const flameColors = [0xff5500, 0xff7b00, 0xffa61a, 0xef4444];
+    for (let i = 0; i < 16; i++) {
+      const fColor = flameColors[i % flameColors.length];
+      const flameMat = new THREE.MeshStandardMaterial({
+        color: fColor,
+        emissive: fColor,
+        emissiveIntensity: 2.7,
+        roughness: 0.35,
+        transparent: true,
+        opacity: 0.9,
+        depthWrite: false,
+      });
+      const flame = new THREE.Mesh(this.smokeGeometry, flameMat);
+      const ang = (i / 16) * Math.PI * 2 + (Math.random() - 0.5) * 0.45;
+      const spd = 1.6 + Math.random() * 4.4;
+      flame.position.set(
+        origin.x + (Math.random() - 0.5) * 0.42,
+        origin.y + Math.random() * 0.3,
+        origin.z + (Math.random() - 0.5) * 0.42,
+      );
+      flame.raycast = () => {};
+      this.scene.add(flame);
+      this.smokePuffs.push({
+        mesh: flame,
+        material: flameMat,
+        vel: new THREE.Vector3(Math.cos(ang) * spd, 1.8 + Math.random() * 3.8, Math.sin(ang) * spd),
+        age: 0,
+        maxAge: 0.44 + Math.random() * 0.34,
+        startScale: 0.7 + Math.random() * 0.55,
+        endScale: 3.1 + Math.random() * 1.9,
+        startOpacity: 0.9,
+      });
+    }
+
+    // 4. Glowing fiery sparks / embers shooting outward
+    const sparkDir = new THREE.Vector3();
+    for (let i = 0; i < 32; i++) {
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(THREE.MathUtils.lerp(-0.25, 0.96, Math.random()));
+      sparkDir.set(
+        Math.sin(phi) * Math.cos(theta),
+        Math.cos(phi),
+        Math.sin(phi) * Math.sin(theta),
+      ).normalize();
+      const sparkMat = new THREE.MeshBasicMaterial({
+        color: Math.random() < 0.5 ? 0xffd166 : 0xff7b1a,
+        transparent: true,
+        opacity: 1.0,
+      });
+      const startPos = origin.clone().addScaledVector(sparkDir, 0.12);
+      const spark = new THREE.Mesh(this.sparkGeometry, sparkMat);
+      spark.position.copy(startPos);
+      _lookTarget.copy(startPos).add(sparkDir);
+      spark.lookAt(_lookTarget);
+      spark.raycast = () => {};
+      this.scene.add(spark);
+      const speed = 11 + Math.random() * 15;
+      this.sparks.push({
+        mesh: spark,
+        material: sparkMat,
+        pos: startPos,
+        vel: sparkDir.clone().multiplyScalar(speed),
+        age: 0,
+        maxAge: 0.45 + Math.random() * 0.5,
+      });
+    }
+
+    // 5. Big billowing dark ash & smoke clouds
+    for (let i = 0; i < 22; i++) {
+      const dark = Math.random() < 0.72;
       const mat = new THREE.MeshStandardMaterial({
-        color: dark ? 0x1a1a1d : 0x3a3734,
+        color: dark ? 0x16161a : 0x36322f,
         roughness: 0.95,
         metalness: 0.0,
         transparent: true,
-        opacity: 0.58,
+        opacity: 0.65,
         depthWrite: false,
       });
       const puff = new THREE.Mesh(this.smokeGeometry, mat);
       const ang = Math.random() * Math.PI * 2;
-      const spd = 1.2 + Math.random() * 3.4;
+      const spd = 1.4 + Math.random() * 4.2;
       puff.position.set(
-        origin.x + (Math.random() - 0.5) * 0.35,
-        origin.y + Math.random() * 0.25,
-        origin.z + (Math.random() - 0.5) * 0.35,
+        origin.x + (Math.random() - 0.5) * 0.55,
+        origin.y + Math.random() * 0.35,
+        origin.z + (Math.random() - 0.5) * 0.55,
       );
       puff.raycast = () => {};
       this.scene.add(puff);
       this.smokePuffs.push({
         mesh: puff,
         material: mat,
-        vel: new THREE.Vector3(Math.cos(ang) * spd, 0.9 + Math.random() * 2.1, Math.sin(ang) * spd),
+        vel: new THREE.Vector3(Math.cos(ang) * spd, 1.2 + Math.random() * 2.5, Math.sin(ang) * spd),
         age: 0,
-        maxAge: 1.2 + Math.random() * 1.1,
-        startScale: 0.5 + Math.random() * 0.5,
-        endScale: 2.5 + Math.random() * 2.0,
-        startOpacity: 0.52 + Math.random() * 0.18,
+        maxAge: 1.5 + Math.random() * 1.1,
+        startScale: 0.8 + Math.random() * 0.65,
+        endScale: 3.6 + Math.random() * 2.2,
+        startOpacity: 0.56 + Math.random() * 0.2,
       });
     }
 
-    // 2. Flying paint pearls bursting outward in 3D
+    // 6. Heavy burst of flying paint pearls in 3D
     const dir = new THREE.Vector3();
-    for (let i = 0; i < 26; i++) {
+    for (let i = 0; i < 56; i++) {
       if (this.pearls.length >= WaterSplatSystem.MAX_PEARLS) {
         const oldest = this.pearls.shift();
         if (oldest) {
@@ -394,7 +533,7 @@ export class WaterSplatSystem {
         }
       }
       const theta = Math.random() * Math.PI * 2;
-      const phi = Math.acos(THREE.MathUtils.lerp(-0.4, 0.95, Math.random()));
+      const phi = Math.acos(THREE.MathUtils.lerp(-0.45, 0.96, Math.random()));
       dir.set(
         Math.sin(phi) * Math.cos(theta),
         Math.cos(phi),
@@ -407,21 +546,21 @@ export class WaterSplatSystem {
       const material = new THREE.MeshStandardMaterial({
         color,
         emissive: color,
-        emissiveIntensity: 0.38,
+        emissiveIntensity: 0.4,
         roughness: 0.14,
         metalness: 0.05,
         transparent: true,
-        opacity: 0.94,
+        opacity: 0.95,
       });
 
-      const startPos = origin.clone().addScaledVector(dir, 0.1);
+      const startPos = origin.clone().addScaledVector(dir, 0.12);
       const mesh = new THREE.Mesh(this.pearlGeometry, material);
       mesh.position.copy(startPos);
       _lookTarget.copy(startPos).add(dir);
       mesh.lookAt(_lookTarget);
       this.scene.add(mesh);
 
-      const speed = 11 + Math.random() * 14;
+      const speed = 10 + Math.random() * 16;
       this.pearls.push({
         mesh,
         material,
@@ -429,21 +568,21 @@ export class WaterSplatSystem {
         vel: dir.clone().multiplyScalar(speed),
         color,
         age: 0,
+        fromRemote: false,
       });
     }
 
-    // 3. Radial ash/soot dispersion on nearby surfaces (floor, walls, furniture, props)
+    // 7. Wide radial ash/soot dispersion on nearby surfaces (floor, walls, furniture, props)
     const ashOrigin = origin.clone();
     ashOrigin.y += 0.12;
-    const ashRays = 22;
+    const ashRays = 30;
     for (let i = 0; i < ashRays; i++) {
-      if (i < 4) {
-        // Guarantee downward & near-ground scorch marks around the detonation point
-        const a = (i / 4) * Math.PI * 2 + Math.random() * 0.5;
-        dir.set(Math.cos(a) * 0.35, -0.92, Math.sin(a) * 0.35).normalize();
+      if (i < 6) {
+        const a = (i / 6) * Math.PI * 2 + Math.random() * 0.45;
+        dir.set(Math.cos(a) * 0.4, -0.9, Math.sin(a) * 0.4).normalize();
       } else {
         const theta = Math.random() * Math.PI * 2;
-        const phi = Math.acos(THREE.MathUtils.lerp(-0.92, 0.78, Math.random()));
+        const phi = Math.acos(THREE.MathUtils.lerp(-0.92, 0.82, Math.random()));
         dir.set(
           Math.sin(phi) * Math.cos(theta),
           Math.cos(phi),
@@ -453,7 +592,7 @@ export class WaterSplatSystem {
 
       _ray.set(ashOrigin, dir);
       const hit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
-      const maxAshDist = 4.8;
+      const maxAshDist = 5.8;
       if (hit && hit.distance <= maxAshDist) {
         if (hit.face) {
           _hitNormal.copy(hit.face.normal);
@@ -462,21 +601,21 @@ export class WaterSplatSystem {
           _hitNormal.copy(dir).negate();
         }
         _hitNormal.normalize();
-        const falloff = Math.max(0.25, 1 - hit.distance / maxAshDist);
+        const falloff = Math.max(0.28, 1 - hit.distance / maxAshDist);
         this.createAshDecal(hit.point, _hitNormal, falloff, map);
       }
 
       const propHit = randomProps?.raycastProjectile(ashOrigin, dir, maxAshDist) ?? null;
       if (propHit && (!hit || propHit.distance < hit.distance)) {
-        const falloff = Math.max(0.3, 1 - propHit.distance / maxAshDist);
+        const falloff = Math.max(0.32, 1 - propHit.distance / maxAshDist);
         this.createPropAshDecal(propHit, falloff);
       }
     }
 
-    // 4. Immediate close-range paint splatters in the blast zone
-    for (let i = 0; i < 12; i++) {
+    // 8. Immediate close-range paint splatters in the blast zone
+    for (let i = 0; i < 24; i++) {
       const theta = Math.random() * Math.PI * 2;
-      const phi = Math.acos(THREE.MathUtils.lerp(-0.85, 0.8, Math.random()));
+      const phi = Math.acos(THREE.MathUtils.lerp(-0.88, 0.85, Math.random()));
       dir.set(
         Math.sin(phi) * Math.cos(theta),
         Math.cos(phi),
@@ -484,7 +623,7 @@ export class WaterSplatSystem {
       ).normalize();
       _ray.set(ashOrigin, dir);
       const hit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
-      if (hit && hit.distance <= 3.8) {
+      if (hit && hit.distance <= 4.6) {
         if (hit.face) {
           _hitNormal.copy(hit.face.normal);
           if (_hitNormal.dot(dir) > 0) _hitNormal.negate();
@@ -499,7 +638,14 @@ export class WaterSplatSystem {
     }
   }
 
-  public update(dt: number, map: LoadedMap, randomProps?: RandomPropManager | null): void {
+  public update(
+    dt: number,
+    map: LoadedMap,
+    randomProps?: RandomPropManager | null,
+    bombs?: BombProp[],
+    remotePlayers?: RemotePlayerManager | null,
+    onHitRemotePlayer?: (hit: RemotePlayerHit) => void,
+  ): void {
     for (let i = this.pearls.length - 1; i >= 0; i--) {
       const p = this.pearls[i];
       p.age += dt;
@@ -517,6 +663,30 @@ export class WaterSplatSystem {
         _ray.set(p.pos, dir);
         const hit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
         const mapDist = hit ? hit.distance : Infinity;
+
+        if (!p.fromRemote && remotePlayers) {
+          const rHit = remotePlayers.raycastProjectile(p.pos, dir, stepLen + 0.04);
+          if (rHit && rHit.distance < mapDist) {
+            remotePlayers.spawnImpactBurst(rHit.point, rHit.isHeadshot);
+            onHitRemotePlayer?.(rHit);
+            this.removePearlAt(i);
+            continue;
+          }
+        }
+
+        if (bombs) {
+          let hitBomb = false;
+          for (const b of bombs) {
+            const bHit = b.raycastProjectile(p.pos, dir, stepLen + 0.03);
+            if (bHit && bHit.distance < mapDist) {
+              b.applyProjectileImpact(dir, 5.2);
+              this.removePearlAt(i);
+              hitBomb = true;
+              break;
+            }
+          }
+          if (hitBomb) continue;
+        }
 
         const propHit = randomProps
           ? randomProps.raycastProjectile(p.pos, dir, stepLen + 0.03)
@@ -567,6 +737,53 @@ export class WaterSplatSystem {
       const scale = THREE.MathUtils.lerp(puff.startScale, puff.endScale, 1 - Math.pow(1 - t, 2));
       puff.mesh.scale.setScalar(scale);
       puff.material.opacity = puff.startOpacity * (1 - t);
+    }
+
+    for (let i = this.explosionLights.length - 1; i >= 0; i--) {
+      const item = this.explosionLights[i];
+      item.age += dt;
+      if (item.age >= item.maxAge) {
+        item.light.removeFromParent();
+        item.light.dispose();
+        this.explosionLights.splice(i, 1);
+        continue;
+      }
+      const t = item.age / item.maxAge;
+      item.light.intensity = item.peakIntensity * Math.pow(1 - t, 2);
+    }
+
+    for (let i = this.shockwaves.length - 1; i >= 0; i--) {
+      const wave = this.shockwaves[i];
+      wave.age += dt;
+      if (wave.age >= wave.maxAge) {
+        wave.mesh.removeFromParent();
+        wave.material.dispose();
+        this.shockwaves.splice(i, 1);
+        continue;
+      }
+      const t = wave.age / wave.maxAge;
+      const ease = 1 - Math.pow(1 - t, 2.2);
+      wave.mesh.scale.setScalar(THREE.MathUtils.lerp(wave.startScale, wave.endScale, ease));
+      wave.material.opacity = 0.88 * Math.pow(1 - t, 1.5);
+    }
+
+    for (let i = this.sparks.length - 1; i >= 0; i--) {
+      const sp = this.sparks[i];
+      sp.age += dt;
+      if (sp.age >= sp.maxAge) {
+        sp.mesh.removeFromParent();
+        sp.material.dispose();
+        this.sparks.splice(i, 1);
+        continue;
+      }
+      sp.vel.y -= 15.0 * dt;
+      sp.vel.multiplyScalar(Math.exp(-0.9 * dt));
+      sp.pos.addScaledVector(sp.vel, dt);
+      sp.mesh.position.copy(sp.pos);
+      _lookTarget.copy(sp.pos).add(sp.vel);
+      sp.mesh.lookAt(_lookTarget);
+      const t = sp.age / sp.maxAge;
+      sp.material.opacity = 1 - t;
     }
   }
 
@@ -941,6 +1158,24 @@ export class WaterSplatSystem {
     }
     this.smokePuffs = [];
 
+    for (const l of this.explosionLights) {
+      l.light.removeFromParent();
+      l.light.dispose();
+    }
+    this.explosionLights = [];
+
+    for (const w of this.shockwaves) {
+      w.mesh.removeFromParent();
+      w.material.dispose();
+    }
+    this.shockwaves = [];
+
+    for (const sp of this.sparks) {
+      sp.mesh.removeFromParent();
+      sp.material.dispose();
+    }
+    this.sparks = [];
+
     randomProps?.clearAllDecals();
   }
 
@@ -948,6 +1183,8 @@ export class WaterSplatSystem {
     this.clear();
     this.pearlGeometry.dispose();
     this.smokeGeometry.dispose();
+    this.shockwaveGeometry.dispose();
+    this.sparkGeometry.dispose();
     for (const t of this.splatTextures) {
       t.dispose();
     }

@@ -178,7 +178,7 @@ export class FirstPersonController {
       this.jumpCutApplied = true;
     }
 
-    const subSteps = Math.min(3, Math.max(1, Math.ceil(dt / (1 / 90))));
+    const subSteps = Math.min(6, Math.max(2, Math.ceil(dt / (1 / 120))));
     const subDt = dt / subSteps;
 
     for (let s = 0; s < subSteps; s++) {
@@ -266,6 +266,10 @@ export class FirstPersonController {
     this.vx += (targetVx - this.vx) * alpha;
     this.vz += (targetVz - this.vz) * alpha;
 
+    const prevX = this.x;
+    const prevY = this.y;
+    const prevZ = this.z;
+
     const preImpactVy = this.vy;
     this.vy += FirstPersonController.GRAVITY * dt;
     this.x += this.vx * dt;
@@ -295,12 +299,12 @@ export class FirstPersonController {
 
     let hitGround = false;
     if (wasGrounded && this.vy <= 0.2) {
-      _rayOrigin.set(this.x, this.y + 0.4, this.z);
+      _rayOrigin.set(this.x, this.y + 0.18, this.z);
       _ray.set(_rayOrigin, _down);
       const hit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
-      if (hit && hit.distance <= 0.62) {
+      if (hit && hit.distance <= 0.34) {
         const groundY = hit.point.y;
-        if (groundY <= this.y + 0.38 && groundY >= this.y - 0.22) {
+        if (groundY <= this.y + 0.08 && groundY >= this.y - 0.16) {
           this.y = groundY;
           this.vy = 0;
           hitGround = true;
@@ -312,7 +316,7 @@ export class FirstPersonController {
     _capsuleSeg.start.set(this.x, this.y + r, this.z);
     _capsuleSeg.end.set(this.x, this.y + h - r, this.z);
 
-    for (let pass = 0; pass < 2; pass++) {
+    for (let pass = 0; pass < 3; pass++) {
       _capsuleBox.makeEmpty();
       _capsuleBox.expandByPoint(_capsuleSeg.start);
       _capsuleBox.expandByPoint(_capsuleSeg.end);
@@ -330,10 +334,17 @@ export class FirstPersonController {
             _normal.copy(_delta).divideScalar(d);
           } else {
             tri.getNormal(_triNormal);
+            // Orient DoubleSide triangle normal toward the player's pre-step position
+            const toPrevX = prevX - _triPoint.x;
+            const toPrevY = prevY + r - _triPoint.y;
+            const toPrevZ = prevZ - _triPoint.z;
+            if (toPrevX * _triNormal.x + toPrevY * _triNormal.y + toPrevZ * _triNormal.z < 0) {
+              _triNormal.negate();
+            }
             _normal.copy(_triNormal);
           }
 
-          const pen = r - d;
+          const pen = Math.min(r, r - d);
           _capsuleSeg.start.addScaledVector(_normal, pen);
           _capsuleSeg.end.addScaledVector(_normal, pen);
 

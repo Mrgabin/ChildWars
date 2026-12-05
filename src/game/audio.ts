@@ -33,39 +33,60 @@ export const DEFAULT_AUDIO_VOLUMES: AudioVolumes = {
   mouvements: 1.0,
 };
 
+const ALL_SFX_URLS = [
+  marcheUrl,
+  courirUrl,
+  accroupieUrl,
+  sautDecollageUrl,
+  land1Url,
+  land2Url,
+  land3Url,
+  land4Url,
+  land5Url,
+  watergunEquipUrl,
+  watergunReloadUrl,
+  watergunShootUrl,
+  woodgunReloadUrl,
+  woodgunShootUrl,
+  dropUrl,
+  recupeUrl,
+];
+
 /**
  * Manages ambient loop, movement loops, jump/landing clips, and item/weapon SFX.
- * Parents.DiningRoom.wav remains intentionally unused for now.
+ * Uses Web Audio API AudioBuffers for all SFX and movement loops so rapid shots
+ * while running/jumping never drop or get throttled by HTMLMediaElement limits.
  */
 export class SoundEngine {
   private ambientAudio: HTMLAudioElement | null = null;
   private musicTracks: HTMLAudioElement[] = [];
   private currentMusic: HTMLAudioElement | null = null;
-  private walkAudio: HTMLAudioElement | null = null;
-  private sprintAudio: HTMLAudioElement | null = null;
-  private crouchAudio: HTMLAudioElement | null = null;
-  private jumpTakeoffAudio: HTMLAudioElement | null = null;
-  private jumpLandAudios: HTMLAudioElement[] = [];
-  private watergunEquipAudio: HTMLAudioElement | null = null;
-  private watergunReloadAudio: HTMLAudioElement | null = null;
-  private watergunShootPool: HTMLAudioElement[] = [];
-  private shootPoolIndex = 0;
-  private woodgunReloadAudio: HTMLAudioElement | null = null;
-  private woodgunShootPool: HTMLAudioElement[] = [];
-  private woodgunShootIndex = 0;
-  private dropAudio: HTMLAudioElement | null = null;
-  private recupeAudio: HTMLAudioElement | null = null;
+
+  // Lightweight fallback HTMLAudioElements only used before WebAudio buffer decoding finishes
+  private fallbackWalkAudio: HTMLAudioElement | null = null;
+  private fallbackSprintAudio: HTMLAudioElement | null = null;
+  private fallbackCrouchAudio: HTMLAudioElement | null = null;
+  private fallbackOneShots = new Map<string, HTMLAudioElement[]>();
+  private fallbackCursor = new Map<string, number>();
 
   private volumes: AudioVolumes = { ...DEFAULT_AUDIO_VOLUMES };
-  private primingSet = new WeakSet<HTMLAudioElement>();
   private baseVolumes = new WeakMap<HTMLAudioElement, number>();
   private lastLandIndex = -1;
   private unlocked = false;
   private ambientDesired = false;
   private disposed = false;
   private currentMode: MovementAudioMode = 'idle';
+
   private sfxCtx: AudioContext | null = null;
   private noiseBuffer: AudioBuffer | null = null;
+  private rawBuffers = new Map<string, ArrayBuffer>();
+  private decodedBuffers = new Map<string, AudioBuffer>();
+  private fetchingUrls = new Set<string>();
+  private decodingUrls = new Set<string>();
+
+  private activeMoveSource: AudioBufferSourceNode | null = null;
+  private activeMoveGain: GainNode | null = null;
+  private activeMoveMode: MovementAudioMode = 'idle';
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -79,24 +100,62 @@ export class SoundEngine {
         });
         return track;
       });
-      this.walkAudio = this.createTrack(marcheUrl, true, this.volumes.mouvements);
-      this.sprintAudio = this.createTrack(courirUrl, true, this.volumes.mouvements);
-      this.crouchAudio = this.createTrack(accroupieUrl, true, this.volumes.mouvements);
-      this.jumpTakeoffAudio = this.createTrack(sautDecollageUrl, false, this.volumes.mouvements);
-      this.jumpLandAudios = [land1Url, land2Url, land3Url, land4Url, land5Url].map((url) =>
-        this.createTrack(url, false, this.volumes.mouvements),
-      );
-      this.watergunEquipAudio = this.createTrack(watergunEquipUrl, false, this.volumes.armes);
-      this.watergunReloadAudio = this.createTrack(watergunReloadUrl, false, this.volumes.armes);
-      this.watergunShootPool = Array.from({ length: 16 }, () =>
-        this.createTrack(watergunShootUrl, false, this.volumes.armes),
-      );
-      this.woodgunReloadAudio = this.createTrack(woodgunReloadUrl, false, this.volumes.armes);
-      this.woodgunShootPool = Array.from({ length: 16 }, () =>
-        this.createTrack(woodgunShootUrl, false, this.volumes.armes),
-      );
-      this.dropAudio = this.createTrack(dropUrl, false, this.volumes.objets);
-      this.recupeAudio = this.createTrack(recupeUrl, false, this.volumes.objets);
+
+      this.fallbackWalkAudio = this.createTrack(marcheUrl, true, this.volumes.mouvements);
+      this.fallbackSprintAudio = this.createTrack(courirUrl, true, this.volumes.mouvements);
+      this.fallbackCrouchAudio = this.createTrack(accroupieUrl, true, this.volumes.mouvements);
+
+      // Eagerly fetch SFX bytes immediately so WebAudio decode is instant on first user gesture
+      for (const url of ALL_SFX_URLS) {
+        void this.prefetchRawBytes(url);
+      }
+    }
+  }
+
+  private async prefetchRawBytes(url: string): Promise<void> {
+    if (this.disposed || this.rawBuffers.has(url) || this.decodedBuffers.has(url) || this.fetchingUrls.has(url)) {
+      return;
+    }
+    this.fetchingUrls.add(url);
+    try {
+      const resp = await fetch(url);
+      if (!resp.ok || this.disposed) return;
+      const bytes = await resp.arrayBuffer();
+      if (this.disposed) return;
+      this.rawBuffers.set(url, bytes);
+      if (this.sfxCtx) {
+        void this.decodeCachedUrl(url);
+      }
+    } catch {
+      // Fallback HTMLAudio remains available
+    } finally {
+      this.fetchingUrls.delete(url);
+    }
+  }
+
+  private async decodeCachedUrl(url: string): Promise<void> {
+    if (this.disposed || !this.sfxCtx || this.decodedBuffers.has(url) || this.decodingUrls.has(url)) {
+      return;
+    }
+    const raw = this.rawBuffers.get(url);
+    if (!raw) {
+      void this.prefetchRawBytes(url);
+      return;
+    }
+    this.decodingUrls.add(url);
+    try {
+      const decoded = await this.sfxCtx.decodeAudioData(raw.slice(0));
+      if (!this.disposed) {
+        this.decodedBuffers.set(url, decoded);
+        this.rawBuffers.delete(url);
+        if (this.activeMoveMode === this.currentMode && this.currentMode !== 'idle' && !this.activeMoveSource) {
+          this.syncMovementLoop();
+        }
+      }
+    } catch {
+      // Keep fallback HTMLAudio if browser fails to decode this asset via WebAudio
+    } finally {
+      this.decodingUrls.delete(url);
     }
   }
 
@@ -115,33 +174,23 @@ export class SoundEngine {
     for (const el of this.musicTracks) {
       this.applyTrackVolume(el, this.volumes.musique);
     }
-    this.applyTrackVolume(this.walkAudio, this.volumes.mouvements);
-    this.applyTrackVolume(this.sprintAudio, this.volumes.mouvements);
-    this.applyTrackVolume(this.crouchAudio, this.volumes.mouvements);
-    this.applyTrackVolume(this.jumpTakeoffAudio, this.volumes.mouvements);
-    for (const el of this.jumpLandAudios) {
-      this.applyTrackVolume(el, this.volumes.mouvements);
+    this.applyTrackVolume(this.fallbackWalkAudio, this.volumes.mouvements);
+    this.applyTrackVolume(this.fallbackSprintAudio, this.volumes.mouvements);
+    this.applyTrackVolume(this.fallbackCrouchAudio, this.volumes.mouvements);
+    if (this.activeMoveGain && this.sfxCtx) {
+      this.activeMoveGain.gain.setTargetAtTime(
+        Math.max(0, Math.min(1, this.volumes.mouvements)),
+        this.sfxCtx.currentTime,
+        0.015,
+      );
     }
-    this.applyTrackVolume(this.watergunEquipAudio, this.volumes.armes);
-    this.applyTrackVolume(this.watergunReloadAudio, this.volumes.armes);
-    for (const el of this.watergunShootPool) {
-      this.applyTrackVolume(el, this.volumes.armes);
-    }
-    this.applyTrackVolume(this.woodgunReloadAudio, this.volumes.armes);
-    for (const el of this.woodgunShootPool) {
-      this.applyTrackVolume(el, this.volumes.armes);
-    }
-    this.applyTrackVolume(this.dropAudio, this.volumes.objets);
-    this.applyTrackVolume(this.recupeAudio, this.volumes.objets);
   }
 
   private applyTrackVolume(el: HTMLAudioElement | null, volume: number): void {
     if (!el) return;
     const clamped = Math.max(0, Math.min(1, volume));
     this.baseVolumes.set(el, clamped);
-    if (!this.primingSet.has(el)) {
-      el.volume = clamped;
-    }
+    el.volume = clamped;
   }
 
   private startRandomMusic(): void {
@@ -169,9 +218,7 @@ export class SoundEngine {
       if (this.ambientAudio && this.ambientAudio.paused) {
         const p = this.ambientAudio.play();
         if (p && typeof p.catch === 'function') {
-          p.catch(() => {
-            // Will auto-start on first user interaction via unlock()
-          });
+          p.catch(() => {});
         }
       }
       if (!this.currentMusic) {
@@ -197,28 +244,18 @@ export class SoundEngine {
       }
     }
 
+    const ctx = this.ensureSfxContext();
+    if (ctx) {
+      for (const url of ALL_SFX_URLS) {
+        if (!this.decodedBuffers.has(url)) {
+          void this.decodeCachedUrl(url);
+        }
+      }
+    }
+
     if (this.unlocked) return;
     this.unlocked = true;
-
-    this.primeElement(this.walkAudio, 'walk');
-    this.primeElement(this.sprintAudio, 'sprint');
-    this.primeElement(this.crouchAudio, 'crouch');
-    this.primeOneShot(this.jumpTakeoffAudio);
-    for (const el of this.jumpLandAudios) {
-      this.primeOneShot(el);
-    }
-    this.primeOneShot(this.watergunEquipAudio);
-    this.primeOneShot(this.watergunReloadAudio);
-    for (const el of this.watergunShootPool) {
-      this.primeOneShot(el);
-    }
-    this.primeOneShot(this.woodgunReloadAudio);
-    for (const el of this.woodgunShootPool) {
-      this.primeOneShot(el);
-    }
-    this.primeOneShot(this.dropAudio);
-    this.primeOneShot(this.recupeAudio);
-    this.ensureSfxContext();
+    this.syncMovementLoop();
   }
 
   private ensureSfxContext(): AudioContext | null {
@@ -228,14 +265,17 @@ export class SoundEngine {
         window.AudioContext ||
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!Ctx) return null;
-      this.sfxCtx = new Ctx();
-      const length = Math.floor(this.sfxCtx.sampleRate * 1.4);
+      this.sfxCtx = new Ctx({ latencyHint: 'interactive' });
+      const length = Math.floor(this.sfxCtx.sampleRate * 1.6);
       const buffer = this.sfxCtx.createBuffer(1, length, this.sfxCtx.sampleRate);
       const data = buffer.getChannelData(0);
       for (let i = 0; i < length; i++) {
         data[i] = Math.random() * 2 - 1;
       }
       this.noiseBuffer = buffer;
+      for (const url of ALL_SFX_URLS) {
+        void this.decodeCachedUrl(url);
+      }
     }
     if (this.sfxCtx.state === 'suspended') {
       this.sfxCtx.resume().catch(() => {});
@@ -243,148 +283,157 @@ export class SoundEngine {
     return this.sfxCtx;
   }
 
-  private primeElement(el: HTMLAudioElement | null, activeForMode: MovementAudioMode): void {
-    if (!el) return;
-    const prevVol = this.baseVolumes.get(el) ?? el.volume;
-    el.volume = 0;
-    const p = el.play();
-    if (p && typeof p.then === 'function') {
-      p.then(() => {
-        el.volume = this.baseVolumes.get(el) ?? prevVol;
-        if (this.currentMode !== activeForMode) {
-          el.pause();
-          el.currentTime = 0;
-        }
-      }).catch(() => {
-        el.volume = this.baseVolumes.get(el) ?? prevVol;
-        this.unlocked = false;
-      });
-    } else {
-      el.volume = this.baseVolumes.get(el) ?? prevVol;
-      if (this.currentMode !== activeForMode) {
-        el.pause();
-      }
-    }
-  }
+  private playDecodedOrFallback(url: string, volume: number): void {
+    const clampedVol = Math.max(0, Math.min(1, volume));
+    if (clampedVol <= 0.001 || this.disposed) return;
 
-  private primeOneShot(el: HTMLAudioElement | null): void {
-    if (!el) return;
-    const prevVol = this.baseVolumes.get(el) ?? el.volume;
-    this.primingSet.add(el);
-    el.volume = 0;
-    const p = el.play();
-    if (p && typeof p.then === 'function') {
-      p.then(() => {
-        if (this.primingSet.has(el)) {
-          this.primingSet.delete(el);
-          el.pause();
-          el.currentTime = 0;
-          el.volume = this.baseVolumes.get(el) ?? prevVol;
-        }
-      }).catch(() => {
-        this.primingSet.delete(el);
-        el.volume = this.baseVolumes.get(el) ?? prevVol;
-        this.unlocked = false;
-      });
-    } else {
-      this.primingSet.delete(el);
-      el.pause();
-      el.currentTime = 0;
-      el.volume = this.baseVolumes.get(el) ?? prevVol;
+    const ctx = this.ensureSfxContext();
+    const buffer = this.decodedBuffers.get(url);
+    if (ctx && buffer) {
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(clampedVol, ctx.currentTime);
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      src.start(0);
+      return;
     }
-  }
 
-  private playOneShot(el: HTMLAudioElement | null): void {
-    if (!el) return;
-    this.primingSet.delete(el);
-    el.volume = this.baseVolumes.get(el) ?? 0.9;
-    el.currentTime = 0;
-    const p = el.play();
+    // Fallback while buffer finishes decoding
+    if (ctx && !this.decodedBuffers.has(url)) {
+      void this.decodeCachedUrl(url);
+    }
+    let pool = this.fallbackOneShots.get(url);
+    if (!pool) {
+      pool = Array.from({ length: 4 }, () => this.createTrack(url, false, clampedVol));
+      this.fallbackOneShots.set(url, pool);
+    }
+    let chosen = pool.find((el) => el.paused || el.ended);
+    if (!chosen) {
+      const idx = this.fallbackCursor.get(url) ?? 0;
+      chosen = pool[idx % pool.length];
+      this.fallbackCursor.set(url, idx + 1);
+    }
+    chosen.volume = clampedVol;
+    chosen.currentTime = 0;
+    const p = chosen.play();
     if (p && typeof p.catch === 'function') {
       p.catch(() => {});
     }
   }
 
+  private stopWebAudioMovement(): void {
+    if (this.activeMoveSource) {
+      try {
+        this.activeMoveSource.stop();
+        this.activeMoveSource.disconnect();
+      } catch {
+        // Ignore if already stopped
+      }
+      this.activeMoveSource = null;
+    }
+    if (this.activeMoveGain) {
+      try {
+        this.activeMoveGain.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.activeMoveGain = null;
+    }
+  }
+
+  private syncMovementLoop(): void {
+    if (!this.unlocked || this.disposed) return;
+    const mode = this.currentMode;
+
+    this.stopWebAudioMovement();
+    this.pauseTrack(this.fallbackWalkAudio);
+    this.pauseTrack(this.fallbackSprintAudio);
+    this.pauseTrack(this.fallbackCrouchAudio);
+
+    this.activeMoveMode = mode;
+    if (mode === 'idle') return;
+
+    const url =
+      mode === 'walk' ? marcheUrl : mode === 'sprint' ? courirUrl : accroupieUrl;
+    const ctx = this.ensureSfxContext();
+    const buf = this.decodedBuffers.get(url);
+
+    if (ctx && buf) {
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(Math.max(0, Math.min(1, this.volumes.mouvements)), ctx.currentTime);
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      src.start(0);
+      this.activeMoveSource = src;
+      this.activeMoveGain = gain;
+      return;
+    }
+
+    const fallbackEl =
+      mode === 'walk'
+        ? this.fallbackWalkAudio
+        : mode === 'sprint'
+          ? this.fallbackSprintAudio
+          : this.fallbackCrouchAudio;
+    this.playTrack(fallbackEl);
+  }
+
   public updateMovementAudio(mode: MovementAudioMode): void {
     if (mode === this.currentMode) return;
     this.currentMode = mode;
-
     if (!this.unlocked) return;
-
-    if (mode === 'walk') {
-      this.pauseTrack(this.sprintAudio);
-      this.pauseTrack(this.crouchAudio);
-      this.playTrack(this.walkAudio);
-    } else if (mode === 'sprint') {
-      this.pauseTrack(this.walkAudio);
-      this.pauseTrack(this.crouchAudio);
-      this.playTrack(this.sprintAudio);
-    } else if (mode === 'crouch') {
-      this.pauseTrack(this.walkAudio);
-      this.pauseTrack(this.sprintAudio);
-      this.playTrack(this.crouchAudio);
-    } else {
-      this.pauseTrack(this.walkAudio);
-      this.pauseTrack(this.sprintAudio);
-      this.pauseTrack(this.crouchAudio);
-    }
+    this.syncMovementLoop();
   }
 
   public playJumpTakeoff(): void {
     if (!this.unlocked) return;
-    this.playOneShot(this.jumpTakeoffAudio);
+    this.playDecodedOrFallback(sautDecollageUrl, this.volumes.mouvements);
   }
 
   public playJumpLand(): void {
-    if (!this.unlocked || this.jumpLandAudios.length === 0) return;
-    let idx = Math.floor(Math.random() * this.jumpLandAudios.length);
-    if (this.jumpLandAudios.length > 1 && idx === this.lastLandIndex) {
+    const landUrls = [land1Url, land2Url, land3Url, land4Url, land5Url];
+    if (!this.unlocked || landUrls.length === 0) return;
+    let idx = Math.floor(Math.random() * landUrls.length);
+    if (landUrls.length > 1 && idx === this.lastLandIndex) {
       idx =
-        (idx + 1 + Math.floor(Math.random() * (this.jumpLandAudios.length - 1))) %
-        this.jumpLandAudios.length;
+        (idx + 1 + Math.floor(Math.random() * (landUrls.length - 1))) %
+        landUrls.length;
     }
     this.lastLandIndex = idx;
-    this.playOneShot(this.jumpLandAudios[idx]);
+    this.playDecodedOrFallback(landUrls[idx], this.volumes.mouvements);
   }
 
   public playWatergunEquip(): void {
-    this.playOneShot(this.watergunEquipAudio);
+    this.playDecodedOrFallback(watergunEquipUrl, this.volumes.armes);
   }
 
   public playWatergunReload(): void {
-    this.playOneShot(this.watergunReloadAudio);
+    this.playDecodedOrFallback(watergunReloadUrl, this.volumes.armes);
   }
 
   public playWatergunShoot(): void {
-    if (this.watergunShootPool.length === 0) return;
-    let chosen = this.watergunShootPool.find((el) => el.paused || el.ended);
-    if (!chosen) {
-      chosen = this.watergunShootPool[this.shootPoolIndex % this.watergunShootPool.length];
-      this.shootPoolIndex += 1;
-    }
-    this.playOneShot(chosen);
+    this.playDecodedOrFallback(watergunShootUrl, this.volumes.armes);
   }
 
   public playWoodgunReload(): void {
-    this.playOneShot(this.woodgunReloadAudio);
+    this.playDecodedOrFallback(woodgunReloadUrl, this.volumes.armes);
   }
 
   public playWoodgunShoot(): void {
-    if (this.woodgunShootPool.length === 0) return;
-    let chosen = this.woodgunShootPool.find((el) => el.paused || el.ended);
-    if (!chosen) {
-      chosen = this.woodgunShootPool[this.woodgunShootIndex % this.woodgunShootPool.length];
-      this.woodgunShootIndex += 1;
-    }
-    this.playOneShot(chosen);
+    this.playDecodedOrFallback(woodgunShootUrl, this.volumes.armes);
   }
 
   public playDrop(): void {
-    this.playOneShot(this.dropAudio);
+    this.playDecodedOrFallback(dropUrl, this.volumes.objets);
   }
 
   public playRecupe(): void {
-    this.playOneShot(this.recupeAudio);
+    this.playDecodedOrFallback(recupeUrl, this.volumes.objets);
   }
 
   public playKnifeSlash(hit = false): void {
@@ -476,37 +525,50 @@ export class SoundEngine {
 
     const now = ctx.currentTime;
 
-    // Deep sub-bass punch
+    // Heavy sub-bass punch
     const sub = ctx.createOscillator();
     const subGain = ctx.createGain();
     sub.type = 'sine';
-    sub.frequency.setValueAtTime(125, now);
-    sub.frequency.exponentialRampToValueAtTime(28, now + 0.55);
-    subGain.gain.setValueAtTime(0.65 * vol, now);
-    subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.65);
+    sub.frequency.setValueAtTime(145, now);
+    sub.frequency.exponentialRampToValueAtTime(24, now + 0.72);
+    subGain.gain.setValueAtTime(0.82 * vol, now);
+    subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.85);
     sub.connect(subGain);
     subGain.connect(ctx.destination);
     sub.start(now);
-    sub.stop(now + 0.68);
+    sub.stop(now + 0.88);
 
-    // Filtered noise blast wave
+    // Mid impact crack
+    const crack = ctx.createOscillator();
+    const crackGain = ctx.createGain();
+    crack.type = 'sawtooth';
+    crack.frequency.setValueAtTime(260, now);
+    crack.frequency.exponentialRampToValueAtTime(48, now + 0.22);
+    crackGain.gain.setValueAtTime(0.42 * vol, now);
+    crackGain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    crack.connect(crackGain);
+    crackGain.connect(ctx.destination);
+    crack.start(now);
+    crack.stop(now + 0.25);
+
+    // Wide filtered noise blast + rumble tail
     const src = ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
 
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(2400, now);
-    filter.frequency.exponentialRampToValueAtTime(160, now + 1.1);
+    filter.frequency.setValueAtTime(3400, now);
+    filter.frequency.exponentialRampToValueAtTime(140, now + 1.45);
 
     const noiseGain = ctx.createGain();
-    noiseGain.gain.setValueAtTime(0.62 * vol, now);
-    noiseGain.gain.exponentialRampToValueAtTime(0.001, now + 1.2);
+    noiseGain.gain.setValueAtTime(0.78 * vol, now);
+    noiseGain.gain.exponentialRampToValueAtTime(0.001, now + 1.5);
 
     src.connect(filter);
     filter.connect(noiseGain);
     noiseGain.connect(ctx.destination);
     src.start(now);
-    src.stop(now + 1.25);
+    src.stop(now + 1.55);
   }
 
   public playNerfShoot(): void {
@@ -516,7 +578,6 @@ export class SoundEngine {
     if (vol <= 0.001) return;
 
     const now = ctx.currentTime;
-    // Spring plunger pop
     const osc = ctx.createOscillator();
     const oscGain = ctx.createGain();
     osc.type = 'triangle';
@@ -529,7 +590,6 @@ export class SoundEngine {
     osc.start(now);
     osc.stop(now + 0.11);
 
-    // Air puff
     const src = ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
     const filter = ctx.createBiquadFilter();
@@ -611,11 +671,40 @@ export class SoundEngine {
     osc.stop(now + 0.11);
   }
 
+  public playHitMarker(isHeadshot: boolean): void {
+    const ctx = this.ensureSfxContext();
+    if (!ctx) return;
+    const vol = Math.max(0, Math.min(1, this.volumes.armes));
+    if (vol <= 0.001) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = isHeadshot ? 'sine' : 'triangle';
+    if (isHeadshot) {
+      osc.frequency.setValueAtTime(1680, now);
+      osc.frequency.exponentialRampToValueAtTime(2350, now + 0.09);
+      gain.gain.setValueAtTime(0.34 * vol, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    } else {
+      osc.frequency.setValueAtTime(920, now);
+      osc.frequency.exponentialRampToValueAtTime(620, now + 0.045);
+      gain.gain.setValueAtTime(0.2 * vol, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+    }
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + (isHeadshot ? 0.17 : 0.07));
+  }
+
   public stopMovement(): void {
     this.currentMode = 'idle';
-    this.pauseTrack(this.walkAudio);
-    this.pauseTrack(this.sprintAudio);
-    this.pauseTrack(this.crouchAudio);
+    this.activeMoveMode = 'idle';
+    this.stopWebAudioMovement();
+    this.pauseTrack(this.fallbackWalkAudio);
+    this.pauseTrack(this.fallbackSprintAudio);
+    this.pauseTrack(this.fallbackCrouchAudio);
   }
 
   public stopAll(): void {
@@ -639,22 +728,16 @@ export class SoundEngine {
   public dispose(): void {
     this.disposed = true;
     this.stopAll();
-    const all = [
+    const all: (HTMLAudioElement | null)[] = [
       this.ambientAudio,
       ...this.musicTracks,
-      this.walkAudio,
-      this.sprintAudio,
-      this.crouchAudio,
-      this.jumpTakeoffAudio,
-      ...this.jumpLandAudios,
-      this.watergunEquipAudio,
-      this.watergunReloadAudio,
-      ...this.watergunShootPool,
-      this.woodgunReloadAudio,
-      ...this.woodgunShootPool,
-      this.dropAudio,
-      this.recupeAudio,
+      this.fallbackWalkAudio,
+      this.fallbackSprintAudio,
+      this.fallbackCrouchAudio,
     ];
+    for (const pool of this.fallbackOneShots.values()) {
+      all.push(...pool);
+    }
     for (const el of all) {
       if (el) {
         el.pause();
@@ -664,18 +747,12 @@ export class SoundEngine {
     this.ambientAudio = null;
     this.musicTracks = [];
     this.currentMusic = null;
-    this.walkAudio = null;
-    this.sprintAudio = null;
-    this.crouchAudio = null;
-    this.jumpTakeoffAudio = null;
-    this.jumpLandAudios = [];
-    this.watergunEquipAudio = null;
-    this.watergunReloadAudio = null;
-    this.watergunShootPool = [];
-    this.woodgunReloadAudio = null;
-    this.woodgunShootPool = [];
-    this.dropAudio = null;
-    this.recupeAudio = null;
+    this.fallbackWalkAudio = null;
+    this.fallbackSprintAudio = null;
+    this.fallbackCrouchAudio = null;
+    this.fallbackOneShots.clear();
+    this.rawBuffers.clear();
+    this.decodedBuffers.clear();
     if (this.sfxCtx) {
       this.sfxCtx.close().catch(() => {});
       this.sfxCtx = null;

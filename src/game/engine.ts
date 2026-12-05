@@ -5,18 +5,31 @@ import { BombProp } from './bomb';
 import { DartProp } from './dart';
 import { WaterGunProp } from './item';
 import { KnifeProp } from './knife';
+import {
+  MultiplayerClient,
+  type MultiplayerActionEvent,
+  type MultiplayerHitEvent,
+} from './multiplayer';
 import { NerfDartSystem } from './nerfDarts';
 import { FirstPersonController, type StepEvent } from './physics';
 import { RandomProp, RandomPropManager } from './props';
+import { RemotePlayerManager, type RemotePlayerHit } from './remotePlayers';
+import { scanRoomSpawnPools } from './spawn';
 import { WaterSplatSystem } from './splats';
 import { ToothpickSystem } from './toothpicks';
 import {
   DEFAULT_GAME_SETTINGS,
+  DEFAULT_KEY_BINDINGS,
   type AudioVolumes,
   type GamePhase,
   type GameSettings,
   type HeldPose,
+  type HitFeedback,
   type HudState,
+  type KeyAction,
+  type KeyBindings,
+  type KillFeedEntry,
+  type MultiplayerRoomState,
   type WeaponKind,
 } from './types';
 import { loadGameMap, type LoadedMap } from './world';
@@ -42,13 +55,21 @@ export class GameEngine {
   private envRenderTarget: THREE.WebGLRenderTarget;
   private map: LoadedMap | null = null;
   private knife: KnifeProp | null = null;
-  private bomb: BombProp | null = null;
+  private bombs: BombProp[] = [];
   private dart: DartProp | null = null;
   private weapons: WaterGunProp[] = [];
   private randomProps: RandomPropManager | null = null;
   private splats: WaterSplatSystem;
   private toothpicks: ToothpickSystem | null = null;
   private nerfDarts: NerfDartSystem | null = null;
+  private remotePlayers: RemotePlayerManager | null = null;
+  private multiplayer: MultiplayerClient;
+  private mpState: MultiplayerRoomState;
+  private hitFeedback: HitFeedback | null = null;
+  private killFeed: KillFeedEntry[] = [];
+  private killFeedSeq = 0;
+  private lastNetSyncTime = 0;
+
   private controller = new FirstPersonController();
   private sound = new SoundEngine();
 
@@ -81,12 +102,14 @@ export class GameEngine {
   private suppressNextUnlockPause = false;
   private calibratingGun = false;
   private settings: GameSettings = { ...DEFAULT_GAME_SETTINGS };
+  private keyBindings: KeyBindings = { ...DEFAULT_KEY_BINDINGS };
   private loaded = false;
   private loadError: string | null = null;
 
   private playerPain = 0;
-  private static readonly PLAYER_MAX_PAIN = 100;
+  private static readonly PLAYER_MAX_PAIN = 200;
   private damageFlash = 0;
+  private cameraShake = 0;
   private eliminatedTimer = 0;
 
   private clock = new THREE.Clock();
@@ -136,6 +159,32 @@ export class GameEngine {
     this.scene.add(this.camera);
     this.splats = new WaterSplatSystem(this.scene);
 
+    this.multiplayer = new MultiplayerClient({
+      onStateChange: (state) => {
+        this.mpState = state;
+        this.emitState(true);
+      },
+      onRemoteState: (player) => {
+        this.remotePlayers?.upsertPlayer(player);
+      },
+      onRosterSync: (players, selfId) => {
+        this.remotePlayers?.syncRoster(players, selfId);
+      },
+      onRemoteRemoved: (playerId) => {
+        this.remotePlayers?.removePlayer(playerId);
+      },
+      onRemoteAction: (ev) => {
+        this.handleRemoteAction(ev);
+      },
+      onPlayerHit: (ev) => {
+        this.handleMultiplayerHit(ev);
+      },
+      onPlayerRespawned: (playerId, pain) => {
+        this.handleMultiplayerRespawned(playerId, pain);
+      },
+    });
+    this.mpState = { ...this.multiplayer.state };
+
     const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
     this.envRenderTarget = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
     this.scene.environment = this.envRenderTarget.texture;
@@ -159,6 +208,7 @@ export class GameEngine {
       this.currentEyeHeight = this.controller.getTargetEyeHeight();
       this.updateCameraTransform(0.016, false);
 
+      const pools = scanRoomSpawnPools(loadedMap);
       const avoidSpots: THREE.Vector3[] = [loadedMap.spawnPoint.clone()];
       const waterGun = await WaterGunProp.load(
         'watergun',
@@ -167,6 +217,7 @@ export class GameEngine {
         maxAniso,
         this.isSoftwareGl,
         avoidSpots,
+        pools,
       );
       if (this.disposed) {
         waterGun.dispose();
@@ -182,6 +233,7 @@ export class GameEngine {
         maxAniso,
         this.isSoftwareGl,
         avoidSpots,
+        pools,
       );
       if (this.disposed) {
         woodGun.dispose();
@@ -197,6 +249,7 @@ export class GameEngine {
         maxAniso,
         this.isSoftwareGl,
         avoidSpots,
+        pools,
       );
       if (this.disposed) {
         nerfGun.dispose();
@@ -205,19 +258,24 @@ export class GameEngine {
       this.weapons.push(nerfGun);
       avoidSpots.push(new THREE.Vector3(nerfGun.x, nerfGun.y, nerfGun.z));
 
-      const bomb = await BombProp.load(
-        this.scene,
-        loadedMap,
-        maxAniso,
-        this.isSoftwareGl,
-        avoidSpots,
-      );
-      if (this.disposed) {
-        bomb.dispose();
-        return;
+      const BOMB_COUNT = 4;
+      for (let i = 0; i < BOMB_COUNT; i++) {
+        const bomb = await BombProp.load(
+          this.scene,
+          loadedMap,
+          maxAniso,
+          this.isSoftwareGl,
+          avoidSpots,
+          pools,
+          i < 2,
+        );
+        if (this.disposed) {
+          bomb.dispose();
+          return;
+        }
+        this.bombs.push(bomb);
+        avoidSpots.push(new THREE.Vector3(bomb.x, bomb.y, bomb.z));
       }
-      this.bomb = bomb;
-      avoidSpots.push(new THREE.Vector3(bomb.x, bomb.y, bomb.z));
 
       const dart = await DartProp.load(
         this.scene,
@@ -225,6 +283,7 @@ export class GameEngine {
         maxAniso,
         this.isSoftwareGl,
         avoidSpots,
+        pools,
       );
       if (this.disposed) {
         dart.dispose();
@@ -262,12 +321,25 @@ export class GameEngine {
         avoidSpots,
         maxAniso,
         this.isSoftwareGl,
+        pools,
       );
       if (this.disposed) {
         this.randomProps.dispose();
         this.randomProps = null;
         return;
       }
+
+      const remoteMgr = await RemotePlayerManager.create(
+        this.scene,
+        maxAniso,
+        this.isSoftwareGl,
+      );
+      if (this.disposed) {
+        remoteMgr.dispose();
+        return;
+      }
+      this.remotePlayers = remoteMgr;
+      this.remotePlayers.syncRoster(this.mpState.players, this.mpState.selfId);
 
       if (!this.isSoftwareGl) {
         this.renderer.shadowMap.needsUpdate = true;
@@ -339,6 +411,10 @@ export class GameEngine {
     return this.weapons.find((w) => w.canPickup()) ?? null;
   }
 
+  private getTargetedBomb(): BombProp | null {
+    return this.bombs.find((b) => b.canPickup()) ?? null;
+  }
+
   private emitState(force: boolean): void {
     const now = performance.now();
     if (!force && now - this.lastStateEmit < 100) return;
@@ -352,7 +428,7 @@ export class GameEngine {
     const heldKind = this.getHeldCalibratableKind();
 
     const targetedWeapon = this.getTargetedWeapon();
-    const targetedBomb = this.bomb && this.bomb.canPickup() ? this.bomb : null;
+    const targetedBomb = this.getTargetedBomb();
     const targetedDart = this.dart && this.dart.canPickup() ? this.dart : null;
     const pickupPromptLabel = targetedWeapon
       ? targetedWeapon.promptLabel
@@ -375,7 +451,18 @@ export class GameEngine {
       heldItemLabel = heldProp.label;
     }
 
-    const armedBomb = this.bomb && this.bomb.armed ? this.bomb : null;
+    const armedBomb =
+      this.bombs
+        .filter((b) => b.armed)
+        .sort((a, b) => a.fuseTimer - b.fuseTimer)[0] ?? null;
+
+    const nowMs = performance.now();
+    if (this.hitFeedback && nowMs - this.hitFeedback.timestamp > 1200) {
+      this.hitFeedback = null;
+    }
+    if (this.killFeed.length > 0) {
+      this.killFeed = this.killFeed.filter((k) => nowMs - k.timestamp <= 7500);
+    }
 
     this.callbacks.onStateChange({
       pointerLocked: this.pointerLocked,
@@ -408,6 +495,9 @@ export class GameEngine {
       x: this.controller.x,
       y: this.controller.y,
       z: this.controller.z,
+      multiplayer: this.mpState,
+      hitFeedback: this.hitFeedback,
+      killFeed: [...this.killFeed],
     });
   }
 
@@ -425,6 +515,123 @@ export class GameEngine {
     this.enforceImpactLimit();
     this.emitState(true);
   }
+
+  public setKeyBindings(next: KeyBindings): void {
+    this.keyBindings = { ...next };
+    this.clearInputs();
+  }
+
+  public setPlayerName(name: string): void {
+    this.multiplayer.setPlayerName(name);
+  }
+
+  public createMultiplayerRoom(name: string): void {
+    this.multiplayer.createRoom(name);
+  }
+
+  public joinMultiplayerRoom(code: string, name: string): void {
+    this.multiplayer.joinRoom(code, name);
+  }
+
+  public leaveMultiplayerRoom(): void {
+    this.multiplayer.leaveRoom();
+  }
+
+  private handleRemoteAction(ev: MultiplayerActionEvent): void {
+    const origin = new THREE.Vector3(ev.origin[0], ev.origin[1], ev.origin[2]);
+    const dir = new THREE.Vector3(ev.dir[0], ev.dir[1], ev.dir[2]);
+    if (dir.lengthSq() > 1e-6) dir.normalize();
+    else dir.set(0, 0, -1);
+
+    if (ev.action === 'watergun') {
+      this.splats.spawnShot(origin, dir, true);
+      this.sound.playWatergunShoot();
+    } else if (ev.action === 'woodgun') {
+      this.toothpicks?.spawnShot(origin, dir, true);
+      this.sound.playWoodgunShoot();
+    } else if (ev.action === 'nerfgun') {
+      this.nerfDarts?.spawnShot(origin, dir, true);
+      this.sound.playNerfShoot();
+    } else if (ev.action === 'bomb_explode') {
+      this.handleBombExplosion(origin, undefined, true);
+    } else if (ev.action === 'knife') {
+      this.sound.playKnifeSlash(false);
+    }
+  }
+
+  private handleMultiplayerHit(ev: MultiplayerHitEvent): void {
+    if (ev.attackerId === this.mpState.selfId && ev.victimId !== this.mpState.selfId) {
+      this.sound.playHitMarker(ev.isHeadshot);
+      this.hitFeedback = {
+        isHeadshot: ev.isHeadshot,
+        damage: ev.damage,
+        victimName: ev.victimName,
+        timestamp: performance.now(),
+      };
+    }
+
+    if (ev.victimId === this.mpState.selfId) {
+      this.playerPain = ev.pain;
+      this.damageFlash = 1.0;
+      this.cameraShake = Math.max(this.cameraShake, ev.isHeadshot ? 0.13 : 0.055);
+      if (ev.eliminated) {
+        this.eliminatedTimer = 2.0;
+        this.clearInputs();
+        this.sound.stopMovement();
+      }
+    }
+
+    if (ev.eliminated) {
+      this.killFeed.push({
+        id: `kf-${++this.killFeedSeq}`,
+        attackerName: ev.attackerName,
+        victimName: ev.victimName,
+        weaponKind: ev.weaponKind,
+        isHeadshot: ev.isHeadshot,
+        timestamp: performance.now(),
+      });
+      if (this.killFeed.length > 4) {
+        this.killFeed.shift();
+      }
+    }
+
+    this.emitState(true);
+  }
+
+  private handleMultiplayerRespawned(playerId: string, pain: number): void {
+    if (playerId !== this.mpState.selfId) return;
+    this.controller.reset();
+    this.currentEyeHeight = this.controller.getTargetEyeHeight();
+    this.yaw = 0;
+    this.pitch = -0.04;
+    this.playerPain = pain;
+    this.damageFlash = 0;
+    this.cameraShake = 0;
+    this.eliminatedTimer = 0;
+    this.slot2Item = null;
+    this.activeSlot = 1;
+    this.knife?.equip(this.camera);
+    this.emitState(true);
+  }
+
+  private onRemoteProjectileHit = (
+    weaponKind: 'watergun' | 'woodgun' | 'nerfgun',
+    hit: RemotePlayerHit,
+  ): void => {
+    const damage =
+      weaponKind === 'watergun'
+        ? hit.isHeadshot
+          ? 45
+          : 18
+        : weaponKind === 'woodgun'
+          ? hit.isHeadshot
+            ? 55
+            : 22
+          : hit.isHeadshot
+            ? 85
+            : 35;
+    this.multiplayer.sendHit(hit.playerId, damage, hit.isHeadshot, weaponKind);
+  };
 
   private enforceImpactLimit(): void {
     if (!this.splats) return;
@@ -459,7 +666,9 @@ export class GameEngine {
       return;
     }
     if (kind === 'bomb') {
-      this.bomb?.setHeldPose(pose);
+      for (const b of this.bombs) {
+        b.setHeldPose(pose);
+      }
       return;
     }
     if (kind === 'dart') {
@@ -532,16 +741,37 @@ export class GameEngine {
     this.calibratingGun = false;
     this.playerPain = 0;
     this.damageFlash = 0;
+    this.cameraShake = 0;
     this.eliminatedTimer = 0;
     this.splats.clear(this.randomProps);
     this.toothpicks?.clear();
     this.nerfDarts?.clear();
-    for (const w of this.weapons) {
-      w.resetToGround(this.scene);
+    if (this.map) {
+      const pools = scanRoomSpawnPools(this.map);
+      const avoidSpots: THREE.Vector3[] = [this.map.spawnPoint.clone()];
+      for (const w of this.weapons) {
+        w.randomizeSpawn(pools, this.map, avoidSpots);
+        w.resetToGround(this.scene);
+      }
+      for (let i = 0; i < this.bombs.length; i++) {
+        this.bombs[i].randomizeSpawn(pools, this.map, avoidSpots, i < 2);
+        this.bombs[i].resetToGround(this.scene);
+      }
+      if (this.dart) {
+        this.dart.randomizeSpawn(pools, this.map, avoidSpots);
+        this.dart.resetToGround(this.scene);
+      }
+      this.randomProps?.resetAll(this.scene, this.map, pools, avoidSpots);
+    } else {
+      for (const w of this.weapons) {
+        w.resetToGround(this.scene);
+      }
+      for (const b of this.bombs) {
+        b.resetToGround(this.scene);
+      }
+      this.dart?.resetToGround(this.scene);
+      this.randomProps?.resetAll(this.scene);
     }
-    this.bomb?.resetToGround(this.scene);
-    this.dart?.resetToGround(this.scene);
-    this.randomProps?.resetAll(this.scene);
     this.slot2Item = null;
     this.activeSlot = 1;
     this.knife?.equip(this.camera);
@@ -658,6 +888,16 @@ export class GameEngine {
     }
   }
 
+  private matchesAction(e: KeyboardEvent, action: KeyAction): boolean {
+    const code = this.keyBindings[action].code;
+    if (e.code === code) return true;
+    if (code === 'ShiftLeft' && e.code === 'ShiftRight') return true;
+    if (code === 'ControlLeft' && e.code === 'ControlRight') return true;
+    if (code === 'Digit1' && e.code === 'Numpad1') return true;
+    if (code === 'Digit2' && e.code === 'Numpad2') return true;
+    return false;
+  }
+
   private onKeyDown = (e: KeyboardEvent): void => {
     if (this.phase !== 'playing') return;
 
@@ -694,24 +934,24 @@ export class GameEngine {
     if (this.eliminatedTimer > 0) return;
 
     // Equipment slot switching: [1] Knife, [2] Picked-up weapon/item
-    if ((e.code === 'Digit1' || e.code === 'Numpad1') && !e.repeat) {
+    if (this.matchesAction(e, 'slot1') && !e.repeat) {
       this.switchToSlot(1);
       return;
     }
-    if ((e.code === 'Digit2' || e.code === 'Numpad2') && !e.repeat) {
+    if (this.matchesAction(e, 'slot2') && !e.repeat) {
       this.switchToSlot(2);
       return;
     }
 
-    // Toggle noclip (passe-murs) with N
-    if (e.code === 'KeyN' && !e.repeat) {
+    // Toggle noclip (passe-murs)
+    if (this.matchesAction(e, 'noclip') && !e.repeat) {
       this.controller.toggleNoclip();
       this.emitState(true);
       return;
     }
 
-    // Toggle held item calibration / size editor (G)
-    if (e.code === 'KeyG' && !e.repeat) {
+    // Toggle held item calibration / size editor
+    if (this.matchesAction(e, 'calibrate') && !e.repeat) {
       const hasCalibratable =
         Boolean(this.getHeldCalibratableKind()) ||
         (this.activeSlot === 2 && this.slot2Item?.kind === 'prop');
@@ -721,10 +961,10 @@ export class GameEngine {
       return;
     }
 
-    // Pickup utility item or prop (E) into Slot 2 (swapping previous Slot 2 item if needed)
-    if (e.code === 'KeyE' && !e.repeat) {
+    // Pickup utility item or prop into Slot 2 (swapping previous Slot 2 item if needed)
+    if (this.matchesAction(e, 'pickup') && !e.repeat) {
       const targetedWeapon = this.getTargetedWeapon();
-      const targetedBomb = this.bomb && this.bomb.canPickup() ? this.bomb : null;
+      const targetedBomb = this.getTargetedBomb();
       const targetedDart = this.dart && this.dart.canPickup() ? this.dart : null;
       const targetedProp = this.randomProps?.targetedProp ?? null;
 
@@ -774,8 +1014,8 @@ export class GameEngine {
       return;
     }
 
-    // Drop held Slot 2 item (F). Slot 1 Knife cannot be dropped!
-    if (e.code === 'KeyF' && !e.repeat) {
+    // Drop held Slot 2 item. Slot 1 Knife cannot be dropped!
+    if (this.matchesAction(e, 'drop') && !e.repeat) {
       if (this.activeSlot === 2 && this.slot2Item) {
         this.calibratingGun = false;
         this.dropSlot2Item();
@@ -787,7 +1027,7 @@ export class GameEngine {
       return;
     }
 
-    if (e.code === 'KeyR' && !e.repeat) {
+    if (this.matchesAction(e, 'reload') && !e.repeat) {
       const heldWeapon = this.getHeldWeapon();
       if (heldWeapon && heldWeapon.startReload()) {
         if (heldWeapon.kind === 'watergun') {
@@ -838,7 +1078,7 @@ export class GameEngine {
       return;
     }
 
-    if (e.code === 'Space' && !e.repeat) {
+    if (this.matchesAction(e, 'jump') && !e.repeat) {
       this.jumpQueued = true;
     }
 
@@ -906,7 +1146,12 @@ export class GameEngine {
       }
       const propHit = this.randomProps?.raycastProjectile(aimOrigin, aimDir, bestDist);
       if (propHit && propHit.distance > 0.35 && propHit.distance < bestDist) {
+        bestDist = propHit.distance;
         targetPoint = propHit.point.clone();
+      }
+      const remoteHit = this.remotePlayers?.raycastProjectile(aimOrigin, aimDir, bestDist);
+      if (remoteHit && remoteHit.distance > 0.35 && remoteHit.distance < bestDist) {
+        targetPoint = remoteHit.point.clone();
       }
       const muzzlePos = new THREE.Vector3();
       weapon.getMuzzleWorldPosition(muzzlePos);
@@ -921,6 +1166,11 @@ export class GameEngine {
         this.toothpicks?.spawnShot(muzzlePos, shotDir);
         this.sound.playWoodgunShoot();
       }
+      this.multiplayer.sendAction(
+        weapon.kind,
+        [muzzlePos.x, muzzlePos.y, muzzlePos.z],
+        [shotDir.x, shotDir.y, shotDir.z],
+      );
       this.enforceImpactLimit();
     } else if (res === 'empty') {
       if (weapon.startReload()) {
@@ -946,13 +1196,38 @@ export class GameEngine {
         const dir = new THREE.Vector3(0, 0, -1).applyEuler(
           new THREE.Euler(this.pitch, this.yaw, 0, 'YXZ'),
         );
+        let hitSomething = false;
+        const mapHit = this.map
+          ? this.map.bvh.raycastFirst(new THREE.Ray(origin, dir), THREE.DoubleSide)
+          : null;
+        const mapDist = mapHit ? mapHit.distance : Infinity;
+
+        const remoteHit = this.remotePlayers?.raycastProjectile(origin, dir, 2.35);
+        if (remoteHit && remoteHit.distance < mapDist) {
+          this.remotePlayers?.spawnImpactBurst(remoteHit.point, remoteHit.isHeadshot);
+          const dmg = remoteHit.isHeadshot ? 110 : 45;
+          this.multiplayer.sendHit(remoteHit.playerId, dmg, remoteHit.isHeadshot, 'knife');
+          hitSomething = true;
+        }
+
         const propHit = this.randomProps?.raycastProjectile(origin, dir, 2.2);
         if (propHit) {
           propHit.prop.applyProjectileImpact(dir, 6.2);
-          this.sound.playKnifeSlash(true);
-        } else {
-          this.sound.playKnifeSlash(false);
+          hitSomething = true;
         }
+        for (const b of this.bombs) {
+          const bHit = b.raycastProjectile(origin, dir, 2.2);
+          if (bHit) {
+            b.applyProjectileImpact(dir, 6.4);
+            hitSomething = true;
+          }
+        }
+        this.multiplayer.sendAction(
+          'knife',
+          [origin.x, origin.y, origin.z],
+          [dir.x, dir.y, dir.z],
+        );
+        this.sound.playKnifeSlash(hitSomething);
       }
       return;
     }
@@ -1001,7 +1276,12 @@ export class GameEngine {
       }
       const propHit = this.randomProps?.raycastProjectile(aimOrigin, aimDir, bestDist);
       if (propHit && propHit.distance > 0.35 && propHit.distance < bestDist) {
+        bestDist = propHit.distance;
         targetPoint = propHit.point.clone();
+      }
+      const remoteDartTarget = this.remotePlayers?.raycastProjectile(aimOrigin, aimDir, bestDist);
+      if (remoteDartTarget && remoteDartTarget.distance > 0.35 && remoteDartTarget.distance < bestDist) {
+        targetPoint = remoteDartTarget.point.clone();
       }
       d.throwOnce(this.scene, this.camera, aimOrigin, targetPoint);
       this.sound.playDartThrow();
@@ -1025,10 +1305,18 @@ export class GameEngine {
     }
   }
 
-  private handleBombExplosion(origin: THREE.Vector3): void {
+  private handleBombExplosion(
+    origin: THREE.Vector3,
+    explodedBomb?: BombProp,
+    fromRemote = false,
+  ): void {
     if (!this.map) return;
 
-    if (this.slot2Item?.kind === 'bomb') {
+    if (
+      !fromRemote &&
+      this.slot2Item?.kind === 'bomb' &&
+      (!explodedBomb || this.slot2Item.bomb === explodedBomb)
+    ) {
       this.slot2Item = null;
       if (this.activeSlot === 2) {
         this.activeSlot = 1;
@@ -1037,13 +1325,17 @@ export class GameEngine {
       this.calibratingGun = false;
     }
 
+    if (!fromRemote) {
+      this.multiplayer.sendAction('bomb_explode', [origin.x, origin.y, origin.z], [0, 1, 0]);
+    }
+
     this.splats.spawnExplosion(origin, this.map, this.randomProps);
-    this.toothpicks?.spawnExplosionBurst(origin, 24);
+    this.toothpicks?.spawnExplosionBurst(origin, 54, fromRemote);
     this.enforceImpactLimit();
     this.sound.playBombExplosion();
 
-    // Blast impulse on nearby loose props & ground weapons
-    const blastRadius = 6.0;
+    // Blast impulse on nearby loose props, ground weapons & other grenades
+    const blastRadius = 6.8;
     const tmpDir = new THREE.Vector3();
     if (this.randomProps) {
       for (const p of this.randomProps.props) {
@@ -1052,7 +1344,7 @@ export class GameEngine {
         const dist = tmpDir.length();
         if (dist < blastRadius && dist > 1e-4) {
           tmpDir.divideScalar(dist);
-          const strength = (1 - dist / blastRadius) * 12.5;
+          const strength = (1 - dist / blastRadius) * 13.5;
           p.applyProjectileImpact(tmpDir, strength);
         }
       }
@@ -1063,11 +1355,51 @@ export class GameEngine {
       const dist = tmpDir.length();
       if (dist < blastRadius && dist > 1e-4) {
         tmpDir.divideScalar(dist);
-        w.applyBlastImpulse(tmpDir, (1 - dist / blastRadius) * 9.5);
+        w.applyBlastImpulse(tmpDir, (1 - dist / blastRadius) * 10.5);
+      }
+    }
+    for (const b of this.bombs) {
+      if (b === explodedBomb || b.state !== 'ground') continue;
+      tmpDir.set(b.x - origin.x, b.y - origin.y + 0.25, b.z - origin.z);
+      const dist = tmpDir.length();
+      if (dist < blastRadius && dist > 1e-4) {
+        tmpDir.divideScalar(dist);
+        b.applyProjectileImpact(tmpDir, (1 - dist / blastRadius) * 12.0);
       }
     }
 
-    // Damage & knockback on player (even the thrower!)
+    // Report splash damage against remote players (authoritative thrower check)
+    if (!fromRemote && this.remotePlayers && this.mpState.roomCode) {
+      const losOrigin = origin.clone();
+      losOrigin.y += 0.12;
+      for (const rp of this.remotePlayers.getRemoteSnapshots()) {
+        if (rp.eliminated) continue;
+        const rpCenter = new THREE.Vector3(rp.x, rp.y + 0.9, rp.z);
+        const toRemote = rpCenter.clone().sub(origin);
+        const distToRemote = toRemote.length();
+        if (distToRemote >= blastRadius) continue;
+
+        const losDir = rpCenter.clone().sub(losOrigin);
+        const losLen = losDir.length();
+        let occ = 1.0;
+        if (losLen > 0.2) {
+          losDir.divideScalar(losLen);
+          const wallHit = this.map.bvh.raycastFirst(
+            new THREE.Ray(losOrigin, losDir),
+            THREE.DoubleSide,
+          );
+          if (wallHit && wallHit.distance < losLen - 0.25 && distToRemote > 1.4) {
+            occ = 0.42;
+          }
+        }
+        const falloff = Math.max(0, 1 - distToRemote / blastRadius);
+        const dmg = Math.max(12, Math.round(130 * Math.pow(falloff, 1.25) * occ));
+        this.remotePlayers.spawnImpactBurst(rpCenter, false);
+        this.multiplayer.sendHit(rp.id, dmg, false, 'bomb');
+      }
+    }
+
+    // Damage, camera shake & knockback on local player (even the thrower!)
     const playerCenter = new THREE.Vector3(
       this.controller.x,
       this.controller.y + 0.9,
@@ -1075,6 +1407,10 @@ export class GameEngine {
     );
     const toPlayer = playerCenter.clone().sub(origin);
     const distToPlayer = toPlayer.length();
+    if (distToPlayer < blastRadius * 1.45) {
+      const shakePower = Math.max(0, 1 - distToPlayer / (blastRadius * 1.45)) * 0.14;
+      this.cameraShake = Math.max(this.cameraShake, shakePower);
+    }
     if (distToPlayer < blastRadius) {
       const losOrigin = origin.clone();
       losOrigin.y += 0.12;
@@ -1092,10 +1428,9 @@ export class GameEngine {
 
       const falloff = Math.max(0, 1 - distToPlayer / blastRadius);
       const damage = Math.max(
-        6,
-        Math.round(85 * Math.pow(falloff, 1.3) * occlusionFactor),
+        10,
+        Math.round(115 * Math.pow(falloff, 1.25) * occlusionFactor),
       );
-      this.playerPain = Math.min(GameEngine.PLAYER_MAX_PAIN, this.playerPain + damage);
       this.damageFlash = 1.0;
 
       if (distToPlayer > 1e-4) {
@@ -1103,17 +1438,24 @@ export class GameEngine {
       } else {
         toPlayer.set(0, 1, 0);
       }
-      const knock = (4.5 + 8.5 * falloff) * occlusionFactor;
+      const knock = (4.8 + 9.2 * falloff) * occlusionFactor;
       this.controller.vx += toPlayer.x * knock;
       this.controller.vz += toPlayer.z * knock;
-      this.controller.vy = Math.max(this.controller.vy, (2.4 + 4.2 * falloff) * occlusionFactor);
+      this.controller.vy = Math.max(this.controller.vy, (2.6 + 4.4 * falloff) * occlusionFactor);
       this.controller.grounded = false;
       this.controller.triggerMicroStun(0.35);
 
-      if (this.playerPain >= GameEngine.PLAYER_MAX_PAIN) {
-        this.eliminatedTimer = 1.8;
-        this.clearInputs();
-        this.sound.stopMovement();
+      if (this.mpState.roomCode) {
+        if (!fromRemote) {
+          this.multiplayer.sendSelfDamage(damage);
+        }
+      } else {
+        this.playerPain = Math.min(GameEngine.PLAYER_MAX_PAIN, this.playerPain + damage);
+        if (this.playerPain >= GameEngine.PLAYER_MAX_PAIN) {
+          this.eliminatedTimer = 1.8;
+          this.clearInputs();
+          this.sound.stopMovement();
+        }
       }
     }
 
@@ -1249,6 +1591,23 @@ export class GameEngine {
     this.container.removeEventListener('contextmenu', this.onContextMenu);
   }
 
+  private isMoveActionHeld(
+    action: 'forward' | 'backward' | 'left' | 'right' | 'jump' | 'sprint' | 'crouch',
+    defaultCode: string,
+    azertyFallback?: string,
+    arrowFallback?: string,
+  ): boolean {
+    const bound = this.keyBindings[action].code;
+    if (this.heldCodes.has(bound)) return true;
+    if (bound === 'ShiftLeft' && (this.shiftDown || this.heldCodes.has('ShiftRight'))) return true;
+    if (bound === 'ControlLeft' && (this.ctrlDown || this.heldCodes.has('ControlRight'))) return true;
+    if (bound === defaultCode) {
+      if (azertyFallback && this.heldKeys.has(azertyFallback)) return true;
+      if (arrowFallback && this.heldCodes.has(arrowFallback)) return true;
+    }
+    return false;
+  }
+
   private readMovementAxes(): {
     forward: number;
     right: number;
@@ -1257,32 +1616,14 @@ export class GameEngine {
     crouch: boolean;
     jumpHeld: boolean;
   } {
-    const fwd =
-      this.heldCodes.has('KeyW') ||
-      this.heldCodes.has('ArrowUp') ||
-      this.heldKeys.has('z');
-    const back =
-      this.heldCodes.has('KeyS') ||
-      this.heldCodes.has('ArrowDown') ||
-      this.heldKeys.has('s');
-    const left =
-      this.heldCodes.has('KeyA') ||
-      this.heldCodes.has('ArrowLeft') ||
-      this.heldKeys.has('q');
-    const right =
-      this.heldCodes.has('KeyD') ||
-      this.heldCodes.has('ArrowRight') ||
-      this.heldKeys.has('d');
+    const fwd = this.isMoveActionHeld('forward', 'KeyW', 'z', 'ArrowUp');
+    const back = this.isMoveActionHeld('backward', 'KeyS', 's', 'ArrowDown');
+    const left = this.isMoveActionHeld('left', 'KeyA', 'q', 'ArrowLeft');
+    const right = this.isMoveActionHeld('right', 'KeyD', 'd', 'ArrowRight');
 
-    const up = this.heldCodes.has('Space');
-    const crouch =
-      this.ctrlDown ||
-      this.heldCodes.has('ControlLeft') ||
-      this.heldCodes.has('ControlRight');
-    const sprint =
-      this.shiftDown ||
-      this.heldCodes.has('ShiftLeft') ||
-      this.heldCodes.has('ShiftRight');
+    const up = this.isMoveActionHeld('jump', 'Space');
+    const crouch = this.isMoveActionHeld('crouch', 'ControlLeft');
+    const sprint = this.isMoveActionHeld('sprint', 'ShiftLeft');
 
     return {
       forward: (fwd ? 1 : 0) - (back ? 1 : 0),
@@ -1324,12 +1665,13 @@ export class GameEngine {
         this.stepEvents,
       );
       this.updateCameraTransform(dt, false);
+      this.remotePlayers?.update(dt);
       for (const w of this.weapons) {
         w.update(dt, this.controller, this.map, this.controller.walkCycle, false);
         w.setCursorTargeted(false);
       }
-      if (this.bomb) {
-        const ev = this.bomb.update(
+      for (const b of this.bombs) {
+        const ev = b.update(
           dt,
           this.scene,
           this.camera,
@@ -1338,8 +1680,8 @@ export class GameEngine {
           this.controller.walkCycle,
           false,
         );
-        this.bomb.setCursorTargeted(false);
-        if (ev.explodedAt) this.handleBombExplosion(ev.explodedAt);
+        b.setCursorTargeted(false);
+        if (ev.explodedAt) this.handleBombExplosion(ev.explodedAt, b);
       }
       if (this.dart) {
         const dartEv = this.dart.update(
@@ -1348,28 +1690,72 @@ export class GameEngine {
           this.controller.walkCycle,
           false,
           this.randomProps,
+          this.bombs,
+          this.remotePlayers,
         );
         this.dart.setCursorTargeted(false);
+        if (dartEv.hitRemotePlayer) {
+          const dmg = dartEv.hitRemotePlayer.isHeadshot ? 200 : 100;
+          this.multiplayer.sendHit(
+            dartEv.hitRemotePlayer.playerId,
+            dmg,
+            dartEv.hitRemotePlayer.isHeadshot,
+            'dart',
+          );
+        }
         if (dartEv.stuckNow) this.sound.playDartImpact();
       }
       this.knife?.update(dt, this.controller.walkCycle, false);
       this.randomProps?.update(dt, this.controller, this.map, this.controller.walkCycle, false);
-      this.splats.update(dt, this.map, this.randomProps);
-      this.toothpicks?.update(dt, this.map, this.randomProps);
-      this.nerfDarts?.update(dt, this.map, this.randomProps);
+      this.splats.update(dt, this.map, this.randomProps, this.bombs, this.remotePlayers, (h) =>
+        this.onRemoteProjectileHit('watergun', h),
+      );
+      this.toothpicks?.update(dt, this.map, this.randomProps, this.bombs, this.remotePlayers, (h) =>
+        this.onRemoteProjectileHit('woodgun', h),
+      );
+      this.nerfDarts?.update(dt, this.map, this.randomProps, this.bombs, this.remotePlayers, (h) =>
+        this.onRemoteProjectileHit('nerfgun', h),
+      );
       this.randomProps?.updateCursorTarget(this.camera, this.map, false);
+
+      if (this.mpState.roomCode) {
+        const nowNet = performance.now();
+        if (nowNet - this.lastNetSyncTime >= 80) {
+          this.lastNetSyncTime = nowNet;
+          const heldKind =
+            this.getHeldCalibratableKind() ??
+            (this.activeSlot === 2 && this.slot2Item?.kind === 'prop' ? 'prop' : null);
+          this.multiplayer.sendLocalState({
+            x: this.controller.x,
+            y: this.controller.y,
+            z: this.controller.z,
+            vx: 0,
+            vy: 0,
+            vz: 0,
+            yaw: this.yaw,
+            pitch: this.pitch,
+            crouching: this.controller.crouching,
+            sprinting: false,
+            grounded: this.controller.grounded,
+            activeSlot: this.activeSlot,
+            heldKind,
+            aiming: Boolean(this.getHeldWeapon()?.aiming),
+          });
+        }
+      }
       return;
     }
 
     if (this.eliminatedTimer > 0) {
       this.eliminatedTimer = Math.max(0, this.eliminatedTimer - dt);
-      if (this.eliminatedTimer === 0) {
+      if (this.eliminatedTimer === 0 && !this.mpState.roomCode) {
         this.controller.reset();
         this.currentEyeHeight = this.controller.getTargetEyeHeight();
         this.yaw = 0;
         this.pitch = -0.04;
         this.playerPain = 0;
         this.damageFlash = 0;
+        this.cameraShake = 0;
         this.slot2Item = null;
         this.activeSlot = 1;
         this.knife?.equip(this.camera);
@@ -1431,7 +1817,7 @@ export class GameEngine {
     this.updateCameraTransform(dt, this.controller.sprinting);
 
     const prevWeaponTarget = this.getTargetedWeapon();
-    const prevBombTargeted = Boolean(this.bomb?.cursorTargeted);
+    const prevBombTarget = this.getTargetedBomb();
     const prevDartTargeted = Boolean(this.dart?.cursorTargeted);
     const prevPropTarget = this.randomProps?.targetedProp ?? null;
 
@@ -1439,8 +1825,8 @@ export class GameEngine {
       w.update(dt, this.controller, this.map, this.controller.walkCycle, isMovingHoriz);
     }
 
-    if (this.bomb) {
-      const ev = this.bomb.update(
+    for (const b of this.bombs) {
+      const ev = b.update(
         dt,
         this.scene,
         this.camera,
@@ -1451,7 +1837,7 @@ export class GameEngine {
       );
       if (ev.urgentTick) this.sound.playBombTick(true);
       else if (ev.tick) this.sound.playBombTick(false);
-      if (ev.explodedAt) this.handleBombExplosion(ev.explodedAt);
+      if (ev.explodedAt) this.handleBombExplosion(ev.explodedAt, b);
     }
 
     if (this.dart) {
@@ -1461,7 +1847,18 @@ export class GameEngine {
         this.controller.walkCycle,
         isMovingHoriz,
         this.randomProps,
+        this.bombs,
+        this.remotePlayers,
       );
+      if (dartEv.hitRemotePlayer) {
+        const dmg = dartEv.hitRemotePlayer.isHeadshot ? 200 : 100;
+        this.multiplayer.sendHit(
+          dartEv.hitRemotePlayer.playerId,
+          dmg,
+          dartEv.hitRemotePlayer.isHeadshot,
+          'dart',
+        );
+      }
       if (dartEv.stuckNow) this.sound.playDartImpact();
     }
 
@@ -1473,11 +1870,42 @@ export class GameEngine {
       this.controller.walkCycle,
       isMovingHoriz,
     );
+    this.remotePlayers?.update(dt);
+
+    // Loose props colliding with ground grenades push them off tables/surfaces
+    if (this.randomProps) {
+      for (const p of this.randomProps.props) {
+        if (p.state !== 'ground') continue;
+        for (const b of this.bombs) {
+          if (b.state !== 'ground') continue;
+          const dx = b.x - p.x;
+          const dy = b.y - p.y;
+          const dz = b.z - p.z;
+          const minDist = p.radius + BombProp.COLLIDER_RADIUS;
+          const distSq = dx * dx + dy * dy + dz * dz;
+          if (distSq > 1e-6 && distSq < minDist * minDist) {
+            const dist = Math.sqrt(distSq);
+            const nx = dx / dist;
+            const ny = dy / dist;
+            const nz = dz / dist;
+            const overlap = minDist - dist;
+            b.x += nx * overlap * 0.7;
+            b.y += ny * overlap * 0.7;
+            b.z += nz * overlap * 0.7;
+            const relV = (p.vx - b.vx) * nx + (p.vy - b.vy) * ny + (p.vz - b.vz) * nz;
+            if (relV > 0.25) {
+              b.applyProjectileImpact(new THREE.Vector3(nx, Math.max(0.15, ny), nz), relV * 0.9);
+            }
+          }
+        }
+      }
+    }
 
     // Raycast ground pickups (available whether holding Slot 1 Knife or Slot 2 item)
     const canScanPickups = !this.calibratingGun && !isDead;
     let bestKind: 'weapon' | 'bomb' | 'dart' | null = null;
     let bestWeapon: WaterGunProp | null = null;
+    let bestBomb: BombProp | null = null;
     let bestDist = Infinity;
 
     if (canScanPickups) {
@@ -1486,14 +1914,16 @@ export class GameEngine {
         if (dist !== null && dist < bestDist) {
           bestDist = dist;
           bestWeapon = w;
+          bestBomb = null;
           bestKind = 'weapon';
         }
       }
-      if (this.bomb) {
-        const bombDist = this.bomb.raycastCursor(this.camera, this.map);
+      for (const b of this.bombs) {
+        const bombDist = b.raycastCursor(this.camera, this.map);
         if (bombDist !== null && bombDist < bestDist) {
           bestDist = bombDist;
           bestWeapon = null;
+          bestBomb = b;
           bestKind = 'bomb';
         }
       }
@@ -1502,6 +1932,7 @@ export class GameEngine {
         if (dartDist !== null && dartDist < bestDist) {
           bestDist = dartDist;
           bestWeapon = null;
+          bestBomb = null;
           bestKind = 'dart';
         }
       }
@@ -1510,7 +1941,9 @@ export class GameEngine {
     for (const w of this.weapons) {
       w.setCursorTargeted(bestKind === 'weapon' && w === bestWeapon);
     }
-    this.bomb?.setCursorTargeted(bestKind === 'bomb');
+    for (const b of this.bombs) {
+      b.setCursorTargeted(bestKind === 'bomb' && b === bestBomb);
+    }
     this.dart?.setCursorTargeted(bestKind === 'dart');
 
     const nowPropTarget =
@@ -1520,14 +1953,46 @@ export class GameEngine {
         canScanPickups && bestKind === null,
       ) ?? null;
 
-    this.splats.update(dt, this.map, this.randomProps);
-    this.toothpicks?.update(dt, this.map, this.randomProps);
-    this.nerfDarts?.update(dt, this.map, this.randomProps);
+    this.splats.update(dt, this.map, this.randomProps, this.bombs, this.remotePlayers, (h) =>
+      this.onRemoteProjectileHit('watergun', h),
+    );
+    this.toothpicks?.update(dt, this.map, this.randomProps, this.bombs, this.remotePlayers, (h) =>
+      this.onRemoteProjectileHit('woodgun', h),
+    );
+    this.nerfDarts?.update(dt, this.map, this.randomProps, this.bombs, this.remotePlayers, (h) =>
+      this.onRemoteProjectileHit('nerfgun', h),
+    );
     this.enforceImpactLimit();
+
+    if (this.mpState.roomCode) {
+      const nowNet = performance.now();
+      if (nowNet - this.lastNetSyncTime >= 40) {
+        this.lastNetSyncTime = nowNet;
+        const heldKind =
+          this.getHeldCalibratableKind() ??
+          (this.activeSlot === 2 && this.slot2Item?.kind === 'prop' ? 'prop' : null);
+        this.multiplayer.sendLocalState({
+          x: this.controller.x,
+          y: this.controller.y,
+          z: this.controller.z,
+          vx: this.controller.vx,
+          vy: this.controller.vy,
+          vz: this.controller.vz,
+          yaw: this.yaw,
+          pitch: this.pitch,
+          crouching: this.controller.crouching,
+          sprinting: this.controller.sprinting,
+          grounded: this.controller.grounded,
+          activeSlot: this.activeSlot,
+          heldKind,
+          aiming: Boolean(this.getHeldWeapon()?.aiming),
+        });
+      }
+    }
 
     const targetChanged =
       prevWeaponTarget !== bestWeapon ||
-      prevBombTargeted !== Boolean(this.bomb?.cursorTargeted) ||
+      prevBombTarget !== bestBomb ||
       prevDartTargeted !== Boolean(this.dart?.cursorTargeted) ||
       prevPropTarget !== nowPropTarget;
     this.emitState(targetChanged);
@@ -1556,15 +2021,26 @@ export class GameEngine {
       this.camera.updateProjectionMatrix();
     }
 
+    let shakeX = 0;
+    let shakeY = 0;
+    let shakeRoll = 0;
+    if (this.cameraShake > 0.001) {
+      shakeX = (Math.random() - 0.5) * this.cameraShake;
+      shakeY = (Math.random() - 0.5) * this.cameraShake;
+      shakeRoll = (Math.random() - 0.5) * this.cameraShake * 0.45;
+      this.cameraShake = Math.max(0, this.cameraShake - dt * 0.34);
+    }
+
     this.camera.position.set(
-      this.controller.x,
+      this.controller.x + shakeX,
       this.controller.y +
         this.currentEyeHeight +
         this.bobOffset -
-        this.controller.landingImpulse,
+        this.controller.landingImpulse +
+        shakeY,
       this.controller.z,
     );
-    this.camera.rotation.set(this.pitch, this.yaw, 0, 'YXZ');
+    this.camera.rotation.set(this.pitch, this.yaw, shakeRoll, 'YXZ');
   }
 
   private afterDraw(cb: () => void): void {
@@ -1609,14 +2085,19 @@ export class GameEngine {
     clearTimeout(this.frameId);
     this.unbindEvents();
     this.exitPointerLock();
+    this.multiplayer.dispose();
+    this.remotePlayers?.dispose();
+    this.remotePlayers = null;
     this.splats.dispose();
     this.toothpicks?.dispose();
     this.nerfDarts?.dispose();
     this.nerfDarts = null;
     this.knife?.dispose();
     this.knife = null;
-    this.bomb?.dispose();
-    this.bomb = null;
+    for (const b of this.bombs) {
+      b.dispose();
+    }
+    this.bombs = [];
     this.dart?.dispose();
     this.dart = null;
     for (const w of this.weapons) {

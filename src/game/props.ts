@@ -1,13 +1,17 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { FirstPersonController } from './physics';
+import { pickSeparatedSpot, scanRoomSpawnPools, type RoomSpawnPools } from './spawn';
 import type { LoadedMap } from './world';
 
-const rdmGlbModules = import.meta.glob('./Objet/Objetrdm/*.glb', {
-  eager: true,
-  query: '?url',
-  import: 'default',
-}) as Record<string, string>;
+const rdmGlbModules = import.meta.glob(
+  ['./Objet/Objetrdm/**/*.glb', './Objet/Objetrdm/**/*.GLB'],
+  {
+    eager: true,
+    query: '?url',
+    import: 'default',
+  },
+) as Record<string, string>;
 
 const _capsuleSeg = new THREE.Line3();
 const _capsuleBox = new THREE.Box3();
@@ -45,11 +49,17 @@ function inferPropMeta(path: string): { label: string; targetSize: number; resti
   if (/adidas|teamgeist|match_ball|soccer|foot/i.test(filename)) {
     return { label: 'Ballon de foot', targetSize: 0.84, restitution: 0.66 };
   }
+  if (/furia/i.test(filename)) {
+    return { label: 'Furia (Colère)', targetSize: 0.34, restitution: 0.48 };
+  }
+  if (/malfoid|malfoy|draco/i.test(filename)) {
+    return { label: 'Drago Malefoy', targetSize: 0.34, restitution: 0.48 };
+  }
   const clean = filename.replace(/[_-]+/g, ' ').trim();
   return {
     label: clean.charAt(0).toUpperCase() + clean.slice(1),
-    targetSize: 0.24,
-    restitution: 0.6,
+    targetSize: 0.3,
+    restitution: 0.55,
   };
 }
 
@@ -121,11 +131,59 @@ export class RandomProp {
     isSoftwareGl: boolean,
   ): Promise<RandomProp> {
     const loader = new GLTFLoader();
+    loader.register((parser) => ({
+      name: 'KHR_materials_pbrSpecularGlossiness',
+      extendMaterialParams(materialIndex: number, materialParams: Record<string, unknown>) {
+        const matDef = parser.json.materials?.[materialIndex];
+        const ext = matDef?.extensions?.KHR_materials_pbrSpecularGlossiness as
+          | {
+              diffuseFactor?: [number, number, number, number];
+              diffuseTexture?: { index: number };
+              glossinessFactor?: number;
+            }
+          | undefined;
+        if (!ext) return Promise.resolve();
+        const pending: Promise<unknown>[] = [];
+        if (ext.diffuseFactor) {
+          const [r, g, b, a] = ext.diffuseFactor;
+          materialParams.color = new THREE.Color(r, g, b);
+          if (a !== undefined && a < 1) {
+            materialParams.opacity = a;
+            materialParams.transparent = true;
+          }
+        }
+        if (ext.diffuseTexture) {
+          pending.push(
+            parser.assignTexture(
+              materialParams,
+              'map',
+              ext.diffuseTexture,
+              THREE.SRGBColorSpace,
+            ),
+          );
+        }
+        if (ext.glossinessFactor !== undefined) {
+          materialParams.roughness = THREE.MathUtils.clamp(
+            1 - ext.glossinessFactor * 0.65,
+            0.2,
+            0.95,
+          );
+        }
+        materialParams.metalness = 0.05;
+        return Promise.all(pending);
+      },
+    }));
+
     const gltf = await loader.loadAsync(url);
     const raw = gltf.scene;
 
     const sourceMeshes: THREE.Mesh[] = [];
+    const nonMeshToRemove: THREE.Object3D[] = [];
     raw.traverse((child) => {
+      if ((child as THREE.Light).isLight || (child as THREE.Camera).isCamera) {
+        nonMeshToRemove.push(child);
+        return;
+      }
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
         sourceMeshes.push(mesh);
@@ -152,9 +210,18 @@ export class RandomProp {
         }
       }
     });
+    for (const obj of nonMeshToRemove) {
+      obj.removeFromParent();
+    }
 
     raw.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(raw);
+    const box = new THREE.Box3();
+    for (const mesh of sourceMeshes) {
+      box.expandByObject(mesh);
+    }
+    if (box.isEmpty()) {
+      box.setFromObject(raw);
+    }
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z, 0.001);
@@ -229,19 +296,25 @@ export class RandomProp {
     return prop;
   }
 
+  public setSpawnSpot(spawnPos: THREE.Vector3): void {
+    this.spawnX = spawnPos.x;
+    this.spawnY = spawnPos.y + this.baseRadius + 0.01;
+    this.spawnZ = spawnPos.z;
+  }
+
   public resetToGround(scene: THREE.Scene): void {
     this.state = 'ground';
     this.setCursorTargeted(false);
     this.thrownStunTimer = 0;
     this.thrownAge = 0;
     this.x = this.spawnX;
-    this.y = this.spawnY + (this.radius - this.baseRadius);
+    this.y = this.spawnY + (this.radius - this.baseRadius) + 0.025;
     this.z = this.spawnZ;
     this.vx = 0;
     this.vy = 0;
     this.vz = 0;
-    this.grounded = true;
-    this.rollQuat.identity();
+    this.grounded = false;
+    this.rollQuat.setFromAxisAngle(_up, Math.random() * Math.PI * 2);
 
     this.root.removeFromParent();
     scene.add(this.root);
@@ -571,24 +644,40 @@ export class RandomProp {
   private resolvePlayerSolidBarrier(player: FirstPersonController): void {
     if (player.noclip) return;
 
-    const playerTop = player.y + (player.crouching ? 1.06 : 1.72);
-    if (this.y + this.radius < player.y - 0.05 || this.y - this.radius > playerTop) {
-      return;
-    }
+    const pRadius = FirstPersonController.RADIUS;
+    const pHeight = player.crouching
+      ? FirstPersonController.CROUCH_HEIGHT
+      : FirstPersonController.STAND_HEIGHT;
+    const segBottom = player.y + pRadius;
+    const segTop = player.y + pHeight - pRadius;
+    const clampedY = Math.max(segBottom, Math.min(segTop, this.y));
 
     const dx = player.x - this.x;
+    const dy = clampedY - this.y;
     const dz = player.z - this.z;
-    const minDist = FirstPersonController.RADIUS + this.radius + 0.01;
-    const distSq = dx * dx + dz * dz;
+    const minDist = pRadius + this.radius + 0.01;
+    const distSq = dx * dx + dy * dy + dz * dz;
     if (distSq >= minDist * minDist) return;
 
     const dist = Math.sqrt(distSq) || 0.001;
     const nx = dx / dist;
+    const ny = dy / dist;
     const nz = dz / dist;
     const overlap = minDist - dist;
 
-    player.x += nx * overlap;
-    player.z += nz * overlap;
+    if (ny > 0.52) {
+      // Jumping/stepping onto top hemisphere gently lifts player instead of sideways teleport
+      player.y += ny * overlap;
+      if (player.vy < 0) {
+        player.vy = 0;
+      }
+      player.grounded = true;
+      return;
+    }
+
+    const clampedOverlap = Math.min(overlap, 0.22);
+    player.x += nx * clampedOverlap;
+    player.z += nz * clampedOverlap;
     const vn = player.vx * nx + player.vz * nz;
     if (vn < 0) {
       player.vx -= vn * nx;
@@ -664,14 +753,15 @@ export class RandomPropManager {
     avoidSpots: THREE.Vector3[],
     maxAnisotropy: number,
     isSoftwareGl: boolean,
+    pools?: RoomSpawnPools,
   ): Promise<RandomPropManager> {
     const mgr = new RandomPropManager();
     const entries = Object.entries(rdmGlbModules).sort(([a], [b]) => a.localeCompare(b));
     if (entries.length === 0) return mgr;
 
     const metas = entries.map(([path]) => inferPropMeta(path));
-    const usedSpots = avoidSpots.map((p) => p.clone());
-    const spots = RandomPropManager.findAccessibleSpots(map, usedSpots, metas);
+    const activePools = pools ?? scanRoomSpawnPools(map);
+    const spots = RandomPropManager.pickSpotsForMetas(map, activePools, avoidSpots, metas);
 
     for (let i = 0; i < entries.length; i++) {
       const [, url] = entries[i];
@@ -692,92 +782,29 @@ export class RandomPropManager {
     return mgr;
   }
 
-  private static findAccessibleSpots(
+  private static pickSpotsForMetas(
     map: LoadedMap,
-    usedSpots: THREE.Vector3[],
+    pools: RoomSpawnPools,
+    avoidSpots: THREE.Vector3[],
     metas: { targetSize: number }[],
   ): THREE.Vector3[] {
     const sp = map.spawnPoint;
     const found: THREE.Vector3[] = [];
 
-    // Probe a spiral grid from upper-interior downward to locate open floor + accessible tabletops
-    const candidateOffsets: [number, number][] = [];
-    for (let r = 0.8; r <= 4.6; r += 0.65) {
-      const steps = 12;
-      for (let i = 0; i < steps; i++) {
-        const a = (i / steps) * Math.PI * 2 + r * 0.4;
-        candidateOffsets.push([Math.cos(a) * r, Math.sin(a) * r]);
-      }
-    }
-
-    // First prefer 1 tabletop spot (elevated between 0.55m and 1.15m above floor) + open floor spots
-    const tableSpots: THREE.Vector3[] = [];
-    const floorSpots: THREE.Vector3[] = [];
-
-    for (const [ox, oz] of candidateOffsets) {
-      const px = sp.x + ox;
-      const pz = sp.z + oz;
-      if (
-        px < map.bounds.min.x + 0.5 ||
-        px > map.bounds.max.x - 0.5 ||
-        pz < map.bounds.min.z + 0.5 ||
-        pz > map.bounds.max.z - 0.5
-      ) {
-        continue;
-      }
-
-      _ray.set(new THREE.Vector3(px, sp.y + 1.65, pz), _down);
-      const hit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
-      if (!hit) continue;
-
-      const dy = hit.point.y - sp.y;
-      _ray.set(new THREE.Vector3(px, hit.point.y + 0.08, pz), _up);
-      const upHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
-
-      if (dy > 0.5 && dy < 1.15) {
-        // Accessible tabletop or counter with clear space above
-        if (!upHit || upHit.distance > 0.7) {
-          tableSpots.push(hit.point.clone());
-        }
-      } else if (Math.abs(dy) <= 0.35) {
-        // Open floor spot (not trapped under a table or chair)
-        if (!upHit || upHit.distance > 1.55) {
-          floorSpots.push(hit.point.clone());
-        }
-      }
-    }
-
-    const pickSeparated = (pool: THREE.Vector3[]): THREE.Vector3 | null => {
-      for (const candidate of pool) {
-        const tooClose = usedSpots.some((u) => {
-          const dx = u.x - candidate.x;
-          const dz = u.z - candidate.z;
-          return dx * dx + dz * dz < 0.9 * 0.9;
-        });
-        if (!tooClose) {
-          usedSpots.push(candidate.clone());
-          return candidate;
-        }
-      }
-      return null;
-    };
-
     for (let i = 0; i < metas.length; i++) {
       const isLarge = metas[i].targetSize >= 0.45;
-      let picked: THREE.Vector3 | null = null;
-      if (!isLarge && i % 2 === 1 && tableSpots.length > 0) {
-        picked = pickSeparated(tableSpots) ?? pickSeparated(floorSpots);
-      } else if (!isLarge && tableSpots.length > 0 && floorSpots.length === 0) {
-        picked = pickSeparated(tableSpots);
-      } else {
-        picked = pickSeparated(floorSpots) ?? pickSeparated(tableSpots);
-      }
-      if (!picked) {
-        const fallback = new THREE.Vector3(sp.x + (i + 1) * 1.1, sp.y, sp.z - 1.4);
-        usedSpots.push(fallback);
-        picked = fallback;
-      }
-      found.push(picked);
+      const preferTable = !isLarge && Math.random() < 0.45 && pools.tableSpots.length > 0;
+      const orderedPools = isLarge
+        ? [pools.floorSpots]
+        : preferTable
+          ? [pools.tableSpots, pools.floorSpots]
+          : [pools.floorSpots, pools.tableSpots];
+      const fallback = new THREE.Vector3(
+        sp.x + (Math.random() - 0.5) * 3.0,
+        sp.y,
+        sp.z - 1.4 + (Math.random() - 0.5) * 1.6,
+      );
+      found.push(pickSeparatedSpot(orderedPools, avoidSpots, isLarge ? 1.15 : 0.9, fallback));
     }
 
     return found;
@@ -928,9 +955,25 @@ export class RandomPropManager {
     }
   }
 
-  public resetAll(scene: THREE.Scene): void {
+  public resetAll(
+    scene: THREE.Scene,
+    map?: LoadedMap,
+    pools?: RoomSpawnPools,
+    avoidSpots?: THREE.Vector3[],
+  ): void {
     this.heldProp = null;
     this.targetedProp = null;
+    if (map && pools && avoidSpots) {
+      const spots = RandomPropManager.pickSpotsForMetas(
+        map,
+        pools,
+        avoidSpots,
+        this.props.map((p) => ({ targetSize: p.baseTargetSize })),
+      );
+      for (let i = 0; i < this.props.length; i++) {
+        this.props[i].setSpawnSpot(spots[i]);
+      }
+    }
     for (const p of this.props) {
       p.clearAttachedDecals();
       p.resetToGround(scene);

@@ -1,7 +1,10 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import type { BombProp } from './bomb';
 import { FirstPersonController } from './physics';
 import type { RandomProp, RandomPropManager } from './props';
+import type { RemotePlayerHit, RemotePlayerManager } from './remotePlayers';
+import { pickSeparatedSpot, scanRoomSpawnPools, type RoomSpawnPools } from './spawn';
 import type { HeldPose } from './types';
 import type { LoadedMap } from './world';
 import dartUrl from './Objet/utiliter/dart.glb?url';
@@ -64,12 +67,17 @@ export class DartProp {
   }
 
   /**
-   * Computes lethal dart pain: headshot (top 26% of height) = 100 (instant loss),
-   * body hit = 50 (half life).
+   * Computes lethal dart pain: headshot (top 26% of height) = maxPain (instant loss),
+   * body hit = half of maxPain (50% life).
    */
-  public static evaluateHitPain(hitY: number, entityBaseY: number, entityHeight: number): number {
+  public static evaluateHitPain(
+    hitY: number,
+    entityBaseY: number,
+    entityHeight: number,
+    maxPain = 200,
+  ): number {
     const relY = hitY - entityBaseY;
-    return relY >= entityHeight * 0.74 ? 100 : 50;
+    return relY >= entityHeight * 0.74 ? maxPain : Math.round(maxPain * 0.5);
   }
 
   public static async load(
@@ -78,6 +86,7 @@ export class DartProp {
     maxAnisotropy: number,
     isSoftwareGl: boolean,
     avoidSpots: THREE.Vector3[] = [],
+    pools?: RoomSpawnPools,
   ): Promise<DartProp> {
     const dart = new DartProp();
     const loader = new GLTFLoader();
@@ -237,10 +246,8 @@ export class DartProp {
       dart.outlineMeshes.push(outlineMesh);
     }
 
-    const spot = dart.findOpenSpot(map, avoidSpots);
-    dart.spawnX = spot.x;
-    dart.spawnY = spot.y + 0.025;
-    dart.spawnZ = spot.z;
+    const activePools = pools ?? scanRoomSpawnPools(map);
+    dart.randomizeSpawn(activePools, map, avoidSpots);
     dart.resetToGround(scene);
 
     dart.disposables.push({
@@ -262,42 +269,26 @@ export class DartProp {
     return dart;
   }
 
-  private findOpenSpot(map: LoadedMap, avoidSpots: THREE.Vector3[]): THREE.Vector3 {
+  public randomizeSpawn(
+    pools: RoomSpawnPools,
+    map: LoadedMap,
+    avoidSpots: THREE.Vector3[],
+  ): void {
     const sp = map.spawnPoint;
-    const candidates: [number, number][] = [
-      [-0.65, -2.0],
-      [0.65, -2.0],
-      [1.6, -1.6],
-      [-1.6, -1.6],
-      [2.1, 0.2],
-      [-2.1, 0.2],
-      [0, 1.9],
-    ];
-
-    for (const [ox, oz] of candidates) {
-      const px = sp.x + ox;
-      const pz = sp.z + oz;
-
-      const tooClose = avoidSpots.some((u) => {
-        const dx = u.x - px;
-        const dz = u.z - pz;
-        return dx * dx + dz * dz < 0.75 * 0.75;
-      });
-      if (tooClose) continue;
-
-      _ray.set(new THREE.Vector3(px, sp.y + 1.4, pz), _down);
-      const floorHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
-      if (!floorHit) continue;
-      if (Math.abs(floorHit.point.y - sp.y) > 0.95) continue;
-
-      _ray.set(new THREE.Vector3(px, floorHit.point.y + 0.1, pz), _up);
-      const upHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
-      if (upHit && upHit.distance < 0.8) continue;
-
-      return new THREE.Vector3(px, floorHit.point.y, pz);
-    }
-
-    return new THREE.Vector3(sp.x + 0.65, sp.y, sp.z - 1.5);
+    const fallback = new THREE.Vector3(
+      sp.x + (Math.random() - 0.5) * 2.2,
+      sp.y,
+      sp.z - 1.3 - Math.random() * 1.1,
+    );
+    const spot = pickSeparatedSpot(
+      [pools.tableSpots, pools.floorSpots],
+      avoidSpots,
+      0.85,
+      fallback,
+    );
+    this.spawnX = spot.x;
+    this.spawnY = spot.y + 0.025;
+    this.spawnZ = spot.z;
   }
 
   public resetToGround(scene: THREE.Scene): void {
@@ -312,7 +303,7 @@ export class DartProp {
     this.root.removeFromParent();
     scene.add(this.root);
     this.root.position.set(this.x, this.y, this.z);
-    this.root.rotation.set(0, 0.7, 0);
+    this.root.rotation.set(0, Math.random() * Math.PI * 2, 0);
     this.meshPivot.rotation.set(0, 0, 0);
     this.meshPivot.scale.setScalar(1);
   }
@@ -479,7 +470,9 @@ export class DartProp {
     walkCycle: number,
     isMoving: boolean,
     randomProps?: RandomPropManager | null,
-  ): { stuckNow: boolean } {
+    bombs?: BombProp[],
+    remotePlayers?: RemotePlayerManager | null,
+  ): { stuckNow: boolean; hitRemotePlayer?: RemotePlayerHit } {
     if (this.state === 'stashed' || this.state === 'ground' || this.state === 'stuck') {
       return { stuckNow: false };
     }
@@ -517,9 +510,28 @@ export class DartProp {
 
       const mapHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
       const mapDist = mapHit ? mapHit.distance : Infinity;
+
+      if (remotePlayers) {
+        const rHit = remotePlayers.raycastProjectile(this.flyPos, _dir, stepLen + 0.05);
+        if (rHit && rHit.distance < mapDist) {
+          remotePlayers.spawnImpactBurst(rHit.point, rHit.isHeadshot);
+          this.plantInSurface(rHit.point, _dir, null);
+          return { stuckNow: true, hitRemotePlayer: rHit };
+        }
+      }
+
       const propHit = randomProps
         ? randomProps.raycastProjectile(this.flyPos, _dir, stepLen + 0.05)
         : null;
+
+      if (bombs) {
+        for (const b of bombs) {
+          const bHit = b.raycastProjectile(this.flyPos, _dir, stepLen + 0.05);
+          if (bHit && bHit.distance < mapDist) {
+            b.applyProjectileImpact(_dir, 9.0);
+          }
+        }
+      }
 
       if (propHit && propHit.distance < mapDist && propHit.distance <= stepLen + 0.05) {
         propHit.prop.applyProjectileImpact(_dir, 8.0);

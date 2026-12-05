@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { FirstPersonController } from './physics';
+import { pickSeparatedSpot, scanRoomSpawnPools, type RoomSpawnPools } from './spawn';
 import type { HeldPose } from './types';
 import type { LoadedMap } from './world';
 import bombUrl from './Objet/utiliter/bomb.glb?url';
@@ -29,6 +30,8 @@ const _raycaster = new THREE.Raycaster();
 const _centerNdc = new THREE.Vector2(0, 0);
 const _down = new THREE.Vector3(0, -1, 0);
 const _up = new THREE.Vector3(0, 1, 0);
+const _projRaycaster = new THREE.Raycaster();
+const _bombCenter = new THREE.Vector3();
 
 export interface BombUpdateEvents {
   tick?: boolean;
@@ -76,8 +79,8 @@ export class BombProp {
 
   public static readonly FUSE_DURATION = 3.2;
   private static readonly RESPAWN_DURATION = 3.5;
-  private static readonly COLLIDER_RADIUS = 0.11;
-  private static readonly REST_HALF_HEIGHT = 0.1;
+  public static readonly COLLIDER_RADIUS = 0.11;
+  private static readonly REST_HALF_HEIGHT = 0.11;
   private static readonly PICKUP_RANGE = 2.8;
   private static readonly GRAVITY = -20.5;
 
@@ -108,6 +111,8 @@ export class BombProp {
     maxAnisotropy: number,
     isSoftwareGl: boolean,
     avoidSpots: THREE.Vector3[] = [],
+    pools?: RoomSpawnPools,
+    preferTable = false,
   ): Promise<BombProp> {
     const bomb = new BombProp();
     const loader = new GLTFLoader();
@@ -190,10 +195,8 @@ export class BombProp {
       bomb.outlineMeshes.push(outlineMesh);
     }
 
-    const spot = bomb.findOpenSpot(map, avoidSpots);
-    bomb.spawnX = spot.x;
-    bomb.spawnY = spot.y + BombProp.REST_HALF_HEIGHT;
-    bomb.spawnZ = spot.z;
+    const activePools = pools ?? scanRoomSpawnPools(map);
+    bomb.randomizeSpawn(activePools, map, avoidSpots, preferTable);
     bomb.resetToGround(scene);
 
     bomb.disposables.push({
@@ -215,42 +218,26 @@ export class BombProp {
     return bomb;
   }
 
-  private findOpenSpot(map: LoadedMap, avoidSpots: THREE.Vector3[]): THREE.Vector3 {
+  public randomizeSpawn(
+    pools: RoomSpawnPools,
+    map: LoadedMap,
+    avoidSpots: THREE.Vector3[],
+    preferTable = false,
+  ): void {
     const sp = map.spawnPoint;
-    const candidates: [number, number][] = [
-      [0.85, -1.7],
-      [-0.85, -1.7],
-      [1.5, -1.0],
-      [-1.5, -1.0],
-      [0, -2.1],
-      [1.8, 0.8],
-      [-1.8, 0.8],
-    ];
-
-    for (const [ox, oz] of candidates) {
-      const px = sp.x + ox;
-      const pz = sp.z + oz;
-
-      const tooClose = avoidSpots.some((u) => {
-        const dx = u.x - px;
-        const dz = u.z - pz;
-        return dx * dx + dz * dz < 0.75 * 0.75;
-      });
-      if (tooClose) continue;
-
-      _ray.set(new THREE.Vector3(px, sp.y + 1.4, pz), _down);
-      const floorHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
-      if (!floorHit) continue;
-      if (Math.abs(floorHit.point.y - sp.y) > 0.95) continue;
-
-      _ray.set(new THREE.Vector3(px, floorHit.point.y + 0.1, pz), _up);
-      const upHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
-      if (upHit && upHit.distance < 0.8) continue;
-
-      return new THREE.Vector3(px, floorHit.point.y, pz);
-    }
-
-    return new THREE.Vector3(sp.x - 0.85, sp.y, sp.z - 1.3);
+    const fallback = new THREE.Vector3(
+      sp.x + (Math.random() - 0.5) * 2.6,
+      sp.y,
+      sp.z - 1.1 - Math.random() * 1.4,
+    );
+    const orderedPools = preferTable
+      ? [pools.tableSpots, pools.floorSpots]
+      : [pools.floorSpots, pools.tableSpots];
+    const minSep = preferTable ? 0.55 : 1.15;
+    const spot = pickSeparatedSpot(orderedPools, avoidSpots, minSep, fallback);
+    this.spawnX = spot.x;
+    this.spawnY = spot.y + BombProp.REST_HALF_HEIGHT;
+    this.spawnZ = spot.z;
   }
 
   public resetToGround(scene: THREE.Scene): void {
@@ -264,7 +251,7 @@ export class BombProp {
     this.fuseGlowMat.opacity = 0;
 
     this.x = this.spawnX;
-    this.y = this.spawnY;
+    this.y = this.spawnY + 0.03;
     this.z = this.spawnZ;
     this.vx = 0;
     this.vy = 0;
@@ -272,12 +259,12 @@ export class BombProp {
     this.rotVelX = 0;
     this.rotVelY = 0;
     this.rotVelZ = 0;
-    this.grounded = true;
+    this.grounded = false;
 
     this.root.removeFromParent();
     scene.add(this.root);
     this.root.position.set(this.x, this.y, this.z);
-    this.root.rotation.set(0, 0.3, 0);
+    this.root.rotation.set(0, Math.random() * Math.PI * 2, 0);
     this.meshPivot.rotation.set(0, 0, 0);
     this.meshPivot.scale.setScalar(1);
   }
@@ -540,11 +527,19 @@ export class BombProp {
       return events;
     }
 
+    // Player bumping/walking against ground grenades pushes them off tables/surfaces
+    if (this.state === 'ground') {
+      this.resolvePlayerPush(player);
+    }
+
     // Ground or Thrown physics
     const subSteps = Math.min(4, Math.max(1, Math.ceil(dt / (1 / 120))));
     const subDt = dt / subSteps;
 
     for (let s = 0; s < subSteps; s++) {
+      const prevX = this.x;
+      const prevZ = this.z;
+
       this.vy += BombProp.GRAVITY * subDt;
       this.x += this.vx * subDt;
       this.y += this.vy * subDt;
@@ -603,30 +598,100 @@ export class BombProp {
       this.z = _capsuleSeg.start.z;
       this.grounded = hitFloor;
 
-      const damp = this.grounded ? 5.2 : 0.35;
+      const damp = this.grounded ? 3.2 : 0.35;
       const alpha = Math.exp(-damp * subDt);
       this.vx *= alpha;
       this.vz *= alpha;
-      const rotDamp = Math.exp((this.grounded ? -6.5 : -0.6) * subDt);
+      const rotDamp = Math.exp((this.grounded ? -5.0 : -0.6) * subDt);
       this.rotVelX *= rotDamp;
       this.rotVelY *= rotDamp;
       this.rotVelZ *= rotDamp;
-      this.meshPivot.rotation.x += this.rotVelX * subDt;
+
+      const moveX = this.x - prevX;
+      const moveZ = this.z - prevZ;
+      this.meshPivot.rotation.x += this.rotVelX * subDt + moveZ / r;
       this.meshPivot.rotation.y += this.rotVelY * subDt;
-      this.meshPivot.rotation.z += this.rotVelZ * subDt;
+      this.meshPivot.rotation.z += this.rotVelZ * subDt - moveX / r;
     }
 
     if (this.y < map.bounds.min.y - 5) {
       this.x = this.spawnX;
-      this.y = this.spawnY;
+      this.y = this.spawnY + 0.03;
       this.z = this.spawnZ;
       this.vx = 0;
       this.vy = 0;
       this.vz = 0;
+      this.grounded = false;
     }
 
     this.root.position.set(this.x, this.y, this.z);
     return events;
+  }
+
+  private resolvePlayerPush(player: FirstPersonController): void {
+    if (player.noclip) return;
+    const playerTop = player.y + (player.crouching ? 1.06 : 1.72);
+    const r = BombProp.COLLIDER_RADIUS;
+    if (this.y + r < player.y - 0.05 || this.y - r > playerTop) {
+      return;
+    }
+
+    const dx = this.x - player.x;
+    const dz = this.z - player.z;
+    const minDist = FirstPersonController.RADIUS + r + 0.03;
+    const distSq = dx * dx + dz * dz;
+    if (distSq >= minDist * minDist) return;
+
+    const dist = Math.sqrt(distSq) || 0.001;
+    const nx = dx / dist;
+    const nz = dz / dist;
+    const overlap = minDist - dist;
+
+    this.x += nx * overlap;
+    this.z += nz * overlap;
+
+    const playerSpeed = Math.hypot(player.vx, player.vz);
+    const pushMag = Math.max(2.2, playerSpeed * 1.4);
+    const dirX = playerSpeed > 0.4 ? nx * 0.55 + (player.vx / playerSpeed) * 0.45 : nx;
+    const dirZ = playerSpeed > 0.4 ? nz * 0.55 + (player.vz / playerSpeed) * 0.45 : nz;
+    const dLen = Math.hypot(dirX, dirZ) || 1;
+
+    this.vx = (dirX / dLen) * pushMag;
+    this.vy = Math.max(this.vy, 0.75);
+    this.vz = (dirZ / dLen) * pushMag;
+    this.grounded = false;
+  }
+
+  public applyProjectileImpact(impulseDir: THREE.Vector3, strength: number): void {
+    if (this.state !== 'ground' && this.state !== 'thrown') return;
+    this.vx += impulseDir.x * strength;
+    this.vy += Math.max(1.1, impulseDir.y * strength * 0.65 + 1.4);
+    this.vz += impulseDir.z * strength;
+    this.rotVelX += (Math.random() - 0.5) * 10;
+    this.rotVelY += (Math.random() - 0.5) * 10;
+    this.rotVelZ += (Math.random() - 0.5) * 10;
+    this.grounded = false;
+  }
+
+  public raycastProjectile(
+    origin: THREE.Vector3,
+    direction: THREE.Vector3,
+    maxDistance: number,
+  ): { distance: number; point: THREE.Vector3 } | null {
+    if (this.state !== 'ground') return null;
+    _bombCenter.set(this.x, this.y, this.z);
+    const broadR = BombProp.COLLIDER_RADIUS * 1.45 + 0.06;
+    _ray.set(origin, direction);
+    if (_ray.distanceSqToPoint(_bombCenter) > broadR * broadR) return null;
+    if (origin.distanceTo(_bombCenter) - broadR > maxDistance) return null;
+
+    this.root.updateMatrixWorld(true);
+    _projRaycaster.set(origin, direction);
+    _projRaycaster.near = 0;
+    _projRaycaster.far = maxDistance;
+    const hits = _projRaycaster.intersectObject(this.meshPivot, true);
+    if (hits.length === 0) return null;
+    return { distance: hits[0].distance, point: hits[0].point.clone() };
   }
 
   public dispose(): void {

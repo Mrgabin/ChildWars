@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { FirstPersonController } from './physics';
+import { pickSeparatedSpot, scanRoomSpawnPools, type RoomSpawnPools } from './spawn';
 import type { HeldPose, WeaponKind } from './types';
 import type { LoadedMap } from './world';
 import watergunUrl from './Objet/utiliter/watergun.glb?url';
@@ -49,12 +50,12 @@ export const DEFAULT_WOODGUN_AIM_POSE: HeldPose = {
 
 export const DEFAULT_NERFGUN_HELD_POSE: HeldPose = {
   posX: 0.27,
-  posY: -0.19,
-  posZ: -0.48,
+  posY: -0.23,
+  posZ: -0.73,
   rotX: -14,
-  rotY: -174,
+  rotY: -164,
   rotZ: -4,
-  scale: 0.95,
+  scale: 1.8,
 };
 
 export const DEFAULT_NERFGUN_AIM_POSE: HeldPose = {
@@ -212,6 +213,7 @@ export class WaterGunProp {
     maxAnisotropy: number,
     isSoftwareGl: boolean,
     avoidSpots: THREE.Vector3[] = [],
+    pools?: RoomSpawnPools,
   ): Promise<WaterGunProp> {
     const spec = WEAPON_SPECS[kind];
     const prop = new WaterGunProp(kind, spec);
@@ -306,11 +308,9 @@ export class WaterGunProp {
       prop.outlineMeshes.push(outlineMesh);
     }
 
-    // Find an open floor spot near spawn (never trapped under table or overlapping other utility guns)
-    const dropPos = prop.findOpenFloorSpot(map, avoidSpots);
-    prop.spawnX = dropPos.x;
-    prop.spawnY = dropPos.y + WaterGunProp.REST_HALF_HEIGHT;
-    prop.spawnZ = dropPos.z;
+    // Find a randomized open spot in the room
+    const activePools = pools ?? scanRoomSpawnPools(map);
+    prop.randomizeSpawn(activePools, map, avoidSpots);
     prop.resetToGround(scene);
 
     prop.disposables.push({
@@ -333,50 +333,26 @@ export class WaterGunProp {
     return prop;
   }
 
-  private findOpenFloorSpot(map: LoadedMap, avoidSpots: THREE.Vector3[]): THREE.Vector3 {
+  public randomizeSpawn(
+    pools: RoomSpawnPools,
+    map: LoadedMap,
+    avoidSpots: THREE.Vector3[],
+  ): void {
     const sp = map.spawnPoint;
-    const candidates: [number, number][] = [
-      [0, -1.6],
-      [1.15, -1.4],
-      [-1.15, -1.4],
-      [1.8, -0.6],
-      [-1.8, -0.6],
-      [0, 1.5],
-      [1.4, 1.2],
-      [-1.4, 1.2],
-      [2.1, -1.3],
-      [-2.1, -1.3],
-      [0.85, 2.0],
-      [-0.85, 2.0],
-      [2.4, 0.4],
-      [-2.4, 0.4],
-    ];
-
-    for (const [ox, oz] of candidates) {
-      const px = sp.x + ox;
-      const pz = sp.z + oz;
-
-      const tooClose = avoidSpots.some((u) => {
-        const dx = u.x - px;
-        const dz = u.z - pz;
-        return dx * dx + dz * dz < 0.85 * 0.85;
-      });
-      if (tooClose) continue;
-
-      _ray.set(new THREE.Vector3(px, sp.y + 1.2, pz), _down);
-      const floorHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
-      if (!floorHit) continue;
-      if (Math.abs(floorHit.point.y - sp.y) > 0.45) continue;
-
-      // Verify clear space above (not underneath a table or chair)
-      _ray.set(new THREE.Vector3(px, floorHit.point.y + 0.12, pz), _up);
-      const upHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
-      if (upHit && upHit.distance < 1.6) continue;
-
-      return new THREE.Vector3(px, floorHit.point.y, pz);
-    }
-
-    return new THREE.Vector3(sp.x + (this.kind === 'woodgun' ? 0.95 : 0), sp.y, sp.z - 1.15);
+    const fallback = new THREE.Vector3(
+      sp.x + (Math.random() - 0.5) * 2.4,
+      sp.y,
+      sp.z - 1.2 - Math.random() * 1.2,
+    );
+    const spot = pickSeparatedSpot(
+      [pools.floorSpots, pools.tableSpots],
+      avoidSpots,
+      1.05,
+      fallback,
+    );
+    this.spawnX = spot.x;
+    this.spawnY = spot.y + WaterGunProp.REST_HALF_HEIGHT;
+    this.spawnZ = spot.z;
   }
 
   public resetToGround(scene: THREE.Scene): void {
@@ -388,14 +364,14 @@ export class WaterGunProp {
     this.fireCooldownTimer = 0;
     this.recoilKick = 0;
     this.x = this.spawnX;
-    this.y = this.spawnY;
+    this.y = this.spawnY + 0.03;
     this.z = this.spawnZ;
     this.vx = 0;
     this.vy = 0;
     this.vz = 0;
-    this.yaw = this.kind === 'woodgun' ? -0.45 : 0.55;
+    this.yaw = Math.random() * Math.PI * 2;
     this.angVel = 0;
-    this.grounded = true;
+    this.grounded = false;
 
     this.root.removeFromParent();
     scene.add(this.root);

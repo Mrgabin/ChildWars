@@ -2,6 +2,46 @@ export type GamePhase = 'playing' | 'paused';
 
 export type AimMode = 'hold' | 'toggle';
 
+export type KeyAction =
+  | 'forward'
+  | 'backward'
+  | 'left'
+  | 'right'
+  | 'jump'
+  | 'sprint'
+  | 'crouch'
+  | 'pickup'
+  | 'drop'
+  | 'reload'
+  | 'slot1'
+  | 'slot2'
+  | 'calibrate'
+  | 'noclip';
+
+export interface KeyBinding {
+  code: string;
+  label: string;
+}
+
+export type KeyBindings = Record<KeyAction, KeyBinding>;
+
+export const DEFAULT_KEY_BINDINGS: KeyBindings = {
+  forward: { code: 'KeyW', label: 'Z / W' },
+  backward: { code: 'KeyS', label: 'S' },
+  left: { code: 'KeyA', label: 'Q / A' },
+  right: { code: 'KeyD', label: 'D' },
+  jump: { code: 'Space', label: 'Espace' },
+  sprint: { code: 'ShiftLeft', label: 'Maj' },
+  crouch: { code: 'ControlLeft', label: 'Ctrl' },
+  pickup: { code: 'KeyE', label: 'E' },
+  drop: { code: 'KeyF', label: 'F' },
+  reload: { code: 'KeyR', label: 'R' },
+  slot1: { code: 'Digit1', label: '1' },
+  slot2: { code: 'Digit2', label: '2' },
+  calibrate: { code: 'KeyG', label: 'G' },
+  noclip: { code: 'KeyN', label: 'N' },
+};
+
 export interface AudioVolumes {
   ambiance: number;
   musique: number;
@@ -19,7 +59,7 @@ export interface GameSettings {
 }
 
 export const DEFAULT_GAME_SETTINGS: GameSettings = {
-  maxDecals: 64,
+  maxDecals: 150,
   splatScale: 1,
   mouseSensitivity: 1,
   fov: 75,
@@ -37,6 +77,58 @@ export interface HeldPose {
 }
 
 export type WeaponKind = 'watergun' | 'woodgun' | 'nerfgun' | 'knife' | 'bomb' | 'dart';
+
+export interface RemotePlayerSnapshot {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  yaw: number;
+  pitch: number;
+  crouching: boolean;
+  sprinting: boolean;
+  grounded: boolean;
+  activeSlot: 1 | 2;
+  heldKind: string | null;
+  aiming: boolean;
+  pain: number;
+  maxPain: number;
+  eliminated: boolean;
+  kills: number;
+  deaths: number;
+  headshots: number;
+}
+
+export interface MultiplayerRoomState {
+  connected: boolean;
+  connecting: boolean;
+  roomCode: string | null;
+  selfId: string | null;
+  hostId: string | null;
+  maxPlayers: number;
+  players: RemotePlayerSnapshot[];
+  error: string | null;
+}
+
+export interface HitFeedback {
+  isHeadshot: boolean;
+  damage: number;
+  victimName: string;
+  timestamp: number;
+}
+
+export interface KillFeedEntry {
+  id: string;
+  attackerName: string;
+  victimName: string;
+  weaponKind: string;
+  isHeadshot: boolean;
+  timestamp: number;
+}
 
 export interface HudState {
   pointerLocked: boolean;
@@ -69,4 +161,7 @@ export interface HudState {
   x: number;
   y: number;
   z: number;
+  multiplayer: MultiplayerRoomState;
+  hitFeedback: HitFeedback | null;
+  killFeed: KillFeedEntry[];
 }

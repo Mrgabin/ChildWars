@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import type { BombProp } from './bomb';
 import type { RandomProp, RandomPropManager } from './props';
+import type { RemotePlayerHit, RemotePlayerManager } from './remotePlayers';
 import type { LoadedMap } from './world';
 import toothpickUrl from './Objet/utiliter/toothpick.glb?url';
 
@@ -9,6 +11,7 @@ interface FlyingToothpick {
   pos: THREE.Vector3;
   vel: THREE.Vector3;
   age: number;
+  fromRemote: boolean;
 }
 
 interface StuckToothpick {
@@ -31,8 +34,8 @@ export class ToothpickSystem {
   private stuck: StuckToothpick[] = [];
   private disposables: { dispose: () => void }[] = [];
 
-  private static readonly MAX_FLYING = 64;
-  private static readonly MAX_STUCK = 50;
+  private static readonly MAX_FLYING = 140;
+  private static readonly MAX_STUCK = 120;
   private static readonly SPEED = 34;
   private static readonly GRAVITY = -9.5;
 
@@ -171,7 +174,7 @@ export class ToothpickSystem {
     return new ToothpickSystem(scene, prototype, disposables);
   }
 
-  public spawnShot(origin: THREE.Vector3, direction: THREE.Vector3): void {
+  public spawnShot(origin: THREE.Vector3, direction: THREE.Vector3, fromRemote = false): void {
     if (this.flying.length >= ToothpickSystem.MAX_FLYING) {
       const oldest = this.flying.shift();
       if (oldest) {
@@ -190,10 +193,11 @@ export class ToothpickSystem {
       pos: origin.clone(),
       vel: direction.clone().normalize().multiplyScalar(ToothpickSystem.SPEED),
       age: 0,
+      fromRemote,
     });
   }
 
-  public spawnExplosionBurst(origin: THREE.Vector3, count = 24): void {
+  public spawnExplosionBurst(origin: THREE.Vector3, count = 24, fromRemote = false): void {
     const dir = new THREE.Vector3();
     for (let i = 0; i < count; i++) {
       if (this.flying.length >= ToothpickSystem.MAX_FLYING) {
@@ -222,11 +226,19 @@ export class ToothpickSystem {
         pos: startPos,
         vel: dir.clone().multiplyScalar(speed),
         age: 0,
+        fromRemote,
       });
     }
   }
 
-  public update(dt: number, map: LoadedMap, randomProps?: RandomPropManager | null): void {
+  public update(
+    dt: number,
+    map: LoadedMap,
+    randomProps?: RandomPropManager | null,
+    bombs?: BombProp[],
+    remotePlayers?: RemotePlayerManager | null,
+    onHitRemotePlayer?: (hit: RemotePlayerHit) => void,
+  ): void {
     for (let i = this.flying.length - 1; i >= 0; i--) {
       const shot = this.flying[i];
       shot.age += dt;
@@ -246,6 +258,33 @@ export class ToothpickSystem {
 
         const mapHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
         const mapDist = mapHit ? mapHit.distance : Infinity;
+
+        if (!shot.fromRemote && remotePlayers) {
+          const rHit = remotePlayers.raycastProjectile(shot.pos, _dir, stepLen + 0.045);
+          if (rHit && rHit.distance < mapDist) {
+            remotePlayers.spawnImpactBurst(rHit.point, rHit.isHeadshot);
+            onHitRemotePlayer?.(rHit);
+            shot.mesh.removeFromParent();
+            this.flying.splice(i, 1);
+            continue;
+          }
+        }
+
+        if (bombs) {
+          let hitBomb = false;
+          for (const b of bombs) {
+            const bHit = b.raycastProjectile(shot.pos, _dir, stepLen + 0.04);
+            if (bHit && bHit.distance < mapDist) {
+              b.applyProjectileImpact(_dir, 4.4);
+              shot.mesh.removeFromParent();
+              this.flying.splice(i, 1);
+              hitBomb = true;
+              break;
+            }
+          }
+          if (hitBomb) continue;
+        }
+
         const propHit = randomProps
           ? randomProps.raycastProjectile(shot.pos, _dir, stepLen + 0.04)
           : null;

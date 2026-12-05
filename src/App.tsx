@@ -14,13 +14,88 @@ import {
 import { DEFAULT_KNIFE_HELD_POSE } from './game/knife';
 import {
   DEFAULT_GAME_SETTINGS,
+  DEFAULT_KEY_BINDINGS,
   type AudioVolumes,
   type GamePhase,
   type GameSettings,
   type HeldPose,
   type HudState,
+  type KeyAction,
+  type KeyBindings,
   type WeaponKind,
 } from './game/types';
+
+const KEYBIND_STORAGE_KEY = 'childwars_keybinds_v1';
+const PLAYER_NAME_STORAGE_KEY = 'childwars_player_name_v1';
+
+const KEY_ACTION_ITEMS: { action: KeyAction; label: string; group: 'move' | 'actions' }[] = [
+  { action: 'forward', label: 'Avancer', group: 'move' },
+  { action: 'backward', label: 'Reculer', group: 'move' },
+  { action: 'left', label: 'Gauche', group: 'move' },
+  { action: 'right', label: 'Droite', group: 'move' },
+  { action: 'jump', label: 'Sauter', group: 'move' },
+  { action: 'sprint', label: 'Courir', group: 'move' },
+  { action: 'crouch', label: 'S’accroupir', group: 'move' },
+  { action: 'pickup', label: 'Ramasser', group: 'actions' },
+  { action: 'drop', label: 'Lâcher', group: 'actions' },
+  { action: 'reload', label: 'Recharger', group: 'actions' },
+  { action: 'slot1', label: 'Équipement 1 (Couteau)', group: 'actions' },
+  { action: 'slot2', label: 'Équipement 2 (Objet)', group: 'actions' },
+  { action: 'calibrate', label: 'Ajuster position / taille', group: 'actions' },
+  { action: 'noclip', label: 'Passe-murs', group: 'actions' },
+];
+
+const WEAPON_DISPLAY_NAMES: Record<string, string> = {
+  watergun: 'Pistolet peinture',
+  woodgun: 'Pistolet cure-dents',
+  nerfgun: 'Nerf',
+  knife: 'Couteau',
+  bomb: 'Grenade',
+  dart: 'Fléchette',
+};
+
+function formatKeyLabel(e: KeyboardEvent): string {
+  if (e.code === 'Space') return 'Espace';
+  if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') return 'Maj';
+  if (e.code === 'ControlLeft' || e.code === 'ControlRight') return 'Ctrl';
+  if (e.code === 'AltLeft' || e.code === 'AltRight') return 'Alt';
+  if (e.code === 'ArrowUp') return 'Flèche Haut';
+  if (e.code === 'ArrowDown') return 'Flèche Bas';
+  if (e.code === 'ArrowLeft') return 'Flèche Gauche';
+  if (e.code === 'ArrowRight') return 'Flèche Droite';
+  if (e.code.startsWith('Digit')) return e.code.slice(5);
+  if (e.code.startsWith('Numpad')) return `Pavé ${e.code.slice(6)}`;
+  if (e.key && e.key.length === 1 && e.key !== ' ') return e.key.toUpperCase();
+  return e.code;
+}
+
+function loadSavedKeyBindings(): KeyBindings {
+  try {
+    const raw = localStorage.getItem(KEYBIND_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_KEY_BINDINGS };
+    const parsed = JSON.parse(raw) as Partial<KeyBindings>;
+    const merged: KeyBindings = { ...DEFAULT_KEY_BINDINGS };
+    for (const item of KEY_ACTION_ITEMS) {
+      const entry = parsed[item.action];
+      if (entry && typeof entry.code === 'string' && typeof entry.label === 'string') {
+        merged[item.action] = { code: entry.code, label: entry.label };
+      }
+    }
+    return merged;
+  } catch {
+    return { ...DEFAULT_KEY_BINDINGS };
+  }
+}
+
+function loadSavedPlayerName(): string {
+  try {
+    const raw = localStorage.getItem(PLAYER_NAME_STORAGE_KEY);
+    const cleaned = raw?.trim().slice(0, 16);
+    return cleaned || 'Joueur';
+  } catch {
+    return 'Joueur';
+  }
+}
 
 function wrapDeg(deg: number): number {
   let d = ((deg + 180) % 360 + 360) % 360 - 180;
@@ -33,6 +108,7 @@ export default function App() {
   const engineRef = useRef<GameEngine | null>(null);
 
   const [phase, setPhase] = useState<GamePhase>('playing');
+  const [pauseTab, setPauseTab] = useState<'general' | 'keys' | 'multiplayer'>('general');
   const [hudState, setHudState] = useState<HudState>({
     pointerLocked: false,
     loaded: false,
@@ -58,12 +134,24 @@ export default function App() {
     bombArmed: false,
     bombFuseRemaining: 0,
     playerPain: 0,
-    playerMaxPain: 100,
+    playerMaxPain: 200,
     damageFlash: 0,
     eliminated: false,
     x: 0,
     y: 0,
     z: 0,
+    multiplayer: {
+      connected: false,
+      connecting: false,
+      roomCode: null,
+      selfId: null,
+      hostId: null,
+      maxPlayers: 5,
+      players: [],
+      error: null,
+    },
+    hitFeedback: null,
+    killFeed: [],
   });
 
   const [weaponPoses, setWeaponPoses] = useState<
@@ -82,10 +170,26 @@ export default function App() {
   const [gameSettings, setGameSettings] = useState<GameSettings>(() => ({
     ...DEFAULT_GAME_SETTINGS,
   }));
+  const [keyBindings, setKeyBindings] = useState<KeyBindings>(() => loadSavedKeyBindings());
+  const [rebindingAction, setRebindingAction] = useState<KeyAction | null>(null);
+  const [playerName, setPlayerName] = useState<string>(() => loadSavedPlayerName());
+  const [roomCodeInput, setRoomCodeInput] = useState<string>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('room')?.toUpperCase() ?? '';
+    } catch {
+      return '';
+    }
+  });
   const [copied, setCopied] = useState(false);
   const [copiedProp, setCopiedProp] = useState(false);
   const [copiedAudio, setCopiedAudio] = useState(false);
   const [copiedSettings, setCopiedSettings] = useState(false);
+  const [copiedInvite, setCopiedInvite] = useState<'code' | 'link' | null>(null);
+
+  const keyBindingsRef = useRef(keyBindings);
+  keyBindingsRef.current = keyBindings;
+  const playerNameRef = useRef(playerName);
+  playerNameRef.current = playerName;
 
   const phaseRef = useRef<GamePhase>(phase);
   phaseRef.current = phase;
@@ -306,12 +410,53 @@ export default function App() {
     window.setTimeout(() => setCopiedSettings(false), 2000);
   }, [copyTextWithFallback, settingsCode]);
 
+  const resetKeyBindings = useCallback(() => {
+    const next = { ...DEFAULT_KEY_BINDINGS };
+    setKeyBindings(next);
+    setRebindingAction(null);
+    engineRef.current?.setKeyBindings(next);
+    try {
+      localStorage.setItem(KEYBIND_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage failures
+    }
+  }, []);
+
+  const handlePlayerNameChange = useCallback((value: string) => {
+    const trimmed = value.slice(0, 16);
+    setPlayerName(trimmed);
+    engineRef.current?.setPlayerName(trimmed || 'Joueur');
+    try {
+      localStorage.setItem(PLAYER_NAME_STORAGE_KEY, trimmed.trim() || 'Joueur');
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const copyRoomCode = useCallback(async () => {
+    if (!hudState.multiplayer.roomCode) return;
+    await copyTextWithFallback(hudState.multiplayer.roomCode);
+    setCopiedInvite('code');
+    window.setTimeout(() => setCopiedInvite(null), 2000);
+  }, [copyTextWithFallback, hudState.multiplayer.roomCode]);
+
+  const copyInviteLink = useCallback(async () => {
+    if (!hudState.multiplayer.roomCode) return;
+    const url = new URL(window.location.href);
+    url.searchParams.set('room', hudState.multiplayer.roomCode);
+    await copyTextWithFallback(url.toString());
+    setCopiedInvite('link');
+    window.setTimeout(() => setCopiedInvite(null), 2000);
+  }, [copyTextWithFallback, hudState.multiplayer.roomCode]);
+
   const resumeGame = useCallback(() => {
+    setRebindingAction(null);
     setPhase('playing');
     engineRef.current?.setPhase('playing');
   }, []);
 
   const resetPosition = useCallback(() => {
+    setRebindingAction(null);
     engineRef.current?.resetPlayer();
     setPhase('playing');
     engineRef.current?.setPhase('playing');
@@ -331,6 +476,18 @@ export default function App() {
       },
     });
 
+    engine.setKeyBindings(keyBindingsRef.current);
+    engine.setPlayerName(playerNameRef.current);
+
+    try {
+      const inviteCode = new URLSearchParams(window.location.search).get('room');
+      if (inviteCode && inviteCode.trim().length > 0) {
+        engine.joinMultiplayerRoom(inviteCode, playerNameRef.current);
+      }
+    } catch {
+      // Ignore URL parse error
+    }
+
     engineRef.current = engine;
     return () => {
       engine.dispose();
@@ -339,7 +496,42 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!rebindingAction) return;
+    const captureKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.code === 'Escape') {
+        setRebindingAction(null);
+        return;
+      }
+      const nextLabel = formatKeyLabel(e);
+      setKeyBindings((prev) => {
+        const next: KeyBindings = { ...prev };
+        const oldBinding = prev[rebindingAction];
+        // Swap if another action already uses this key code
+        for (const item of KEY_ACTION_ITEMS) {
+          if (item.action !== rebindingAction && next[item.action].code === e.code) {
+            next[item.action] = oldBinding;
+          }
+        }
+        next[rebindingAction] = { code: e.code, label: nextLabel };
+        engineRef.current?.setKeyBindings(next);
+        try {
+          localStorage.setItem(KEYBIND_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // Ignore storage failures
+        }
+        return next;
+      });
+      setRebindingAction(null);
+    };
+    window.addEventListener('keydown', captureKey, true);
+    return () => window.removeEventListener('keydown', captureKey, true);
+  }, [rebindingAction]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (rebindingAction) return;
       if (phaseRef.current === 'paused' && e.code === 'Escape') {
         e.preventDefault();
         resumeGame();
@@ -347,12 +539,12 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [resumeGame]);
+  }, [rebindingAction, resumeGame]);
 
   const postureLabel = hudState.crouching
-    ? 'Accroupi [Ctrl]'
+    ? `Accroupi [${keyBindings.crouch.label}]`
     : hudState.sprinting
-      ? 'Course [Maj]'
+      ? `Course [${keyBindings.sprint.label}]`
       : 'Debout';
 
   return (
@@ -390,9 +582,46 @@ export default function App() {
               {postureLabel}
             </span>
             <span className={hudState.noclip ? 'text-amber-300 font-semibold' : 'text-slate-400'}>
-              [N] {hudState.noclip ? 'Passe-murs ACTIF' : 'Collisions'}
+              [{keyBindings.noclip.label}] {hudState.noclip ? 'Passe-murs ACTIF' : 'Collisions'}
             </span>
           </div>
+
+          {/* Top-right multiplayer room badge & live killfeed */}
+          {(hudState.multiplayer.roomCode || hudState.killFeed.length > 0) && (
+            <div className="absolute top-3 right-3 flex flex-col items-end gap-1.5">
+              {hudState.multiplayer.roomCode && (
+                <div className="px-3 py-1.5 rounded bg-slate-950/80 border border-emerald-500/50 text-[11px] font-mono text-emerald-200 flex items-center gap-2.5">
+                  <span>
+                    Salon <strong className="text-white">{hudState.multiplayer.roomCode}</strong>
+                  </span>
+                  <span className="text-slate-300">
+                    {hudState.multiplayer.players.length}/{hudState.multiplayer.maxPlayers} joueurs
+                  </span>
+                </div>
+              )}
+              {hudState.killFeed.map((entry) => (
+                <div
+                  key={entry.id}
+                  className={`px-2.5 py-1 rounded bg-slate-950/85 border text-[11px] flex items-center gap-1.5 ${
+                    entry.isHeadshot
+                      ? 'border-amber-400/75 text-amber-200'
+                      : 'border-slate-700/75 text-slate-200'
+                  }`}
+                >
+                  <span className="font-semibold text-white">{entry.attackerName}</span>
+                  <span className="text-slate-400">
+                    [{WEAPON_DISPLAY_NAMES[entry.weaponKind] ?? entry.weaponKind}]
+                  </span>
+                  {entry.isHeadshot && (
+                    <span className="px-1 rounded bg-amber-500/25 text-amber-300 font-bold text-[10px]">
+                      TÊTE
+                    </span>
+                  )}
+                  <span className="font-semibold text-red-300">{entry.victimName}</span>
+                </div>
+              ))}
+            </div>
+          )}
 
           {/* Left-side live weapon calibration drawer */}
           {hudState.heldWeaponKind && hudState.calibratingGun && (
@@ -534,7 +763,7 @@ export default function App() {
                   <input
                     type="range"
                     min={0.4}
-                    max={1.8}
+                    max={2.4}
                     step={0.02}
                     value={activePose.scale}
                     onChange={(e) => updatePoseField('scale', Number(e.target.value))}
@@ -691,21 +920,75 @@ export default function App() {
             </div>
           )}
 
-          {/* Crosshair */}
-          <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 opacity-80">
-            <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
-              <circle cx="9" cy="9" r="1.5" fill="#f8fafc" />
-              <line x1="9" y1="2" x2="9" y2="5.5" stroke="#f8fafc" strokeWidth="1.3" strokeLinecap="round" />
-              <line x1="9" y1="12.5" x2="9" y2="16" stroke="#f8fafc" strokeWidth="1.3" strokeLinecap="round" />
-              <line x1="2" y1="9" x2="5.5" y2="9" stroke="#f8fafc" strokeWidth="1.3" strokeLinecap="round" />
-              <line x1="12.5" y1="9" x2="16" y2="9" stroke="#f8fafc" strokeWidth="1.3" strokeLinecap="round" />
+          {/* Crosshair + headshot/body hitmarker */}
+          <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 opacity-90">
+            <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">
+              <circle cx="13" cy="13" r="1.5" fill="#f8fafc" />
+              <line x1="13" y1="5" x2="13" y2="9" stroke="#f8fafc" strokeWidth="1.3" strokeLinecap="round" />
+              <line x1="13" y1="17" x2="13" y2="21" stroke="#f8fafc" strokeWidth="1.3" strokeLinecap="round" />
+              <line x1="5" y1="13" x2="9" y2="13" stroke="#f8fafc" strokeWidth="1.3" strokeLinecap="round" />
+              <line x1="17" y1="13" x2="21" y2="13" stroke="#f8fafc" strokeWidth="1.3" strokeLinecap="round" />
+              {hudState.hitFeedback && (
+                <>
+                  <line
+                    x1="4"
+                    y1="4"
+                    x2="9.5"
+                    y2="9.5"
+                    stroke={hudState.hitFeedback.isHeadshot ? '#ef4444' : '#fbbf24'}
+                    strokeWidth="2.1"
+                    strokeLinecap="round"
+                  />
+                  <line
+                    x1="22"
+                    y1="4"
+                    x2="16.5"
+                    y2="9.5"
+                    stroke={hudState.hitFeedback.isHeadshot ? '#ef4444' : '#fbbf24'}
+                    strokeWidth="2.1"
+                    strokeLinecap="round"
+                  />
+                  <line
+                    x1="4"
+                    y1="22"
+                    x2="9.5"
+                    y2="16.5"
+                    stroke={hudState.hitFeedback.isHeadshot ? '#ef4444' : '#fbbf24'}
+                    strokeWidth="2.1"
+                    strokeLinecap="round"
+                  />
+                  <line
+                    x1="22"
+                    y1="22"
+                    x2="16.5"
+                    y2="16.5"
+                    stroke={hudState.hitFeedback.isHeadshot ? '#ef4444' : '#fbbf24'}
+                    strokeWidth="2.1"
+                    strokeLinecap="round"
+                  />
+                </>
+              )}
             </svg>
           </div>
+
+          {hudState.hitFeedback && (
+            <div
+              className={`absolute left-1/2 top-[43%] -translate-x-1/2 px-2.5 py-0.5 rounded text-xs font-bold whitespace-nowrap ${
+                hudState.hitFeedback.isHeadshot
+                  ? 'bg-red-950/90 border border-red-400 text-red-200'
+                  : 'bg-slate-950/85 border border-amber-400/70 text-amber-200'
+              }`}
+            >
+              {hudState.hitFeedback.isHeadshot
+                ? `TIR DANS LA TÊTE ! -${hudState.hitFeedback.damage}`
+                : `Touché -${hudState.hitFeedback.damage}`}
+            </div>
+          )}
 
           {/* Contextual pickup prompt (only visible when cursor highlights the object in blue) */}
           {hudState.pickupPromptLabel && (
             <div className="absolute left-1/2 top-[56%] -translate-x-1/2 px-3.5 py-1.5 rounded bg-slate-950/90 border border-sky-400/80 text-xs font-semibold text-sky-200 whitespace-nowrap">
-              [E] Ramasser {hudState.pickupPromptLabel}
+              [{keyBindings.pickup.label}] Ramasser {hudState.pickupPromptLabel}
             </div>
           )}
 
@@ -726,9 +1009,9 @@ export default function App() {
               <div className="w-24 h-2 rounded-full bg-slate-800 overflow-hidden">
                 <div
                   className={`h-full transition-all duration-150 ${
-                    hudState.playerPain < 40
+                    hudState.playerPain / hudState.playerMaxPain < 0.4
                       ? 'bg-emerald-400'
-                      : hudState.playerPain < 75
+                      : hudState.playerPain / hudState.playerMaxPain < 0.75
                         ? 'bg-amber-400'
                         : 'bg-red-500'
                   }`}
@@ -738,7 +1021,7 @@ export default function App() {
                 />
               </div>
               <span className="text-xs font-mono font-bold tabular-nums text-slate-100">
-                {hudState.playerPain}
+                {hudState.playerPain} / {hudState.playerMaxPain}
               </span>
             </div>
 
@@ -750,7 +1033,7 @@ export default function App() {
                     : 'bg-slate-950/75 border-slate-700/70 text-slate-400'
                 }`}
               >
-                [1] Couteau
+                [{keyBindings.slot1.label}] Couteau
               </div>
               <div
                 className={`px-2.5 py-1 rounded border ${
@@ -761,7 +1044,7 @@ export default function App() {
                       : 'bg-slate-950/55 border-slate-800/70 text-slate-500'
                 }`}
               >
-                [2] {hudState.slot2Label ?? 'Vide'}
+                [{keyBindings.slot2.label}] {hudState.slot2Label ?? 'Vide'}
               </div>
             </div>
           </div>
@@ -785,7 +1068,9 @@ export default function App() {
                     {hudState.waterGunAmmo} / {hudState.waterGunMaxAmmo}
                   </span>
                   {hudState.waterGunAmmo < hudState.waterGunMaxAmmo && (
-                    <span className="text-[10px] text-amber-300">[R] Recharger</span>
+                    <span className="text-[10px] text-amber-300">
+                      [{keyBindings.reload.label}] Recharger
+                    </span>
                   )}
                 </>
               )}
@@ -794,24 +1079,24 @@ export default function App() {
 
           <div className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded bg-slate-950/75 border border-slate-700/60 text-[11px] text-slate-200 whitespace-nowrap">
             {hudState.calibratingGun
-              ? `Réglage actif${isGunKind ? ' · Clic droit Visée/Normal' : ''} · [G] Fermer et reprendre la vue`
+              ? `Réglage actif${isGunKind ? ' · Clic droit Visée/Normal' : ''} · [${keyBindings.calibrate.label}] Fermer et reprendre la vue`
               : hudState.calibratingProp
-                ? 'Réglage de la taille actif · [G] Fermer et reprendre la vue'
+                ? `Réglage de la taille actif · [${keyBindings.calibrate.label}] Fermer et reprendre la vue`
                 : hudState.heldWeaponKind === 'knife'
-                  ? `Couteau · [Clic G] Couper · ${hudState.slot2Label ? `[2] ${hudState.slot2Label} · ` : '[E] Ramasser · '}[G] Ajuster · Échap Pause`
+                  ? `Couteau · [Clic G] Couper · ${hudState.slot2Label ? `[${keyBindings.slot2.label}] ${hudState.slot2Label} · ` : `[${keyBindings.pickup.label}] Ramasser · `}[${keyBindings.calibrate.label}] Ajuster · Échap Pause`
                   : hudState.heldWeaponKind === 'bomb'
-                    ? `Grenade · ${hudState.bombArmed ? '[Clic G] Lancer' : '[Clic G] Dégoupiller'} · [1] Couteau · [F] Lâcher · [G] Ajuster`
+                    ? `Grenade · ${hudState.bombArmed ? '[Clic G] Lancer' : '[Clic G] Dégoupiller'} · [${keyBindings.slot1.label}] Couteau · [${keyBindings.drop.label}] Lâcher · [${keyBindings.calibrate.label}] Ajuster`
                     : hudState.heldWeaponKind === 'dart'
-                      ? 'Fléchette (1 lancer) · [Clic G] Lancer · [1] Couteau · [F] Lâcher · [G] Ajuster'
+                      ? `Fléchette (1 lancer) · [Clic G] Lancer · [${keyBindings.slot1.label}] Couteau · [${keyBindings.drop.label}] Lâcher · [${keyBindings.calibrate.label}] Ajuster`
                       : hudState.heldWeaponKind === 'watergun' ||
                           hudState.heldWeaponKind === 'woodgun' ||
                           hudState.heldWeaponKind === 'nerfgun'
-                        ? `${hudState.aimingGun ? 'Visée active' : hudState.heldItemLabel} · [Clic G] Tirer · [Clic D] Viser (${hudState.aimMode === 'hold' ? 'Maintenir' : 'Basculer'}) · [R] Recharger · [F] Lâcher · [1] Couteau`
+                        ? `${hudState.aimingGun ? 'Visée active' : hudState.heldItemLabel} · [Clic G] Tirer · [Clic D] Viser (${hudState.aimMode === 'hold' ? 'Maintenir' : 'Basculer'}) · [${keyBindings.reload.label}] Recharger · [${keyBindings.drop.label}] Lâcher · [${keyBindings.slot1.label}] Couteau`
                         : hudState.heldItemLabel
-                          ? `${hudState.heldItemLabel} en main · [Clic G] Lancer · [F] Lâcher · [1] Couteau · [G] Taille`
+                          ? `${hudState.heldItemLabel} en main · [Clic G] Lancer · [${keyBindings.drop.label}] Lâcher · [${keyBindings.slot1.label}] Couteau · [${keyBindings.calibrate.label}] Taille`
                           : hudState.pointerLocked
-                            ? 'ZQSD · Maj Courir · Ctrl Accroupir · Espace Saut · [E] Ramasser · Échap Pause'
-                            : 'Cliquez (ou glissez) pour orienter · ZQSD · [E] Ramasser · Échap Pause'}
+                            ? `${keyBindings.forward.label}/${keyBindings.backward.label}/${keyBindings.left.label}/${keyBindings.right.label} · ${keyBindings.sprint.label} Courir · ${keyBindings.crouch.label} Accroupir · ${keyBindings.jump.label} Saut · [${keyBindings.pickup.label}] Ramasser · Échap Pause`
+                            : `Cliquez pour orienter · [${keyBindings.pickup.label}] Ramasser · Échap Pause`}
           </div>
         </div>
       )}
@@ -821,10 +1106,60 @@ export default function App() {
           className="absolute inset-0 flex items-center justify-center p-4 pointer-events-auto"
           style={{ background: 'rgba(10, 14, 20, 0.72)' }}
         >
-          <div className="w-full max-w-2xl max-h-[calc(100vh-2rem)] overflow-y-auto rounded-lg bg-slate-900/95 border border-slate-700/80 p-4 space-y-3.5">
-            <h2 className="text-lg font-bold text-slate-100 text-center">Pause — DiningRoom</h2>
+          <div className="w-full max-w-3xl max-h-[calc(100vh-2rem)] overflow-y-auto rounded-lg bg-slate-900/95 border border-slate-700/80 p-4 space-y-3.5">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-slate-800 pb-3">
+              <h2 className="text-lg font-bold text-slate-100">Pause — DiningRoom</h2>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRebindingAction(null);
+                    setPauseTab('general');
+                  }}
+                  className={`px-3 py-1.5 rounded text-xs font-semibold border cursor-pointer transition-colors ${
+                    pauseTab === 'general'
+                      ? 'bg-amber-500 text-slate-950 border-amber-400'
+                      : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                  }`}
+                >
+                  Paramètres & Sons
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRebindingAction(null);
+                    setPauseTab('keys');
+                  }}
+                  className={`px-3 py-1.5 rounded text-xs font-semibold border cursor-pointer transition-colors ${
+                    pauseTab === 'keys'
+                      ? 'bg-sky-500 text-slate-950 border-sky-400'
+                      : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                  }`}
+                >
+                  Touches
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRebindingAction(null);
+                    setPauseTab('multiplayer');
+                  }}
+                  className={`px-3 py-1.5 rounded text-xs font-semibold border cursor-pointer transition-colors ${
+                    pauseTab === 'multiplayer'
+                      ? 'bg-emerald-500 text-slate-950 border-emerald-400'
+                      : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                  }`}
+                >
+                  Multijoueur
+                  {hudState.multiplayer.roomCode
+                    ? ` (${hudState.multiplayer.players.length}/${hudState.multiplayer.maxPlayers})`
+                    : ''}
+                </button>
+              </div>
+            </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {pauseTab === 'general' && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {/* Audio volume mixer + copyable config code */}
               <div className="rounded bg-slate-950/85 border border-slate-800 p-3 flex flex-col justify-between gap-2.5">
                 <div className="space-y-2.5">
@@ -1040,24 +1375,246 @@ export default function App() {
                 </div>
               </div>
             </div>
+            )}
+
+            {pauseTab === 'keys' && (
+              <div className="rounded bg-slate-950/85 border border-slate-800 p-3 space-y-3">
+                <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                  <div>
+                    <div className="text-xs font-semibold uppercase tracking-wider text-sky-300">
+                      Configuration des touches
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Cliquez sur une touche puis appuyez sur la nouvelle touche (Échap pour annuler).
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={resetKeyBindings}
+                    className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-200 cursor-pointer shrink-0"
+                  >
+                    Réinitialiser
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {(['move', 'actions'] as const).map((group) => (
+                    <div key={group} className="space-y-1.5">
+                      <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                        {group === 'move' ? 'Déplacements' : 'Actions & Équipement'}
+                      </div>
+                      {KEY_ACTION_ITEMS.filter((it) => it.group === group).map((item) => {
+                        const isListening = rebindingAction === item.action;
+                        return (
+                          <div
+                            key={item.action}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-slate-900/90 border border-slate-800 text-xs"
+                          >
+                            <span className="text-slate-200">{item.label}</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setRebindingAction(isListening ? null : item.action)
+                              }
+                              className={`min-w-24 px-2.5 py-1 rounded font-mono text-[11px] font-semibold border cursor-pointer transition-colors ${
+                                isListening
+                                  ? 'bg-amber-500 text-slate-950 border-amber-300 animate-pulse'
+                                  : 'bg-slate-800 hover:bg-slate-700 text-amber-200 border-slate-600'
+                              }`}
+                            >
+                              {isListening ? 'Appuyez...' : keyBindings[item.action].label}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {pauseTab === 'multiplayer' && (
+              <div className="rounded bg-slate-950/85 border border-slate-800 p-3 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-end gap-2.5 border-b border-slate-800 pb-3">
+                  <label className="flex-1 space-y-1">
+                    <span className="text-[11px] uppercase tracking-wider font-semibold text-emerald-300 block">
+                      Votre pseudo
+                    </span>
+                    <input
+                      type="text"
+                      maxLength={16}
+                      value={playerName}
+                      onChange={(e) => handlePlayerNameChange(e.target.value)}
+                      placeholder="Joueur"
+                      className="w-full px-3 py-1.5 rounded bg-slate-900 border border-slate-700 text-sm text-slate-100 focus:outline-none focus:border-emerald-400"
+                    />
+                  </label>
+                  {!hudState.multiplayer.roomCode && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        engineRef.current?.createMultiplayerRoom(playerName || 'Joueur')
+                      }
+                      disabled={hudState.multiplayer.connecting}
+                      className="px-4 py-1.5 rounded bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-bold text-sm cursor-pointer transition-colors"
+                    >
+                      {hudState.multiplayer.connecting
+                        ? 'Connexion...'
+                        : 'Créer un salon (max 5)'}
+                    </button>
+                  )}
+                </div>
+
+                {hudState.multiplayer.error && (
+                  <div className="px-3 py-2 rounded bg-red-950/80 border border-red-500/60 text-xs text-red-200">
+                    {hudState.multiplayer.error}
+                  </div>
+                )}
+
+                {!hudState.multiplayer.roomCode ? (
+                  <div className="space-y-2">
+                    <div className="text-xs font-semibold text-slate-300">
+                      Rejoindre un salon d’amis avec un code
+                    </div>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        maxLength={8}
+                        value={roomCodeInput}
+                        onChange={(e) =>
+                          setRoomCodeInput(
+                            e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''),
+                          )
+                        }
+                        placeholder="Ex: K7P9W2"
+                        className="flex-1 px-3 py-1.5 rounded bg-slate-900 border border-slate-700 font-mono uppercase tracking-widest text-sm text-slate-100 focus:outline-none focus:border-sky-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          engineRef.current?.joinMultiplayerRoom(
+                            roomCodeInput,
+                            playerName || 'Joueur',
+                          )
+                        }
+                        disabled={hudState.multiplayer.connecting || !roomCodeInput.trim()}
+                        className="px-4 py-1.5 rounded bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-bold text-sm cursor-pointer transition-colors"
+                      >
+                        Rejoindre
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded bg-slate-900 border border-emerald-500/40">
+                      <div className="space-y-0.5">
+                        <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                          Code d’invitation du salon
+                        </div>
+                        <div className="text-lg font-mono font-bold tracking-widest text-emerald-300">
+                          {hudState.multiplayer.roomCode}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={copyRoomCode}
+                          className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs text-slate-100 cursor-pointer"
+                        >
+                          {copiedInvite === 'code' ? 'Code copié !' : 'Copier le code'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={copyInviteLink}
+                          className="px-2.5 py-1.5 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs cursor-pointer"
+                        >
+                          {copiedInvite === 'link' ? 'Lien copié !' : 'Copier le lien d’invitation'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => engineRef.current?.leaveMultiplayerRoom()}
+                          className="px-2.5 py-1.5 rounded bg-red-950/80 hover:bg-red-900 border border-red-700/70 text-xs text-red-200 cursor-pointer"
+                        >
+                          Quitter
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
+                        <span>
+                          Joueurs dans le salon ({hudState.multiplayer.players.length}/
+                          {hudState.multiplayer.maxPlayers})
+                        </span>
+                        <span>Éliminations · Tête · Douleur</span>
+                      </div>
+                      <div className="space-y-1">
+                        {hudState.multiplayer.players.map((p) => {
+                          const isSelf = p.id === hudState.multiplayer.selfId;
+                          const isHost = p.id === hudState.multiplayer.hostId;
+                          return (
+                            <div
+                              key={p.id}
+                              className={`flex items-center justify-between px-3 py-1.5 rounded border text-xs ${
+                                isSelf
+                                  ? 'bg-emerald-950/40 border-emerald-600/60 text-slate-100'
+                                  : 'bg-slate-900/90 border-slate-800 text-slate-200'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2">
+                                <span className="font-semibold">{p.name}</span>
+                                {isHost && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] text-amber-300 font-semibold">
+                                    Hôte
+                                  </span>
+                                )}
+                                {isSelf && (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-[10px] text-emerald-300 font-semibold">
+                                    Vous
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-3 font-mono text-[11px]">
+                                <span className="text-amber-300">{p.kills} K</span>
+                                <span className="text-red-300">{p.headshots} Tête</span>
+                                <span className="text-slate-400">{p.deaths} M</span>
+                                <span className="text-slate-200">
+                                  {p.pain}/{p.maxPain}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Compact controls summary */}
             <div className="rounded bg-slate-950/80 border border-slate-800 p-2.5 text-[11px] text-slate-300 grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-1">
               <div className="flex justify-between">
                 <span className="text-slate-400">Déplacement</span>
-                <span className="font-mono text-slate-100">ZQSD</span>
+                <span className="font-mono text-slate-100">
+                  {keyBindings.forward.label}/{keyBindings.backward.label}/{keyBindings.left.label}/{keyBindings.right.label}
+                </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Saut</span>
-                <span className="font-mono text-slate-100">Espace</span>
+                <span className="font-mono text-slate-100">{keyBindings.jump.label}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Courir / Accr.</span>
-                <span className="font-mono text-amber-300">Maj/Ctrl</span>
+                <span className="font-mono text-amber-300">
+                  {keyBindings.sprint.label}/{keyBindings.crouch.label}
+                </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Prendre/Lâcher</span>
-                <span className="font-mono text-amber-300">E / F</span>
+                <span className="font-mono text-amber-300">
+                  {keyBindings.pickup.label} / {keyBindings.drop.label}
+                </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Tirer/Lancer</span>
@@ -1065,19 +1622,19 @@ export default function App() {
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Rech. / Taille</span>
-                <span className="font-mono text-amber-300">R / G</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400">±0,5m</span>
-                <span className="font-mono text-slate-100">OU IJKL</span>
+                <span className="font-mono text-amber-300">
+                  {keyBindings.reload.label} / {keyBindings.calibrate.label}
+                </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Équipements</span>
-                <span className="font-mono text-amber-300">1 / 2</span>
+                <span className="font-mono text-amber-300">
+                  {keyBindings.slot1.label} / {keyBindings.slot2.label}
+                </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Passe-murs</span>
-                <span className="font-mono text-slate-100">N</span>
+                <span className="font-mono text-slate-100">{keyBindings.noclip.label}</span>
               </div>
             </div>
 
