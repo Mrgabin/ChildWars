@@ -1,0 +1,461 @@
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { FirstPersonController } from './physics';
+import type { HeldPose } from './types';
+import type { LoadedMap } from './world';
+import watergunUrl from './Objet/watergun.glb?url';
+
+export const DEFAULT_HELD_POSE: HeldPose = {
+  posX: 0.28,
+  posY: -0.17,
+  posZ: -0.52,
+  rotX: -16,
+  rotY: -174,
+  rotZ: -6,
+  scale: 0.92,
+};
+
+export const DEFAULT_AIM_POSE: HeldPose = {
+  posX: 0.13,
+  posY: -0.16,
+  posZ: -0.44,
+  rotX: -18,
+  rotY: -170,
+  rotZ: 0,
+  scale: 0.92,
+};
+
+export type WaterGunState = 'ground' | 'held';
+
+const _capsuleSeg = new THREE.Line3();
+const _capsuleBox = new THREE.Box3();
+const _triPoint = new THREE.Vector3();
+const _segPoint = new THREE.Vector3();
+const _delta = new THREE.Vector3();
+const _normal = new THREE.Vector3();
+const _triNormal = new THREE.Vector3();
+const _ray = new THREE.Ray();
+const _down = new THREE.Vector3(0, -1, 0);
+const _up = new THREE.Vector3(0, 1, 0);
+
+export class WaterGunProp {
+  public state: WaterGunState = 'ground';
+  public root = new THREE.Group();
+  private meshPivot = new THREE.Group();
+
+  public x = 0;
+  public y = 0;
+  public z = 0;
+  public vx = 0;
+  public vy = 0;
+  public vz = 0;
+  public yaw = 0.4;
+  private angVel = 0;
+  private grounded = false;
+
+  private spawnX = 0;
+  private spawnY = 0;
+  private spawnZ = 0;
+  private heldPose: HeldPose = { ...DEFAULT_HELD_POSE };
+  private aimPose: HeldPose = { ...DEFAULT_AIM_POSE };
+  private currentPose: HeldPose = { ...DEFAULT_HELD_POSE };
+  public aiming = false;
+
+  private static readonly COLLIDER_RADIUS = 0.13;
+  private static readonly REST_HALF_HEIGHT = 0.065; // lying flat on its side
+  private static readonly PICKUP_RANGE = 2.4;
+  private static readonly GRAVITY = -20.0;
+
+  private disposables: { dispose: () => void }[] = [];
+
+  private constructor() {
+    this.root.add(this.meshPivot);
+  }
+
+  public static async load(
+    scene: THREE.Scene,
+    map: LoadedMap,
+    maxAnisotropy: number,
+    isSoftwareGl: boolean,
+  ): Promise<WaterGunProp> {
+    const prop = new WaterGunProp();
+    const loader = new GLTFLoader();
+    const gltf = await loader.loadAsync(watergunUrl);
+    const raw = gltf.scene;
+
+    raw.traverse((child) => {
+      if ((child as THREE.Mesh).isMesh) {
+        const mesh = child as THREE.Mesh;
+        mesh.castShadow = !isSoftwareGl;
+        mesh.receiveShadow = true;
+
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const m of mats) {
+          if (!m) continue;
+          const std = m as THREE.MeshStandardMaterial;
+          // Convert KHR_materials_pbrSpecularGlossiness emissive-baked skin cleanly
+          if (std.emissiveMap) {
+            std.map = std.emissiveMap;
+            std.map.colorSpace = THREE.SRGBColorSpace;
+            std.map.anisotropy = Math.min(4, maxAnisotropy);
+            std.map.needsUpdate = true;
+            std.color.setHex(0xffffff);
+            std.emissive.setHex(0xffffff);
+            std.emissiveIntensity = 0.25;
+          } else {
+            // Orange accent material
+            std.color.setHex(0xd96b34);
+            std.emissiveIntensity = 0.25;
+          }
+          std.roughness = 0.36;
+          std.metalness = 0.1;
+          std.needsUpdate = true;
+        }
+      }
+    });
+
+    raw.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(raw);
+    const size = box.getSize(new THREE.Vector3());
+    const center = box.getCenter(new THREE.Vector3());
+    const maxDim = Math.max(size.x, size.y, size.z, 0.001);
+    const scale = 0.52 / maxDim;
+
+    raw.scale.setScalar(scale);
+    raw.position.set(-center.x * scale, -center.y * scale, -center.z * scale);
+    prop.meshPivot.add(raw);
+
+    // Find an open floor spot near spawn (never trapped under table or obstacles)
+    const dropPos = prop.findOpenFloorSpot(map);
+    prop.spawnX = dropPos.x;
+    prop.spawnY = dropPos.y + WaterGunProp.REST_HALF_HEIGHT;
+    prop.spawnZ = dropPos.z;
+    prop.resetToGround(scene);
+
+    prop.disposables.push({
+      dispose: () => {
+        raw.traverse((child) => {
+          if ((child as THREE.Mesh).isMesh) {
+            const mesh = child as THREE.Mesh;
+            mesh.geometry.dispose();
+            const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+            for (const mat of mats) {
+              if (!mat) continue;
+              const std = mat as THREE.MeshStandardMaterial;
+              std.map?.dispose();
+              std.emissiveMap?.dispose();
+              mat.dispose();
+            }
+          }
+        });
+      },
+    });
+
+    return prop;
+  }
+
+  private findOpenFloorSpot(map: LoadedMap): THREE.Vector3 {
+    const sp = map.spawnPoint;
+    const candidates: [number, number][] = [
+      [0, -1.6],
+      [1.2, -1.4],
+      [-1.2, -1.4],
+      [1.8, -0.6],
+      [-1.8, -0.6],
+      [0, 1.5],
+      [1.4, 1.2],
+      [-1.4, 1.2],
+    ];
+
+    for (const [ox, oz] of candidates) {
+      const px = sp.x + ox;
+      const pz = sp.z + oz;
+      _ray.set(new THREE.Vector3(px, sp.y + 1.2, pz), _down);
+      const floorHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
+      if (!floorHit) continue;
+      if (Math.abs(floorHit.point.y - sp.y) > 0.45) continue;
+
+      // Verify clear space above (not underneath a table or chair)
+      _ray.set(new THREE.Vector3(px, floorHit.point.y + 0.12, pz), _up);
+      const upHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
+      if (upHit && upHit.distance < 1.6) continue;
+
+      return new THREE.Vector3(px, floorHit.point.y, pz);
+    }
+
+    return new THREE.Vector3(sp.x, sp.y, sp.z - 1.1);
+  }
+
+  public resetToGround(scene: THREE.Scene): void {
+    this.state = 'ground';
+    this.aiming = false;
+    this.x = this.spawnX;
+    this.y = this.spawnY;
+    this.z = this.spawnZ;
+    this.vx = 0;
+    this.vy = 0;
+    this.vz = 0;
+    this.yaw = 0.55;
+    this.angVel = 0;
+    this.grounded = true;
+
+    this.root.removeFromParent();
+    scene.add(this.root);
+    this.applyGroundTransform();
+  }
+
+  public canPickup(player: FirstPersonController): boolean {
+    if (this.state !== 'ground') return false;
+    const dx = player.x - this.x;
+    const dz = player.z - this.z;
+    const dy = (player.y + 0.9) - this.y;
+    return dx * dx + dy * dy + dz * dz <= WaterGunProp.PICKUP_RANGE * WaterGunProp.PICKUP_RANGE;
+  }
+
+  public setHeldPose(pose: HeldPose): void {
+    this.heldPose = { ...pose };
+    if (this.state === 'held' && !this.aiming) {
+      this.currentPose = { ...pose };
+      this.applyHeldTransform(0, 0);
+    }
+  }
+
+  public setAimPose(pose: HeldPose): void {
+    this.aimPose = { ...pose };
+    if (this.state === 'held' && this.aiming) {
+      this.currentPose = { ...pose };
+      this.applyHeldTransform(0, 0);
+    }
+  }
+
+  public setAiming(active: boolean): void {
+    this.aiming = active && this.state === 'held';
+  }
+
+  public getHeldPose(): HeldPose {
+    return { ...this.heldPose };
+  }
+
+  public getAimPose(): HeldPose {
+    return { ...this.aimPose };
+  }
+
+  private applyHeldTransform(bobX: number, bobY: number): void {
+    const p = this.currentPose;
+    this.root.position.set(p.posX + bobX, p.posY + bobY, p.posZ);
+    this.root.rotation.set(0, 0, 0);
+    this.meshPivot.rotation.set(
+      THREE.MathUtils.degToRad(p.rotX),
+      THREE.MathUtils.degToRad(p.rotY),
+      THREE.MathUtils.degToRad(p.rotZ),
+      'YXZ',
+    );
+    this.meshPivot.scale.setScalar(p.scale);
+  }
+
+  public pickup(camera: THREE.Camera): void {
+    if (this.state === 'held') return;
+    this.state = 'held';
+    this.aiming = false;
+    this.currentPose = { ...this.heldPose };
+    this.vx = 0;
+    this.vy = 0;
+    this.vz = 0;
+    this.angVel = 0;
+
+    this.root.removeFromParent();
+    camera.add(this.root);
+    this.applyHeldTransform(0, 0);
+  }
+
+  public drop(
+    scene: THREE.Scene,
+    camera: THREE.Camera,
+    player: FirstPersonController,
+    yaw: number,
+    pitch: number,
+  ): void {
+    if (this.state !== 'held') return;
+    this.state = 'ground';
+    this.aiming = false;
+    this.meshPivot.scale.setScalar(1);
+
+    const forward = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ'));
+    const spawnPos = new THREE.Vector3();
+    camera.getWorldPosition(spawnPos);
+    spawnPos.addScaledVector(forward, 0.55);
+    spawnPos.y -= 0.18;
+
+    this.x = spawnPos.x;
+    this.y = spawnPos.y;
+    this.z = spawnPos.z;
+    this.vx = player.vx * 0.65 + forward.x * 2.6;
+    this.vy = Math.max(0.6, forward.y * 2.2 + 0.9);
+    this.vz = player.vz * 0.65 + forward.z * 2.6;
+    this.yaw = yaw;
+    this.angVel = (Math.random() - 0.5) * 2.2;
+    this.grounded = false;
+
+    this.root.removeFromParent();
+    scene.add(this.root);
+    this.applyGroundTransform();
+  }
+
+  public update(
+    dt: number,
+    player: FirstPersonController,
+    map: LoadedMap,
+    walkCycle: number,
+    isMoving: boolean,
+  ): void {
+    if (this.state === 'held') {
+      const target = this.aiming ? this.aimPose : this.heldPose;
+      const damp = 18;
+      this.currentPose.posX = THREE.MathUtils.damp(this.currentPose.posX, target.posX, damp, dt);
+      this.currentPose.posY = THREE.MathUtils.damp(this.currentPose.posY, target.posY, damp, dt);
+      this.currentPose.posZ = THREE.MathUtils.damp(this.currentPose.posZ, target.posZ, damp, dt);
+      this.currentPose.rotX = THREE.MathUtils.damp(this.currentPose.rotX, target.rotX, damp, dt);
+      this.currentPose.rotY = THREE.MathUtils.damp(this.currentPose.rotY, target.rotY, damp, dt);
+      this.currentPose.rotZ = THREE.MathUtils.damp(this.currentPose.rotZ, target.rotZ, damp, dt);
+      this.currentPose.scale = THREE.MathUtils.damp(this.currentPose.scale, target.scale, damp, dt);
+
+      // Subtle natural hand sway & walk bob (minimal while aiming down sights)
+      const bobScale = this.aiming ? 0.25 : 1;
+      const bobX = isMoving ? Math.cos(walkCycle * 0.5) * 0.008 * bobScale : 0;
+      const bobY = isMoving ? Math.abs(Math.sin(walkCycle * 0.5)) * -0.01 * bobScale : 0;
+      this.applyHeldTransform(bobX, bobY);
+      return;
+    }
+
+    // 1. Player walking over / pushing the watergun on the ground
+    const dx = this.x - player.x;
+    const dz = this.z - player.z;
+    const dy = this.y - (player.y + 0.32);
+    const minDist = FirstPersonController.RADIUS + 0.24;
+    const distSq = dx * dx + dz * dz;
+
+    if (Math.abs(dy) < 0.7 && distSq < minDist * minDist) {
+      const dist = Math.sqrt(distSq) || 0.001;
+      const nx = dx / dist;
+      const nz = dz / dist;
+      const overlap = minDist - dist;
+
+      // Push gun gently out of player's path
+      this.x += nx * overlap * 0.85;
+      this.z += nz * overlap * 0.85;
+
+      const playerSpeed = Math.hypot(player.vx, player.vz);
+      const pushMag = Math.max(2.0, playerSpeed * 1.15);
+      // Combine radial push with player movement direction
+      const dirX = playerSpeed > 0.4 ? (nx * 0.55 + (player.vx / playerSpeed) * 0.45) : nx;
+      const dirZ = playerSpeed > 0.4 ? (nz * 0.55 + (player.vz / playerSpeed) * 0.45) : nz;
+      const dLen = Math.hypot(dirX, dirZ) || 1;
+
+      this.vx = (dirX / dLen) * pushMag;
+      this.vz = (dirZ / dLen) * pushMag;
+      if (this.grounded) {
+        this.vy = 0.85;
+        this.grounded = false;
+      }
+      this.angVel = (nx * player.vz - nz * player.vx) * 0.9;
+    }
+
+    // 2. Gravity, friction & BVH collision substeps
+    const subSteps = Math.min(3, Math.max(1, Math.ceil(dt / (1 / 90))));
+    const subDt = dt / subSteps;
+
+    for (let s = 0; s < subSteps; s++) {
+      this.vy += WaterGunProp.GRAVITY * subDt;
+      this.x += this.vx * subDt;
+      this.y += this.vy * subDt;
+      this.z += this.vz * subDt;
+
+      // Keep inside map bounds
+      const pad = 0.25;
+      this.x = Math.max(map.bounds.min.x + pad, Math.min(map.bounds.max.x - pad, this.x));
+      this.z = Math.max(map.bounds.min.z + pad, Math.min(map.bounds.max.z - pad, this.z));
+
+      const r = WaterGunProp.COLLIDER_RADIUS;
+      _capsuleSeg.start.set(this.x, this.y, this.z);
+      _capsuleSeg.end.set(this.x, this.y + 0.01, this.z);
+      _capsuleBox.makeEmpty();
+      _capsuleBox.expandByPoint(_capsuleSeg.start);
+      _capsuleBox.expandByScalar(r + 0.15);
+
+      let hitFloor = false;
+      map.bvh.shapecast({
+        intersectsBounds: (box) => _capsuleBox.intersectsBox(box),
+        intersectsTriangle: (tri) => {
+          const dist = tri.closestPointToSegment(_capsuleSeg, _triPoint, _segPoint);
+          if (dist >= r) return false;
+
+          _delta.subVectors(_segPoint, _triPoint);
+          const d = _delta.length();
+          if (d > 1e-6) {
+            _normal.copy(_delta).divideScalar(d);
+          } else {
+            tri.getNormal(_triNormal);
+            _normal.copy(_triNormal);
+          }
+
+          const pen = r - d;
+          _capsuleSeg.start.addScaledVector(_normal, pen);
+          _capsuleSeg.end.addScaledVector(_normal, pen);
+
+          const vn = this.vx * _normal.x + this.vy * _normal.y + this.vz * _normal.z;
+          if (vn < 0) {
+            if (_normal.y > 0.55) {
+              hitFloor = true;
+              this.vy = -vn > 2.2 ? -vn * 0.28 : 0;
+            } else {
+              // Bounce slightly off walls / furniture legs
+              this.vx -= 1.35 * vn * _normal.x;
+              this.vy -= 1.15 * vn * _normal.y;
+              this.vz -= 1.35 * vn * _normal.z;
+            }
+          } else if (_normal.y > 0.55) {
+            hitFloor = true;
+          }
+          return false;
+        },
+      });
+
+      this.x = _capsuleSeg.start.x;
+      this.y = _capsuleSeg.start.y;
+      this.z = _capsuleSeg.start.z;
+      this.grounded = hitFloor;
+
+      const damp = this.grounded ? 7.5 : 0.9;
+      const alpha = Math.exp(-damp * subDt);
+      this.vx *= alpha;
+      this.vz *= alpha;
+      this.yaw += this.angVel * subDt;
+      this.angVel *= Math.exp(-5.0 * subDt);
+    }
+
+    if (this.y < map.bounds.min.y - 5) {
+      this.x = this.spawnX;
+      this.y = this.spawnY;
+      this.z = this.spawnZ;
+      this.vx = 0;
+      this.vy = 0;
+      this.vz = 0;
+    }
+
+    this.applyGroundTransform();
+  }
+
+  private applyGroundTransform(): void {
+    this.root.position.set(this.x, this.y, this.z);
+    this.root.rotation.set(0, this.yaw, 0);
+    // Lay watergun flat on its side when resting on the floor/table
+    this.meshPivot.rotation.set(0, 0, Math.PI / 2);
+  }
+
+  public dispose(): void {
+    this.root.removeFromParent();
+    for (const d of this.disposables) {
+      d.dispose();
+    }
+  }
+}
