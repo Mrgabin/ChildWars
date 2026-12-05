@@ -8,6 +8,20 @@ export interface AudioVolumes {
   mouvements: number;
 }
 
+export interface GameSettings {
+  maxDecals: number;
+  splatScale: number;
+  mouseSensitivity: number;
+  fov: number;
+}
+
+export const DEFAULT_GAME_SETTINGS: GameSettings = {
+  maxDecals: 64,
+  splatScale: 1,
+  mouseSensitivity: 1,
+  fov: 75,
+};
+
 export interface HeldPose {
   posX: number;
   posY: number;

@@ -4,7 +4,14 @@ import { SoundEngine, type MovementAudioMode } from './audio';
 import { WaterGunProp } from './item';
 import { FirstPersonController, type StepEvent } from './physics';
 import { WaterSplatSystem } from './splats';
-import type { AudioVolumes, GamePhase, HeldPose, HudState } from './types';
+import {
+  DEFAULT_GAME_SETTINGS,
+  type AudioVolumes,
+  type GamePhase,
+  type GameSettings,
+  type HeldPose,
+  type HudState,
+} from './types';
 import { loadGameMap, type LoadedMap } from './world';
 
 export interface EngineCallbacks {
@@ -47,7 +54,9 @@ export class GameEngine {
   private lastPointerX = 0;
   private lastPointerY = 0;
   private pointerLocked = false;
+  private suppressNextUnlockPause = false;
   private calibratingGun = false;
+  private settings: GameSettings = { ...DEFAULT_GAME_SETTINGS };
   private loaded = false;
   private loadError: string | null = null;
 
@@ -189,6 +198,16 @@ export class GameEngine {
     this.sound.setVolumes(volumes);
   }
 
+  public setGameSettings(next: GameSettings): void {
+    this.settings = { ...next };
+    this.splats.setMaxDecals(next.maxDecals);
+    this.splats.setSplatScale(next.splatScale);
+  }
+
+  public clearSplats(): void {
+    this.splats.clear();
+  }
+
   public setHeldPose(pose: HeldPose): void {
     this.waterGun?.setHeldPose(pose);
   }
@@ -260,10 +279,11 @@ export class GameEngine {
 
   public exitPointerLock(): void {
     if (document.pointerLockElement === this.renderer.domElement && document.exitPointerLock) {
+      this.suppressNextUnlockPause = true;
       try {
         document.exitPointerLock();
       } catch {
-        // Ignore
+        this.suppressNextUnlockPause = false;
       }
     }
   }
@@ -408,7 +428,19 @@ export class GameEngine {
   };
 
   private onPointerLockChange = (): void => {
-    this.pointerLocked = document.pointerLockElement === this.renderer.domElement;
+    const nowLocked = document.pointerLockElement === this.renderer.domElement;
+    const unlockedFromGame = this.pointerLocked && !nowLocked;
+    this.pointerLocked = nowLocked;
+
+    if (nowLocked) {
+      this.suppressNextUnlockPause = false;
+    } else if (unlockedFromGame) {
+      if (this.suppressNextUnlockPause) {
+        this.suppressNextUnlockPause = false;
+      } else if (this.phase === 'playing' && !this.calibratingGun && this.loaded) {
+        this.callbacks.onRequestPause();
+      }
+    }
     this.emitState(true);
   };
 
@@ -478,7 +510,7 @@ export class GameEngine {
   private onPointerMove = (e: PointerEvent): void => {
     if (this.phase !== 'playing') return;
 
-    const sens = 0.0022;
+    const sens = 0.0022 * this.settings.mouseSensitivity;
     if (this.pointerLocked) {
       this.yaw -= e.movementX * sens;
       this.pitch -= e.movementY * sens;
@@ -683,7 +715,7 @@ export class GameEngine {
     this.bobOffset = THREE.MathUtils.damp(this.bobOffset, bobTarget, 14, dt);
 
     const isAiming = this.waterGun?.state === 'held' && this.waterGun.aiming;
-    const baseFov = isAiming ? 64 : 75;
+    const baseFov = isAiming ? Math.max(45, this.settings.fov - 11) : this.settings.fov;
     const targetFov = baseFov + (isSprinting && horizSpeed > 5.0 && !isAiming ? 6.0 : 0);
     if (Math.abs(this.currentFov - targetFov) > 0.02) {
       this.currentFov = THREE.MathUtils.damp(this.currentFov, targetFov, 10, dt);

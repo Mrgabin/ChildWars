@@ -2,7 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DEFAULT_AUDIO_VOLUMES } from './game/audio';
 import { GameEngine } from './game/engine';
 import { DEFAULT_AIM_POSE, DEFAULT_HELD_POSE } from './game/item';
-import type { AudioVolumes, GamePhase, HeldPose, HudState } from './game/types';
+import {
+  DEFAULT_GAME_SETTINGS,
+  type AudioVolumes,
+  type GamePhase,
+  type GameSettings,
+  type HeldPose,
+  type HudState,
+} from './game/types';
 
 function wrapDeg(deg: number): number {
   let d = ((deg + 180) % 360 + 360) % 360 - 180;
@@ -39,8 +46,12 @@ export default function App() {
   const [audioVolumes, setAudioVolumes] = useState<AudioVolumes>(() => ({
     ...DEFAULT_AUDIO_VOLUMES,
   }));
+  const [gameSettings, setGameSettings] = useState<GameSettings>(() => ({
+    ...DEFAULT_GAME_SETTINGS,
+  }));
   const [copied, setCopied] = useState(false);
   const [copiedAudio, setCopiedAudio] = useState(false);
+  const [copiedSettings, setCopiedSettings] = useState(false);
 
   const phaseRef = useRef<GamePhase>(phase);
   phaseRef.current = phase;
@@ -167,6 +178,42 @@ export default function App() {
     setCopiedAudio(true);
     window.setTimeout(() => setCopiedAudio(false), 2000);
   }, [audioCode, copyTextWithFallback]);
+
+  const updateGameSetting = useCallback(
+    <K extends keyof GameSettings>(key: K, value: GameSettings[K]) => {
+      setGameSettings((prev) => {
+        const next = { ...prev, [key]: value };
+        engineRef.current?.setGameSettings(next);
+        return next;
+      });
+    },
+    [],
+  );
+
+  const resetGameSettings = useCallback(() => {
+    const next = { ...DEFAULT_GAME_SETTINGS };
+    setGameSettings(next);
+    engineRef.current?.setGameSettings(next);
+  }, []);
+
+  const settingsCode = useMemo(
+    () =>
+      JSON.stringify({
+        settings: {
+          maxDecals: gameSettings.maxDecals,
+          splatScale: Number(gameSettings.splatScale.toFixed(2)),
+          mouseSensitivity: Number(gameSettings.mouseSensitivity.toFixed(2)),
+          fov: gameSettings.fov,
+        },
+      }),
+    [gameSettings],
+  );
+
+  const copySettingsCode = useCallback(async () => {
+    await copyTextWithFallback(settingsCode);
+    setCopiedSettings(true);
+    window.setTimeout(() => setCopiedSettings(false), 2000);
+  }, [copyTextWithFallback, settingsCode]);
 
   const resumeGame = useCallback(() => {
     setPhase('playing');
@@ -492,104 +539,226 @@ export default function App() {
           className="absolute inset-0 flex items-center justify-center p-4 pointer-events-auto"
           style={{ background: 'rgba(10, 14, 20, 0.72)' }}
         >
-          <div className="w-full max-w-md max-h-[calc(100vh-2rem)] overflow-y-auto rounded-lg bg-slate-900/95 border border-slate-700/80 p-4 space-y-3.5">
+          <div className="w-full max-w-2xl max-h-[calc(100vh-2rem)] overflow-y-auto rounded-lg bg-slate-900/95 border border-slate-700/80 p-4 space-y-3.5">
             <h2 className="text-lg font-bold text-slate-100 text-center">Pause — DiningRoom</h2>
 
-            {/* Audio volume mixer + copyable config code */}
-            <div className="rounded bg-slate-950/85 border border-slate-800 p-3 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold uppercase tracking-wider text-amber-300">
-                  Réglages des sons
-                </span>
-                <button
-                  type="button"
-                  onClick={resetAudioVolumes}
-                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-slate-300 cursor-pointer"
-                >
-                  Réinitialiser
-                </button>
-              </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {/* Audio volume mixer + copyable config code */}
+              <div className="rounded bg-slate-950/85 border border-slate-800 p-3 flex flex-col justify-between gap-2.5">
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-amber-300">
+                      Réglages des sons
+                    </span>
+                    <button
+                      type="button"
+                      onClick={resetAudioVolumes}
+                      className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-slate-300 cursor-pointer"
+                    >
+                      Réinitialiser
+                    </button>
+                  </div>
 
-              <div className="space-y-1.5">
-                {(
-                  [
-                    ['ambiance', 'Son ambiance'],
-                    ['musique', 'Son musique (à venir)'],
-                    ['armes', 'Son armes'],
-                    ['objets', 'Son objets'],
-                    ['mouvements', 'Son déplacements & sauts'],
-                  ] as const
-                ).map(([key, label]) => (
-                  <label key={key} className="block space-y-0.5">
-                    <div className="flex justify-between text-[11px]">
-                      <span className="text-slate-300">{label}</span>
-                      <span className="font-mono tabular-nums text-amber-200">
-                        {Math.round(audioVolumes[key] * 100)}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.01}
-                      value={audioVolumes[key]}
-                      onChange={(e) => updateAudioVolume(key, Number(e.target.value))}
-                      className="w-full accent-amber-400 cursor-pointer"
-                    />
-                  </label>
-                ))}
-              </div>
-
-              <div className="pt-1.5 border-t border-slate-800 space-y-1.5">
-                <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
-                  Code audio à me renvoyer
+                  <div className="space-y-1.5">
+                    {(
+                      [
+                        ['ambiance', 'Son ambiance'],
+                        ['musique', 'Son musique (à venir)'],
+                        ['armes', 'Son armes'],
+                        ['objets', 'Son objets'],
+                        ['mouvements', 'Son déplacements & sauts'],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <label key={key} className="block space-y-0.5">
+                        <div className="flex justify-between text-[11px]">
+                          <span className="text-slate-300">{label}</span>
+                          <span className="font-mono tabular-nums text-amber-200">
+                            {Math.round(audioVolumes[key] * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.01}
+                          value={audioVolumes[key]}
+                          onChange={(e) => updateAudioVolume(key, Number(e.target.value))}
+                          className="w-full accent-amber-400 cursor-pointer"
+                        />
+                      </label>
+                    ))}
+                  </div>
                 </div>
-                <pre className="select-all font-mono text-[10px] leading-snug bg-slate-900 border border-slate-800 rounded p-2 text-amber-200 break-all whitespace-pre-wrap">
-                  {audioCode}
-                </pre>
-                <button
-                  type="button"
-                  onClick={copyAudioCode}
-                  className="w-full py-1.5 rounded bg-amber-500/90 hover:bg-amber-400 text-slate-950 font-bold text-[11px] cursor-pointer transition-colors"
-                >
-                  {copiedAudio ? 'Code audio copié !' : 'Copier le code audio'}
-                </button>
+
+                <div className="pt-1.5 border-t border-slate-800 space-y-1.5">
+                  <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                    Code audio à me renvoyer
+                  </div>
+                  <pre className="select-all font-mono text-[10px] leading-snug bg-slate-900 border border-slate-800 rounded p-2 text-amber-200 break-all whitespace-pre-wrap">
+                    {audioCode}
+                  </pre>
+                  <button
+                    type="button"
+                    onClick={copyAudioCode}
+                    className="w-full py-1.5 rounded bg-amber-500/90 hover:bg-amber-400 text-slate-950 font-bold text-[11px] cursor-pointer transition-colors"
+                  >
+                    {copiedAudio ? 'Code audio copié !' : 'Copier le code audio'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Gameplay & splat performance settings + copyable code */}
+              <div className="rounded bg-slate-950/85 border border-slate-800 p-3 flex flex-col justify-between gap-2.5">
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-sky-300">
+                      Paramètres du jeu
+                    </span>
+                    <button
+                      type="button"
+                      onClick={resetGameSettings}
+                      className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-slate-300 cursor-pointer"
+                    >
+                      Réinitialiser
+                    </button>
+                  </div>
+
+                  <div className="space-y-2">
+                    <label className="block space-y-0.5">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-slate-300">Taches max avant remplacement</span>
+                        <span className="font-mono tabular-nums text-sky-200">
+                          {gameSettings.maxDecals} billes
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={10}
+                        max={400}
+                        step={10}
+                        value={gameSettings.maxDecals}
+                        onChange={(e) => updateGameSetting('maxDecals', Number(e.target.value))}
+                        className="w-full accent-sky-400 cursor-pointer"
+                      />
+                    </label>
+
+                    <label className="block space-y-0.5">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-slate-300">Taille des taches</span>
+                        <span className="font-mono tabular-nums text-sky-200">
+                          {gameSettings.splatScale.toFixed(2)}×
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={2.0}
+                        step={0.05}
+                        value={gameSettings.splatScale}
+                        onChange={(e) => updateGameSetting('splatScale', Number(e.target.value))}
+                        className="w-full accent-sky-400 cursor-pointer"
+                      />
+                    </label>
+
+                    <label className="block space-y-0.5">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-slate-300">Sensibilité souris</span>
+                        <span className="font-mono tabular-nums text-sky-200">
+                          {gameSettings.mouseSensitivity.toFixed(2)}×
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.3}
+                        max={2.5}
+                        step={0.05}
+                        value={gameSettings.mouseSensitivity}
+                        onChange={(e) =>
+                          updateGameSetting('mouseSensitivity', Number(e.target.value))
+                        }
+                        className="w-full accent-sky-400 cursor-pointer"
+                      />
+                    </label>
+
+                    <label className="block space-y-0.5">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-slate-300">Champ de vision (FOV)</span>
+                        <span className="font-mono tabular-nums text-sky-200">
+                          {gameSettings.fov}°
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={60}
+                        max={105}
+                        step={1}
+                        value={gameSettings.fov}
+                        onChange={(e) => updateGameSetting('fov', Number(e.target.value))}
+                        className="w-full accent-sky-400 cursor-pointer"
+                      />
+                    </label>
+
+                    <button
+                      type="button"
+                      onClick={() => engineRef.current?.clearSplats()}
+                      className="w-full py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-200 cursor-pointer transition-colors"
+                    >
+                      Nettoyer toutes les taches
+                    </button>
+                  </div>
+                </div>
+
+                <div className="pt-1.5 border-t border-slate-800 space-y-1.5">
+                  <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                    Code paramètres à me renvoyer
+                  </div>
+                  <pre className="select-all font-mono text-[10px] leading-snug bg-slate-900 border border-slate-800 rounded p-2 text-sky-200 break-all whitespace-pre-wrap">
+                    {settingsCode}
+                  </pre>
+                  <button
+                    type="button"
+                    onClick={copySettingsCode}
+                    className="w-full py-1.5 rounded bg-sky-500/90 hover:bg-sky-400 text-slate-950 font-bold text-[11px] cursor-pointer transition-colors"
+                  >
+                    {copiedSettings ? 'Code paramètres copié !' : 'Copier le code paramètres'}
+                  </button>
+                </div>
               </div>
             </div>
 
             {/* Compact controls summary */}
-            <div className="rounded bg-slate-950/80 border border-slate-800 p-3 text-[11px] text-slate-300 grid grid-cols-2 gap-x-4 gap-y-1">
+            <div className="rounded bg-slate-950/80 border border-slate-800 p-2.5 text-[11px] text-slate-300 grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-1">
               <div className="flex justify-between">
                 <span className="text-slate-400">Déplacement</span>
-                <span className="font-mono text-slate-100">Z Q S D</span>
+                <span className="font-mono text-slate-100">ZQSD</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Saut</span>
                 <span className="font-mono text-slate-100">Espace</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Courir / Accroupi</span>
-                <span className="font-mono text-amber-300">Maj / Ctrl</span>
+                <span className="text-slate-400">Courir / Accr.</span>
+                <span className="font-mono text-amber-300">Maj/Ctrl</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Ramasser / Lâcher</span>
+                <span className="text-slate-400">Prendre/Lâcher</span>
                 <span className="font-mono text-amber-300">E / F</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Tirer / Viser</span>
-                <span className="font-mono text-amber-300">Clic G / D</span>
+                <span className="font-mono text-amber-300">Clic G/D</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Recharger / Ajuster</span>
+                <span className="text-slate-400">Rech. / Pos.</span>
                 <span className="font-mono text-amber-300">R / G</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Monter/Desc (±0,5m)</span>
-                <span className="font-mono text-slate-100">O / U</span>
+                <span className="text-slate-400">±0,5m</span>
+                <span className="font-mono text-slate-100">OU IJKL</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Traverser / Noclip</span>
-                <span className="font-mono text-slate-100">IJKL / N</span>
+                <span className="text-slate-400">Passe-murs</span>
+                <span className="font-mono text-slate-100">N</span>
               </div>
             </div>
 

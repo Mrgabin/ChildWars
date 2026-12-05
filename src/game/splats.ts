@@ -138,8 +138,9 @@ export class WaterSplatSystem {
   private pearls: ActivePearl[] = [];
   private decals: ActiveDecal[] = [];
   private colorCursor = 0;
+  private maxDecals = 64;
+  private splatScale = 1;
 
-  private static readonly MAX_DECALS = 64;
   private static readonly MAX_PEARLS = 24;
   private static readonly PEARL_SPEED = 28;
   private static readonly PEARL_GRAVITY = -9.5;
@@ -153,6 +154,22 @@ export class WaterSplatSystem {
     for (let i = 0; i < 8; i++) {
       this.splatTextures.push(createRandomSplatTexture(i));
     }
+  }
+
+  public setMaxDecals(limit: number): void {
+    this.maxDecals = Math.max(10, Math.min(400, Math.round(limit)));
+    while (this.decals.length > this.maxDecals) {
+      const oldest = this.decals.shift();
+      if (oldest) {
+        oldest.mesh.removeFromParent();
+        oldest.geometry.dispose();
+        oldest.material.dispose();
+      }
+    }
+  }
+
+  public setSplatScale(scale: number): void {
+    this.splatScale = Math.max(0.4, Math.min(2.5, scale));
   }
 
   public spawnShot(origin: THREE.Vector3, direction: THREE.Vector3): void {
@@ -248,9 +265,9 @@ export class WaterSplatSystem {
     color: number,
     map: LoadedMap,
   ): void {
-    const splatW = 0.24 + Math.random() * 0.16;
-    const splatH = 0.24 + Math.random() * 0.16;
-    const splatDepth = 0.14;
+    const splatW = (0.24 + Math.random() * 0.16) * this.splatScale;
+    const splatH = (0.24 + Math.random() * 0.16) * this.splatScale;
+    const splatDepth = 0.14 * Math.max(1, this.splatScale);
     const size = new THREE.Vector3(splatW, splatH, splatDepth);
 
     // Orient projector along surface normal with random roll so each stain orientation varies
@@ -340,7 +357,7 @@ export class WaterSplatSystem {
       polygonOffsetUnits: -4,
     });
 
-    if (this.decals.length >= WaterSplatSystem.MAX_DECALS) {
+    while (this.decals.length >= this.maxDecals) {
       const oldest = this.decals.shift();
       if (oldest) {
         oldest.mesh.removeFromParent();
