@@ -35,6 +35,8 @@ const _delta = new THREE.Vector3();
 const _normal = new THREE.Vector3();
 const _triNormal = new THREE.Vector3();
 const _ray = new THREE.Ray();
+const _raycaster = new THREE.Raycaster();
+const _centerNdc = new THREE.Vector2(0, 0);
 const _down = new THREE.Vector3(0, -1, 0);
 const _up = new THREE.Vector3(0, 1, 0);
 
@@ -53,6 +55,10 @@ export class WaterGunProp {
   private angVel = 0;
   private grounded = false;
 
+  public static readonly MAX_AMMO = 12;
+  public static readonly RELOAD_DURATION = 4.0;
+  public static readonly FIRE_COOLDOWN = 0.1;
+
   private spawnX = 0;
   private spawnY = 0;
   private spawnZ = 0;
@@ -60,12 +66,22 @@ export class WaterGunProp {
   private aimPose: HeldPose = { ...DEFAULT_AIM_POSE };
   private currentPose: HeldPose = { ...DEFAULT_HELD_POSE };
   public aiming = false;
+  public cursorTargeted = false;
+  public ammo = WaterGunProp.MAX_AMMO;
+  public reloadTimer = 0;
+  private fireCooldownTimer = 0;
+  private recoilKick = 0;
+
+  public get isReloading(): boolean {
+    return this.reloadTimer > 0;
+  }
 
   private static readonly COLLIDER_RADIUS = 0.13;
   private static readonly REST_HALF_HEIGHT = 0.065; // lying flat on its side
-  private static readonly PICKUP_RANGE = 2.4;
+  private static readonly PICKUP_RANGE = 2.8;
   private static readonly GRAVITY = -20.0;
 
+  private outlineMeshes: THREE.Mesh[] = [];
   private disposables: { dispose: () => void }[] = [];
 
   private constructor() {
@@ -83,9 +99,11 @@ export class WaterGunProp {
     const gltf = await loader.loadAsync(watergunUrl);
     const raw = gltf.scene;
 
+    const sourceMeshes: THREE.Mesh[] = [];
     raw.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
+        sourceMeshes.push(mesh);
         mesh.castShadow = !isSoftwareGl;
         mesh.receiveShadow = true;
 
@@ -125,6 +143,41 @@ export class WaterGunProp {
     raw.position.set(-center.x * scale, -center.y * scale, -center.z * scale);
     prop.meshPivot.add(raw);
 
+    const outlineMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uOffset: { value: 0.01 / scale },
+        uColor: { value: new THREE.Color(0x38bdf8) },
+      },
+      vertexShader: `
+        uniform float uOffset;
+        void main() {
+          vec3 pos = position + normal * uOffset;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uColor;
+        void main() {
+          gl_FragColor = vec4(uColor, 1.0);
+        }
+      `,
+      side: THREE.BackSide,
+      depthWrite: false,
+    });
+
+    for (const mesh of sourceMeshes) {
+      if (!mesh.geometry.attributes.normal) {
+        mesh.geometry.computeVertexNormals();
+      }
+      const outlineMesh = new THREE.Mesh(mesh.geometry, outlineMat);
+      outlineMesh.visible = false;
+      outlineMesh.castShadow = false;
+      outlineMesh.receiveShadow = false;
+      outlineMesh.raycast = () => {};
+      mesh.add(outlineMesh);
+      prop.outlineMeshes.push(outlineMesh);
+    }
+
     // Find an open floor spot near spawn (never trapped under table or obstacles)
     const dropPos = prop.findOpenFloorSpot(map);
     prop.spawnX = dropPos.x;
@@ -134,20 +187,18 @@ export class WaterGunProp {
 
     prop.disposables.push({
       dispose: () => {
-        raw.traverse((child) => {
-          if ((child as THREE.Mesh).isMesh) {
-            const mesh = child as THREE.Mesh;
-            mesh.geometry.dispose();
-            const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-            for (const mat of mats) {
-              if (!mat) continue;
-              const std = mat as THREE.MeshStandardMaterial;
-              std.map?.dispose();
-              std.emissiveMap?.dispose();
-              mat.dispose();
-            }
+        outlineMat.dispose();
+        for (const mesh of sourceMeshes) {
+          mesh.geometry.dispose();
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          for (const mat of mats) {
+            if (!mat) continue;
+            const std = mat as THREE.MeshStandardMaterial;
+            std.map?.dispose();
+            std.emissiveMap?.dispose();
+            mat.dispose();
           }
-        });
+        }
       },
     });
 
@@ -189,6 +240,11 @@ export class WaterGunProp {
   public resetToGround(scene: THREE.Scene): void {
     this.state = 'ground';
     this.aiming = false;
+    this.setCursorTargeted(false);
+    this.ammo = WaterGunProp.MAX_AMMO;
+    this.reloadTimer = 0;
+    this.fireCooldownTimer = 0;
+    this.recoilKick = 0;
     this.x = this.spawnX;
     this.y = this.spawnY;
     this.z = this.spawnZ;
@@ -204,12 +260,58 @@ export class WaterGunProp {
     this.applyGroundTransform();
   }
 
-  public canPickup(player: FirstPersonController): boolean {
-    if (this.state !== 'ground') return false;
-    const dx = player.x - this.x;
-    const dz = player.z - this.z;
-    const dy = (player.y + 0.9) - this.y;
-    return dx * dx + dy * dy + dz * dz <= WaterGunProp.PICKUP_RANGE * WaterGunProp.PICKUP_RANGE;
+  private setCursorTargeted(active: boolean): void {
+    if (this.cursorTargeted === active) return;
+    this.cursorTargeted = active;
+    for (const m of this.outlineMeshes) {
+      m.visible = active;
+    }
+  }
+
+  public updateCursorTarget(camera: THREE.Camera, map: LoadedMap): boolean {
+    if (this.state !== 'ground') {
+      this.setCursorTargeted(false);
+      return false;
+    }
+
+    const dx = camera.position.x - this.x;
+    const dy = camera.position.y - this.y;
+    const dz = camera.position.z - this.z;
+    if (dx * dx + dy * dy + dz * dz > (WaterGunProp.PICKUP_RANGE + 0.8) ** 2) {
+      this.setCursorTargeted(false);
+      return false;
+    }
+
+    this.root.updateMatrixWorld(true);
+    _raycaster.setFromCamera(_centerNdc, camera);
+    _raycaster.near = 0.05;
+    _raycaster.far = WaterGunProp.PICKUP_RANGE;
+
+    const hits = _raycaster.intersectObject(this.meshPivot, true);
+    if (hits.length === 0) {
+      this.setCursorTargeted(false);
+      return false;
+    }
+
+    const gunDist = hits[0].distance;
+    const mapHit = map.bvh.raycastFirst(_raycaster.ray, THREE.DoubleSide);
+    if (mapHit && mapHit.distance < gunDist - 0.05) {
+      this.setCursorTargeted(false);
+      return false;
+    }
+
+    this.setCursorTargeted(true);
+    return true;
+  }
+
+  public canPickup(): boolean {
+    return this.state === 'ground' && this.cursorTargeted;
+  }
+
+  public getMuzzleWorldPosition(out: THREE.Vector3): THREE.Vector3 {
+    this.meshPivot.updateMatrixWorld(true);
+    out.set(0, 0.055, 0.24);
+    return this.meshPivot.localToWorld(out);
   }
 
   public setHeldPose(pose: HeldPose): void {
@@ -240,14 +342,42 @@ export class WaterGunProp {
     return { ...this.aimPose };
   }
 
+  public tryFire(): 'fired' | 'empty' | 'busy' {
+    if (this.state !== 'held' || this.isReloading || this.fireCooldownTimer > 0) return 'busy';
+    if (this.ammo <= 0) return 'empty';
+    this.ammo -= 1;
+    this.fireCooldownTimer = WaterGunProp.FIRE_COOLDOWN;
+    this.recoilKick = 1;
+    return 'fired';
+  }
+
+  public startReload(): boolean {
+    if (this.state !== 'held' || this.isReloading || this.ammo >= WaterGunProp.MAX_AMMO) {
+      return false;
+    }
+    this.reloadTimer = WaterGunProp.RELOAD_DURATION;
+    this.aiming = false;
+    return true;
+  }
+
   private applyHeldTransform(bobX: number, bobY: number): void {
     const p = this.currentPose;
-    this.root.position.set(p.posX + bobX, p.posY + bobY, p.posZ);
+    const reloadProgress =
+      this.reloadTimer > 0 ? 1 - this.reloadTimer / WaterGunProp.RELOAD_DURATION : 0;
+    const reloadWave = this.reloadTimer > 0 ? Math.sin(reloadProgress * Math.PI) : 0;
+
+    const kickZ = this.recoilKick * 0.032;
+    const kickRotX = this.recoilKick * 6.5;
+    const reloadY = reloadWave * -0.075;
+    const reloadRotX = reloadWave * 24;
+    const reloadRotZ = reloadWave * -16;
+
+    this.root.position.set(p.posX + bobX, p.posY + bobY + reloadY, p.posZ + kickZ);
     this.root.rotation.set(0, 0, 0);
     this.meshPivot.rotation.set(
-      THREE.MathUtils.degToRad(p.rotX),
+      THREE.MathUtils.degToRad(p.rotX + kickRotX + reloadRotX),
       THREE.MathUtils.degToRad(p.rotY),
-      THREE.MathUtils.degToRad(p.rotZ),
+      THREE.MathUtils.degToRad(p.rotZ + reloadRotZ),
       'YXZ',
     );
     this.meshPivot.scale.setScalar(p.scale);
@@ -257,7 +387,16 @@ export class WaterGunProp {
     if (this.state === 'held') return;
     this.state = 'held';
     this.aiming = false;
-    this.currentPose = { ...this.heldPose };
+    this.setCursorTargeted(false);
+    this.reloadTimer = 0;
+    this.fireCooldownTimer = 0;
+    this.recoilKick = 0;
+    // Start slightly lowered for a crisp equip-raise motion into the hand
+    this.currentPose = {
+      ...this.heldPose,
+      posY: this.heldPose.posY - 0.14,
+      rotX: this.heldPose.rotX + 18,
+    };
     this.vx = 0;
     this.vy = 0;
     this.vz = 0;
@@ -278,6 +417,9 @@ export class WaterGunProp {
     if (this.state !== 'held') return;
     this.state = 'ground';
     this.aiming = false;
+    this.reloadTimer = 0;
+    this.fireCooldownTimer = 0;
+    this.recoilKick = 0;
     this.meshPivot.scale.setScalar(1);
 
     const forward = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ'));
@@ -309,6 +451,17 @@ export class WaterGunProp {
     isMoving: boolean,
   ): void {
     if (this.state === 'held') {
+      if (this.fireCooldownTimer > 0) {
+        this.fireCooldownTimer = Math.max(0, this.fireCooldownTimer - dt);
+      }
+      if (this.reloadTimer > 0) {
+        this.reloadTimer = Math.max(0, this.reloadTimer - dt);
+        if (this.reloadTimer === 0) {
+          this.ammo = WaterGunProp.MAX_AMMO;
+        }
+      }
+      this.recoilKick = THREE.MathUtils.damp(this.recoilKick, 0, 18, dt);
+
       const target = this.aiming ? this.aimPose : this.heldPose;
       const damp = 18;
       this.currentPose.posX = THREE.MathUtils.damp(this.currentPose.posX, target.posX, damp, dt);

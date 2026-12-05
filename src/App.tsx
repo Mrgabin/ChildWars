@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DEFAULT_AUDIO_VOLUMES } from './game/audio';
 import { GameEngine } from './game/engine';
 import { DEFAULT_AIM_POSE, DEFAULT_HELD_POSE } from './game/item';
-import type { GamePhase, HeldPose, HudState } from './game/types';
+import type { AudioVolumes, GamePhase, HeldPose, HudState } from './game/types';
 
 function wrapDeg(deg: number): number {
   let d = ((deg + 180) % 360 + 360) % 360 - 180;
@@ -25,6 +26,9 @@ export default function App() {
     canPickupWaterGun: false,
     calibratingGun: false,
     aimingGun: false,
+    waterGunAmmo: 12,
+    waterGunMaxAmmo: 12,
+    reloadingWaterGun: false,
     x: 0,
     y: 0,
     z: 0,
@@ -32,7 +36,11 @@ export default function App() {
 
   const [heldPose, setHeldPose] = useState<HeldPose>(() => ({ ...DEFAULT_HELD_POSE }));
   const [aimPose, setAimPose] = useState<HeldPose>(() => ({ ...DEFAULT_AIM_POSE }));
+  const [audioVolumes, setAudioVolumes] = useState<AudioVolumes>(() => ({
+    ...DEFAULT_AUDIO_VOLUMES,
+  }));
   const [copied, setCopied] = useState(false);
+  const [copiedAudio, setCopiedAudio] = useState(false);
 
   const phaseRef = useRef<GamePhase>(phase);
   phaseRef.current = phase;
@@ -105,23 +113,60 @@ export default function App() {
     [activePose, isAimMode],
   );
 
-  const copyPoseCode = useCallback(async () => {
+  const copyTextWithFallback = useCallback(async (text: string) => {
     try {
-      await navigator.clipboard.writeText(poseCode);
-      setCopied(true);
+      await navigator.clipboard.writeText(text);
     } catch {
       const ta = document.createElement('textarea');
-      ta.value = poseCode;
+      ta.value = text;
       ta.style.position = 'fixed';
       ta.style.opacity = '0';
       document.body.appendChild(ta);
       ta.select();
       document.execCommand('copy');
       document.body.removeChild(ta);
-      setCopied(true);
     }
+  }, []);
+
+  const copyPoseCode = useCallback(async () => {
+    await copyTextWithFallback(poseCode);
+    setCopied(true);
     window.setTimeout(() => setCopied(false), 2000);
-  }, [poseCode]);
+  }, [copyTextWithFallback, poseCode]);
+
+  const updateAudioVolume = useCallback((key: keyof AudioVolumes, value: number) => {
+    setAudioVolumes((prev) => {
+      const next = { ...prev, [key]: value };
+      engineRef.current?.setAudioVolumes(next);
+      return next;
+    });
+  }, []);
+
+  const resetAudioVolumes = useCallback(() => {
+    const next = { ...DEFAULT_AUDIO_VOLUMES };
+    setAudioVolumes(next);
+    engineRef.current?.setAudioVolumes(next);
+  }, []);
+
+  const audioCode = useMemo(
+    () =>
+      JSON.stringify({
+        audio: {
+          ambiance: Number(audioVolumes.ambiance.toFixed(2)),
+          musique: Number(audioVolumes.musique.toFixed(2)),
+          armes: Number(audioVolumes.armes.toFixed(2)),
+          objets: Number(audioVolumes.objets.toFixed(2)),
+          mouvements: Number(audioVolumes.mouvements.toFixed(2)),
+        },
+      }),
+    [audioVolumes],
+  );
+
+  const copyAudioCode = useCallback(async () => {
+    await copyTextWithFallback(audioCode);
+    setCopiedAudio(true);
+    window.setTimeout(() => setCopiedAudio(false), 2000);
+  }, [audioCode, copyTextWithFallback]);
 
   const resumeGame = useCallback(() => {
     setPhase('playing');
@@ -399,10 +444,34 @@ export default function App() {
             </svg>
           </div>
 
-          {/* Contextual pickup prompt */}
+          {/* Contextual pickup prompt (only visible when cursor highlights the object in blue) */}
           {hudState.canPickupWaterGun && (
-            <div className="absolute left-1/2 top-[56%] -translate-x-1/2 px-3.5 py-1.5 rounded bg-slate-950/85 border border-amber-400/70 text-xs font-semibold text-amber-200 whitespace-nowrap">
+            <div className="absolute left-1/2 top-[56%] -translate-x-1/2 px-3.5 py-1.5 rounded bg-slate-950/90 border border-sky-400/80 text-xs font-semibold text-sky-200 whitespace-nowrap">
               [E] Ramasser le pistolet à eau
+            </div>
+          )}
+
+          {/* Bottom-right provisional ammo readout when holding watergun */}
+          {hudState.hasWaterGun && (
+            <div className="absolute bottom-3 right-3 px-3 py-1.5 rounded bg-slate-950/80 border border-slate-700/70 text-xs font-mono tabular-nums flex items-center gap-2.5">
+              {hudState.reloadingWaterGun ? (
+                <span className="text-amber-300 font-semibold">Rechargement...</span>
+              ) : (
+                <>
+                  <span
+                    className={
+                      hudState.waterGunAmmo === 0
+                        ? 'text-red-400 font-bold'
+                        : 'text-slate-100 font-semibold'
+                    }
+                  >
+                    {hudState.waterGunAmmo} / {hudState.waterGunMaxAmmo}
+                  </span>
+                  {hudState.waterGunAmmo < hudState.waterGunMaxAmmo && (
+                    <span className="text-[10px] text-amber-300">[R] Recharger</span>
+                  )}
+                </>
+              )}
             </div>
           )}
 
@@ -410,7 +479,7 @@ export default function App() {
             {hudState.calibratingGun
               ? 'Réglage actif · Clic droit Visée/Normal · [G] Fermer et reprendre la vue'
               : hudState.hasWaterGun
-                ? `${hudState.aimingGun ? 'Visée active' : 'Pistolet en main'} · [Clic droit] Viser · [G] Ajuster · [F] Lâcher · ZQSD`
+                ? `${hudState.aimingGun ? 'Visée active' : 'Pistolet en main'} · [Clic G] Tirer · [Clic D] Viser · [R] Recharger · [F] Lâcher · [G] Ajuster`
                 : hudState.pointerLocked
                   ? 'ZQSD · Maj Courir · Ctrl Accroupir · Espace Saut · [E] Ramasser · Échap Pause'
                   : 'Cliquez (ou glissez) pour orienter · ZQSD · [E] Ramasser · Échap Pause'}
@@ -421,62 +490,123 @@ export default function App() {
       {hudState.loaded && phase === 'paused' && (
         <div
           className="absolute inset-0 flex items-center justify-center p-4 pointer-events-auto"
-          style={{ background: 'rgba(10, 14, 20, 0.65)' }}
+          style={{ background: 'rgba(10, 14, 20, 0.72)' }}
         >
-          <div className="w-full max-w-sm rounded-lg bg-slate-900/95 border border-slate-700/80 p-5 space-y-4">
+          <div className="w-full max-w-md max-h-[calc(100vh-2rem)] overflow-y-auto rounded-lg bg-slate-900/95 border border-slate-700/80 p-4 space-y-3.5">
             <h2 className="text-lg font-bold text-slate-100 text-center">Pause — DiningRoom</h2>
-            <div className="rounded bg-slate-950/80 border border-slate-800 p-3 text-xs text-slate-300 space-y-1.5">
+
+            {/* Audio volume mixer + copyable config code */}
+            <div className="rounded bg-slate-950/85 border border-slate-800 p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold uppercase tracking-wider text-amber-300">
+                  Réglages des sons
+                </span>
+                <button
+                  type="button"
+                  onClick={resetAudioVolumes}
+                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-slate-300 cursor-pointer"
+                >
+                  Réinitialiser
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                {(
+                  [
+                    ['ambiance', 'Son ambiance'],
+                    ['musique', 'Son musique (à venir)'],
+                    ['armes', 'Son armes'],
+                    ['objets', 'Son objets'],
+                    ['mouvements', 'Son déplacements & sauts'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <label key={key} className="block space-y-0.5">
+                    <div className="flex justify-between text-[11px]">
+                      <span className="text-slate-300">{label}</span>
+                      <span className="font-mono tabular-nums text-amber-200">
+                        {Math.round(audioVolumes[key] * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={audioVolumes[key]}
+                      onChange={(e) => updateAudioVolume(key, Number(e.target.value))}
+                      className="w-full accent-amber-400 cursor-pointer"
+                    />
+                  </label>
+                ))}
+              </div>
+
+              <div className="pt-1.5 border-t border-slate-800 space-y-1.5">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                  Code audio à me renvoyer
+                </div>
+                <pre className="select-all font-mono text-[10px] leading-snug bg-slate-900 border border-slate-800 rounded p-2 text-amber-200 break-all whitespace-pre-wrap">
+                  {audioCode}
+                </pre>
+                <button
+                  type="button"
+                  onClick={copyAudioCode}
+                  className="w-full py-1.5 rounded bg-amber-500/90 hover:bg-amber-400 text-slate-950 font-bold text-[11px] cursor-pointer transition-colors"
+                >
+                  {copiedAudio ? 'Code audio copié !' : 'Copier le code audio'}
+                </button>
+              </div>
+            </div>
+
+            {/* Compact controls summary */}
+            <div className="rounded bg-slate-950/80 border border-slate-800 p-3 text-[11px] text-slate-300 grid grid-cols-2 gap-x-4 gap-y-1">
               <div className="flex justify-between">
                 <span className="text-slate-400">Déplacement</span>
-                <span className="font-mono text-slate-100">Z Q S D · Espace Saut</span>
+                <span className="font-mono text-slate-100">Z Q S D</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Courir (avec son)</span>
-                <span className="font-mono text-amber-300">Maj (Shift)</span>
+                <span className="text-slate-400">Saut</span>
+                <span className="font-mono text-slate-100">Espace</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Accroupir (avec son)</span>
-                <span className="font-mono text-amber-300">Ctrl</span>
+                <span className="text-slate-400">Courir / Accroupi</span>
+                <span className="font-mono text-amber-300">Maj / Ctrl</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Ramasser / Lâcher l'objet</span>
+                <span className="text-slate-400">Ramasser / Lâcher</span>
                 <span className="font-mono text-amber-300">E / F</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Viser (pistolet en main)</span>
-                <span className="font-mono text-amber-300">Clic droit</span>
+                <span className="text-slate-400">Tirer / Viser</span>
+                <span className="font-mono text-amber-300">Clic G / D</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Ajuster l'objet en main</span>
-                <span className="font-mono text-amber-300">G</span>
+                <span className="text-slate-400">Recharger / Ajuster</span>
+                <span className="font-mono text-amber-300">R / G</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Monter / Descendre (±0,5 m)</span>
+                <span className="text-slate-400">Monter/Desc (±0,5m)</span>
                 <span className="font-mono text-slate-100">O / U</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Traverser Avant/Arr/G/D (±0,5 m)</span>
-                <span className="font-mono text-slate-100">I / K / J / L</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400">Passe-murs (vol Espace / Ctrl)</span>
-                <span className="font-mono text-slate-100">N</span>
+                <span className="text-slate-400">Traverser / Noclip</span>
+                <span className="font-mono text-slate-100">IJKL / N</span>
               </div>
             </div>
-            <div className="flex flex-col gap-2.5">
+
+            <div className="flex gap-2.5">
               <button
                 type="button"
                 onClick={resumeGame}
-                className="w-full py-2.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm cursor-pointer transition-colors"
+                className="flex-1 py-2.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm cursor-pointer transition-colors"
               >
                 Reprendre
               </button>
               <button
                 type="button"
                 onClick={resetPosition}
-                className="w-full py-2.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-medium text-sm cursor-pointer transition-colors"
+                className="flex-1 py-2.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-medium text-sm cursor-pointer transition-colors"
               >
-                Réinitialiser la position
+                Réinitialiser position
               </button>
             </div>
           </div>

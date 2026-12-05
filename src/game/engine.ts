@@ -3,7 +3,8 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { SoundEngine, type MovementAudioMode } from './audio';
 import { WaterGunProp } from './item';
 import { FirstPersonController, type StepEvent } from './physics';
-import type { GamePhase, HeldPose, HudState } from './types';
+import { WaterSplatSystem } from './splats';
+import type { AudioVolumes, GamePhase, HeldPose, HudState } from './types';
 import { loadGameMap, type LoadedMap } from './world';
 
 export interface EngineCallbacks {
@@ -21,6 +22,7 @@ export class GameEngine {
   private envRenderTarget: THREE.WebGLRenderTarget;
   private map: LoadedMap | null = null;
   private waterGun: WaterGunProp | null = null;
+  private splats: WaterSplatSystem;
   private controller = new FirstPersonController();
   private sound = new SoundEngine();
 
@@ -39,6 +41,9 @@ export class GameEngine {
   private ctrlDown = false;
   private jumpQueued = false;
   private isDraggingLook = false;
+  private pointerDownOnCanvas = false;
+  private pointerDownX = 0;
+  private pointerDownY = 0;
   private lastPointerX = 0;
   private lastPointerY = 0;
   private pointerLocked = false;
@@ -91,6 +96,7 @@ export class GameEngine {
     );
     this.camera.rotation.order = 'YXZ';
     this.scene.add(this.camera);
+    this.splats = new WaterSplatSystem(this.scene);
 
     const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
     this.envRenderTarget = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
@@ -167,13 +173,20 @@ export class GameEngine {
       crouching: this.controller.crouching,
       sprinting: this.controller.sprinting,
       hasWaterGun: this.waterGun?.state === 'held',
-      canPickupWaterGun: Boolean(this.waterGun?.canPickup(this.controller)),
+      canPickupWaterGun: Boolean(this.waterGun?.canPickup()),
       calibratingGun: this.calibratingGun && this.waterGun?.state === 'held',
       aimingGun: Boolean(this.waterGun?.state === 'held' && this.waterGun.aiming),
+      waterGunAmmo: this.waterGun?.ammo ?? WaterGunProp.MAX_AMMO,
+      waterGunMaxAmmo: WaterGunProp.MAX_AMMO,
+      reloadingWaterGun: Boolean(this.waterGun?.state === 'held' && this.waterGun.isReloading),
       x: this.controller.x,
       y: this.controller.y,
       z: this.controller.z,
     });
+  }
+
+  public setAudioVolumes(volumes: AudioVolumes): void {
+    this.sound.setVolumes(volumes);
   }
 
   public setHeldPose(pose: HeldPose): void {
@@ -224,6 +237,7 @@ export class GameEngine {
     this.yaw = 0;
     this.pitch = -0.04;
     this.calibratingGun = false;
+    this.splats.clear();
     this.waterGun?.resetToGround(this.scene);
     this.sound.stopMovement();
     this.emitState(true);
@@ -261,6 +275,7 @@ export class GameEngine {
     this.ctrlDown = false;
     this.jumpQueued = false;
     this.isDraggingLook = false;
+    this.pointerDownOnCanvas = false;
   }
 
   private onKeyDown = (e: KeyboardEvent): void => {
@@ -306,10 +321,11 @@ export class GameEngine {
       return;
     }
 
-    // Pickup watergun (E) / Drop watergun (F)
+    // Pickup watergun (E) / Drop watergun (F) / Reload watergun (R)
     if (e.code === 'KeyE' && !e.repeat) {
-      if (this.waterGun && this.waterGun.canPickup(this.controller)) {
+      if (this.waterGun && this.waterGun.canPickup()) {
         this.waterGun.pickup(this.camera);
+        this.sound.playWatergunEquip();
         this.emitState(true);
       }
       return;
@@ -318,6 +334,14 @@ export class GameEngine {
       if (this.waterGun && this.waterGun.state === 'held') {
         this.calibratingGun = false;
         this.waterGun.drop(this.scene, this.camera, this.controller, this.yaw, this.pitch);
+        this.sound.playDrop();
+        this.emitState(true);
+      }
+      return;
+    }
+    if (e.code === 'KeyR' && !e.repeat) {
+      if (this.waterGun && this.waterGun.startReload()) {
+        this.sound.playWatergunReload();
         this.emitState(true);
       }
       return;
@@ -392,6 +416,36 @@ export class GameEngine {
     e.preventDefault();
   };
 
+  private fireHeldWaterGun(): void {
+    if (!this.waterGun || this.waterGun.state !== 'held') return;
+    const res = this.waterGun.tryFire();
+    if (res === 'fired') {
+      const aimOrigin = new THREE.Vector3();
+      this.camera.getWorldPosition(aimOrigin);
+      const aimDir = new THREE.Vector3(0, 0, -1).applyEuler(
+        new THREE.Euler(this.pitch, this.yaw, 0, 'YXZ'),
+      );
+      let targetPoint = aimOrigin.clone().addScaledVector(aimDir, 40);
+      if (this.map) {
+        const aimRay = new THREE.Ray(aimOrigin, aimDir);
+        const hit = this.map.bvh.raycastFirst(aimRay, THREE.DoubleSide);
+        if (hit && hit.distance > 0.35 && hit.distance < 40) {
+          targetPoint = hit.point.clone();
+        }
+      }
+      const muzzlePos = new THREE.Vector3();
+      this.waterGun.getMuzzleWorldPosition(muzzlePos);
+      const shotDir = targetPoint.sub(muzzlePos).normalize();
+      this.splats.spawnShot(muzzlePos, shotDir);
+      this.sound.playWatergunShoot();
+    } else if (res === 'empty') {
+      if (this.waterGun.startReload()) {
+        this.sound.playWatergunReload();
+      }
+    }
+    this.emitState(true);
+  }
+
   private onCanvasPointerDown = (e: PointerEvent): void => {
     if (this.phase !== 'playing') return;
     this.sound.unlock();
@@ -406,12 +460,19 @@ export class GameEngine {
     }
 
     if (this.calibratingGun || e.button !== 0) return;
-    if (!this.pointerLocked) {
-      this.isDraggingLook = true;
-      this.lastPointerX = e.clientX;
-      this.lastPointerY = e.clientY;
-      this.requestPointerLock();
+
+    if (this.pointerLocked) {
+      this.fireHeldWaterGun();
+      return;
     }
+
+    this.isDraggingLook = true;
+    this.pointerDownOnCanvas = true;
+    this.pointerDownX = e.clientX;
+    this.pointerDownY = e.clientY;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+    this.requestPointerLock();
   };
 
   private onPointerMove = (e: PointerEvent): void => {
@@ -436,8 +497,21 @@ export class GameEngine {
     this.pitch = Math.max(-maxPitch, Math.min(maxPitch, this.pitch));
   };
 
-  private onPointerUp = (): void => {
+  private onPointerUp = (e: PointerEvent): void => {
+    if (
+      this.pointerDownOnCanvas &&
+      !this.pointerLocked &&
+      !this.calibratingGun &&
+      this.phase === 'playing' &&
+      e.button === 0
+    ) {
+      const moved = Math.hypot(e.clientX - this.pointerDownX, e.clientY - this.pointerDownY);
+      if (moved < 6) {
+        this.fireHeldWaterGun();
+      }
+    }
     this.isDraggingLook = false;
+    this.pointerDownOnCanvas = false;
   };
 
   private onResize = (): void => {
@@ -582,6 +656,7 @@ export class GameEngine {
     this.sound.updateMovementAudio(audioMode);
 
     this.updateCameraTransform(dt, this.controller.sprinting);
+    const prevTargeted = this.waterGun?.cursorTargeted ?? false;
     this.waterGun?.update(
       dt,
       this.controller,
@@ -589,7 +664,9 @@ export class GameEngine {
       this.controller.walkCycle,
       isMovingHoriz,
     );
-    this.emitState(false);
+    const nowTargeted = Boolean(this.waterGun?.updateCursorTarget(this.camera, this.map));
+    this.splats.update(dt, this.map);
+    this.emitState(prevTargeted !== nowTargeted);
   }
 
   private updateCameraTransform(dt: number, isSprinting: boolean): void {
@@ -667,6 +744,7 @@ export class GameEngine {
     clearTimeout(this.frameId);
     this.unbindEvents();
     this.exitPointerLock();
+    this.splats.dispose();
     this.waterGun?.dispose();
     this.map?.dispose();
     this.envRenderTarget.dispose();

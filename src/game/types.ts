@@ -1,5 +1,13 @@
 export type GamePhase = 'playing' | 'paused';
 
+export interface AudioVolumes {
+  ambiance: number;
+  musique: number;
+  armes: number;
+  objets: number;
+  mouvements: number;
+}
+
 export interface HeldPose {
   posX: number;
   posY: number;
@@ -21,6 +29,9 @@ export interface HudState {
   canPickupWaterGun: boolean;
   calibratingGun: boolean;
   aimingGun: boolean;
+  waterGunAmmo: number;
+  waterGunMaxAmmo: number;
+  reloadingWaterGun: boolean;
   x: number;
   y: number;
   z: number;
