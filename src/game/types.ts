@@ -138,6 +138,7 @@ export interface HudState {
   crouching: boolean;
   sprinting: boolean;
   activeSlot: 1 | 2;
+  slot1Label: string | null;
   slot2Label: string | null;
   heldWeaponKind: WeaponKind | null;
   heldItemLabel: string | null;

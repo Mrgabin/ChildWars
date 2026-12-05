@@ -117,6 +117,7 @@ export default function App() {
     crouching: false,
     sprinting: false,
     activeSlot: 1,
+    slot1Label: 'Couteau',
     slot2Label: null,
     heldWeaponKind: 'knife',
     heldItemLabel: 'Couteau',
@@ -1030,10 +1031,12 @@ export default function App() {
                 className={`px-2.5 py-1 rounded border ${
                   hudState.activeSlot === 1
                     ? 'bg-amber-500/20 border-amber-400 text-amber-200 font-semibold'
-                    : 'bg-slate-950/75 border-slate-700/70 text-slate-400'
+                    : hudState.slot1Label
+                      ? 'bg-slate-950/75 border-slate-700/70 text-slate-400'
+                      : 'bg-slate-950/55 border-slate-800/70 text-slate-500'
                 }`}
               >
-                [{keyBindings.slot1.label}] Couteau
+                [{keyBindings.slot1.label}] {hudState.slot1Label ?? 'Vide'}
               </div>
               <div
                 className={`px-2.5 py-1 rounded border ${

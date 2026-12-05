@@ -112,7 +112,7 @@ export class GameEngine {
   private cameraShake = 0;
   private eliminatedTimer = 0;
 
-  private clock = new THREE.Clock();
+  private lastFrameTime = performance.now();
   private frameId = 0;
   private disposed = false;
   private lastStateEmit = 0;
@@ -390,7 +390,7 @@ export class GameEngine {
   }
 
   private getHeldCalibratableKind(): WeaponKind | null {
-    if (this.activeSlot === 1 && this.knife) return 'knife';
+    if (this.activeSlot === 1 && this.knife?.isEquipped()) return 'knife';
     if (this.activeSlot === 2) {
       if (this.slot2Item?.kind === 'weapon') return this.slot2Item.weapon.kind;
       if (this.slot2Item?.kind === 'bomb') return 'bomb';
@@ -430,16 +430,19 @@ export class GameEngine {
     const targetedWeapon = this.getTargetedWeapon();
     const targetedBomb = this.getTargetedBomb();
     const targetedDart = this.dart && this.dart.canPickup() ? this.dart : null;
+    const targetedKnife = this.knife && this.knife.canPickup() ? this.knife : null;
     const pickupPromptLabel = targetedWeapon
       ? targetedWeapon.promptLabel
       : targetedBomb
         ? targetedBomb.promptLabel
         : targetedDart
           ? targetedDart.promptLabel
-          : (this.randomProps?.targetedProp?.label ?? null);
+          : targetedKnife
+            ? targetedKnife.promptLabel
+            : (this.randomProps?.targetedProp?.label ?? null);
 
     let heldItemLabel: string | null = null;
-    if (this.activeSlot === 1 && this.knife) {
+    if (this.activeSlot === 1 && this.knife?.isEquipped()) {
       heldItemLabel = this.knife.label;
     } else if (heldWeapon) {
       heldItemLabel = heldWeapon.label;
@@ -472,6 +475,7 @@ export class GameEngine {
       crouching: this.controller.crouching,
       sprinting: this.controller.sprinting,
       activeSlot: this.activeSlot,
+      slot1Label: this.knife?.isOwned() ? this.knife.label : null,
       slot2Label: this.getSlot2Label(),
       heldWeaponKind: heldKind,
       heldItemLabel,
@@ -720,7 +724,7 @@ export class GameEngine {
     if (phase === 'playing') {
       this.sound.setAmbientPlaying(true);
       this.sound.unlock();
-      this.clock.getDelta();
+      this.lastFrameTime = performance.now();
       if (!this.calibratingGun) {
         this.pendingPointerLock = true;
         this.requestPointerLock();
@@ -787,42 +791,52 @@ export class GameEngine {
     this.calibratingGun = false;
 
     if (slot === 1) {
-      if (this.slot2Item) {
-        if (this.slot2Item.kind === 'weapon') {
-          this.slot2Item.weapon.stash();
-        } else if (this.slot2Item.kind === 'bomb') {
-          this.slot2Item.bomb.stash();
-        } else if (this.slot2Item.kind === 'dart') {
-          this.slot2Item.dart.stash();
-        } else {
-          this.randomProps?.stashHeld();
-        }
+      this.stashSlot2Item();
+      if (this.knife?.isOwned()) {
+        this.knife.equip(this.camera);
+        this.sound.playRecupe();
       }
-      this.knife?.equip(this.camera);
       this.activeSlot = 1;
-      this.sound.playRecupe();
     } else if (this.slot2Item) {
       this.knife?.holster();
-      if (this.slot2Item.kind === 'weapon') {
-        this.slot2Item.weapon.unstash(this.camera);
-        if (this.slot2Item.weapon.kind === 'watergun') {
-          this.sound.playWatergunEquip();
-        } else {
-          this.sound.playRecupe();
-        }
-      } else if (this.slot2Item.kind === 'bomb') {
-        this.slot2Item.bomb.unstash(this.camera);
-        this.sound.playRecupe();
-      } else if (this.slot2Item.kind === 'dart') {
-        this.slot2Item.dart.unstash(this.camera);
-        this.sound.playRecupe();
-      } else {
-        this.randomProps?.unstashHeld(this.camera);
-        this.sound.playRecupe();
-      }
+      this.unstashSlot2Item();
       this.activeSlot = 2;
     }
     this.emitState(true);
+  }
+
+  private stashSlot2Item(): void {
+    if (!this.slot2Item) return;
+    if (this.slot2Item.kind === 'weapon') {
+      this.slot2Item.weapon.stash();
+    } else if (this.slot2Item.kind === 'bomb') {
+      this.slot2Item.bomb.stash();
+    } else if (this.slot2Item.kind === 'dart') {
+      this.slot2Item.dart.stash();
+    } else {
+      this.randomProps?.stashHeld();
+    }
+  }
+
+  private unstashSlot2Item(): void {
+    if (!this.slot2Item) return;
+    if (this.slot2Item.kind === 'weapon') {
+      this.slot2Item.weapon.unstash(this.camera);
+      if (this.slot2Item.weapon.kind === 'watergun') {
+        this.sound.playWatergunEquip();
+      } else {
+        this.sound.playRecupe();
+      }
+    } else if (this.slot2Item.kind === 'bomb') {
+      this.slot2Item.bomb.unstash(this.camera);
+      this.sound.playRecupe();
+    } else if (this.slot2Item.kind === 'dart') {
+      this.slot2Item.dart.unstash(this.camera);
+      this.sound.playRecupe();
+    } else {
+      this.randomProps?.unstashHeld(this.camera);
+      this.sound.playRecupe();
+    }
   }
 
   private dropSlot2Item(): void {
@@ -961,11 +975,12 @@ export class GameEngine {
       return;
     }
 
-    // Pickup utility item or prop into Slot 2 (swapping previous Slot 2 item if needed)
+    // Pickup utility item, knife (Slot 1), or prop (Slot 2)
     if (this.matchesAction(e, 'pickup') && !e.repeat) {
       const targetedWeapon = this.getTargetedWeapon();
       const targetedBomb = this.getTargetedBomb();
       const targetedDart = this.dart && this.dart.canPickup() ? this.dart : null;
+      const targetedKnife = this.knife && this.knife.canPickup() ? this.knife : null;
       const targetedProp = this.randomProps?.targetedProp ?? null;
 
       if (targetedWeapon) {
@@ -999,6 +1014,15 @@ export class GameEngine {
         this.calibratingGun = false;
         this.sound.playRecupe();
         this.emitState(true);
+      } else if (targetedKnife) {
+        if (this.activeSlot === 2 && this.slot2Item) {
+          this.stashSlot2Item();
+        }
+        targetedKnife.pickup(this.camera);
+        this.activeSlot = 1;
+        this.calibratingGun = false;
+        this.sound.playRecupe();
+        this.emitState(true);
       } else if (targetedProp) {
         if (this.slot2Item) this.dropSlot2Item();
         this.knife?.holster();
@@ -1014,13 +1038,24 @@ export class GameEngine {
       return;
     }
 
-    // Drop held Slot 2 item. Slot 1 Knife cannot be dropped!
+    // Drop held Slot 1 Knife or Slot 2 item
     if (this.matchesAction(e, 'drop') && !e.repeat) {
-      if (this.activeSlot === 2 && this.slot2Item) {
+      if (this.activeSlot === 1 && this.knife?.isEquipped()) {
+        this.calibratingGun = false;
+        this.knife.drop(this.scene, this.camera, this.controller, this.yaw, this.pitch);
+        this.sound.playDrop();
+        if (this.slot2Item) {
+          this.unstashSlot2Item();
+          this.activeSlot = 2;
+        }
+        this.emitState(true);
+      } else if (this.activeSlot === 2 && this.slot2Item) {
         this.calibratingGun = false;
         this.dropSlot2Item();
         this.activeSlot = 1;
-        this.knife?.equip(this.camera);
+        if (this.knife?.isOwned()) {
+          this.knife.equip(this.camera);
+        }
         this.sound.playDrop();
         this.emitState(true);
       }
@@ -1250,7 +1285,7 @@ export class GameEngine {
         b.throwArmed(this.scene, this.camera, this.controller, this.yaw, this.pitch);
         this.slot2Item = null;
         this.activeSlot = 1;
-        this.knife?.equip(this.camera);
+        if (this.knife?.isOwned()) this.knife.equip(this.camera);
         this.calibratingGun = false;
         this.emitState(true);
       }
@@ -1287,7 +1322,7 @@ export class GameEngine {
       this.sound.playDartThrow();
       this.slot2Item = null;
       this.activeSlot = 1;
-      this.knife?.equip(this.camera);
+      if (this.knife?.isOwned()) this.knife.equip(this.camera);
       this.calibratingGun = false;
       this.emitState(true);
       return;
@@ -1299,7 +1334,7 @@ export class GameEngine {
     ) {
       this.slot2Item = null;
       this.activeSlot = 1;
-      this.knife?.equip(this.camera);
+      if (this.knife?.isOwned()) this.knife.equip(this.camera);
       this.calibratingGun = false;
       this.emitState(true);
     }
@@ -1320,7 +1355,7 @@ export class GameEngine {
       this.slot2Item = null;
       if (this.activeSlot === 2) {
         this.activeSlot = 1;
-        this.knife?.equip(this.camera);
+        if (this.knife?.isOwned()) this.knife.equip(this.camera);
       }
       this.calibratingGun = false;
     }
@@ -1365,6 +1400,14 @@ export class GameEngine {
       if (dist < blastRadius && dist > 1e-4) {
         tmpDir.divideScalar(dist);
         b.applyProjectileImpact(tmpDir, (1 - dist / blastRadius) * 12.0);
+      }
+    }
+    if (this.knife && this.knife.state === 'ground') {
+      tmpDir.set(this.knife.x - origin.x, this.knife.y - origin.y + 0.25, this.knife.z - origin.z);
+      const dist = tmpDir.length();
+      if (dist < blastRadius && dist > 1e-4) {
+        tmpDir.divideScalar(dist);
+        this.knife.applyBlastImpulse(tmpDir, (1 - dist / blastRadius) * 10.5);
       }
     }
 
@@ -1705,7 +1748,8 @@ export class GameEngine {
         }
         if (dartEv.stuckNow) this.sound.playDartImpact();
       }
-      this.knife?.update(dt, this.controller.walkCycle, false);
+      this.knife?.update(dt, this.controller, this.map, this.controller.walkCycle, false);
+      this.knife?.setCursorTargeted(false);
       this.randomProps?.update(dt, this.controller, this.map, this.controller.walkCycle, false);
       this.splats.update(dt, this.map, this.randomProps, this.bombs, this.remotePlayers, (h) =>
         this.onRemoteProjectileHit('watergun', h),
@@ -1819,6 +1863,7 @@ export class GameEngine {
     const prevWeaponTarget = this.getTargetedWeapon();
     const prevBombTarget = this.getTargetedBomb();
     const prevDartTargeted = Boolean(this.dart?.cursorTargeted);
+    const prevKnifeTargeted = Boolean(this.knife?.cursorTargeted);
     const prevPropTarget = this.randomProps?.targetedProp ?? null;
 
     for (const w of this.weapons) {
@@ -1862,7 +1907,7 @@ export class GameEngine {
       if (dartEv.stuckNow) this.sound.playDartImpact();
     }
 
-    this.knife?.update(dt, this.controller.walkCycle, isMovingHoriz);
+    this.knife?.update(dt, this.controller, this.map, this.controller.walkCycle, isMovingHoriz);
     this.randomProps?.update(
       dt,
       this.controller,
@@ -1901,39 +1946,63 @@ export class GameEngine {
       }
     }
 
-    // Raycast ground pickups (available whether holding Slot 1 Knife or Slot 2 item)
+    // Raycast ground pickups with proximity cone across all weapons, bombs, dart, knife, and props
     const canScanPickups = !this.calibratingGun && !isDead;
-    let bestKind: 'weapon' | 'bomb' | 'dart' | null = null;
+    let bestKind: 'weapon' | 'bomb' | 'dart' | 'knife' | 'prop' | null = null;
     let bestWeapon: WaterGunProp | null = null;
     let bestBomb: BombProp | null = null;
-    let bestDist = Infinity;
+    let bestProp: RandomProp | null = null;
+    let bestScore = Infinity;
 
     if (canScanPickups) {
       for (const w of this.weapons) {
-        const dist = w.raycastCursor(this.camera, this.map);
-        if (dist !== null && dist < bestDist) {
-          bestDist = dist;
+        const score = w.raycastCursor(this.camera, this.map);
+        if (score !== null && score < bestScore) {
+          bestScore = score;
           bestWeapon = w;
           bestBomb = null;
+          bestProp = null;
           bestKind = 'weapon';
         }
       }
       for (const b of this.bombs) {
-        const bombDist = b.raycastCursor(this.camera, this.map);
-        if (bombDist !== null && bombDist < bestDist) {
-          bestDist = bombDist;
+        const score = b.raycastCursor(this.camera, this.map);
+        if (score !== null && score < bestScore) {
+          bestScore = score;
           bestWeapon = null;
           bestBomb = b;
+          bestProp = null;
           bestKind = 'bomb';
         }
       }
       if (this.dart) {
-        const dartDist = this.dart.raycastCursor(this.camera, this.map);
-        if (dartDist !== null && dartDist < bestDist) {
-          bestDist = dartDist;
+        const score = this.dart.raycastCursor(this.camera, this.map);
+        if (score !== null && score < bestScore) {
+          bestScore = score;
           bestWeapon = null;
           bestBomb = null;
+          bestProp = null;
           bestKind = 'dart';
+        }
+      }
+      if (this.knife) {
+        const score = this.knife.raycastCursor(this.camera, this.map);
+        if (score !== null && score < bestScore) {
+          bestScore = score;
+          bestWeapon = null;
+          bestBomb = null;
+          bestProp = null;
+          bestKind = 'knife';
+        }
+      }
+      if (this.randomProps) {
+        const propCandidate = this.randomProps.findBestCursorTarget(this.camera, this.map);
+        if (propCandidate && propCandidate.score < bestScore) {
+          bestScore = propCandidate.score;
+          bestWeapon = null;
+          bestBomb = null;
+          bestProp = propCandidate.prop;
+          bestKind = 'prop';
         }
       }
     }
@@ -1945,13 +2014,10 @@ export class GameEngine {
       b.setCursorTargeted(bestKind === 'bomb' && b === bestBomb);
     }
     this.dart?.setCursorTargeted(bestKind === 'dart');
+    this.knife?.setCursorTargeted(bestKind === 'knife');
 
     const nowPropTarget =
-      this.randomProps?.updateCursorTarget(
-        this.camera,
-        this.map,
-        canScanPickups && bestKind === null,
-      ) ?? null;
+      this.randomProps?.setTargetedProp(bestKind === 'prop' ? bestProp : null) ?? null;
 
     this.splats.update(dt, this.map, this.randomProps, this.bombs, this.remotePlayers, (h) =>
       this.onRemoteProjectileHit('watergun', h),
@@ -1994,6 +2060,7 @@ export class GameEngine {
       prevWeaponTarget !== bestWeapon ||
       prevBombTarget !== bestBomb ||
       prevDartTargeted !== Boolean(this.dart?.cursorTargeted) ||
+      prevKnifeTargeted !== Boolean(this.knife?.cursorTargeted) ||
       prevPropTarget !== nowPropTarget;
     this.emitState(targetChanged);
   }
@@ -2066,8 +2133,10 @@ export class GameEngine {
   private tick = (): void => {
     if (this.disposed) return;
 
-    const rawDt = this.clock.getDelta();
-    const dt = Math.min(rawDt || 0.016, 0.05);
+    const now = performance.now();
+    const rawDt = (now - this.lastFrameTime) / 1000;
+    this.lastFrameTime = now;
+    const dt = Math.min(Math.max(rawDt, 0.0001), 0.05);
 
     this.updateSimulation(dt);
     this.renderer.render(this.scene, this.camera);

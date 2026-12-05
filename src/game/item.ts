@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { FirstPersonController } from './physics';
+import { evaluateCursorPickup } from './pickup';
 import { pickSeparatedSpot, scanRoomSpawnPools, type RoomSpawnPools } from './spawn';
 import type { HeldPose, WeaponKind } from './types';
 import type { LoadedMap } from './world';
@@ -218,6 +219,50 @@ export class WaterGunProp {
     const spec = WEAPON_SPECS[kind];
     const prop = new WaterGunProp(kind, spec);
     const loader = new GLTFLoader();
+    if (kind === 'watergun') {
+      loader.register((parser) => ({
+        name: 'KHR_materials_pbrSpecularGlossiness',
+        extendMaterialParams(materialIndex: number, materialParams: Record<string, unknown>) {
+          const matDef = parser.json.materials?.[materialIndex];
+          const ext = matDef?.extensions?.KHR_materials_pbrSpecularGlossiness as
+            | {
+                diffuseFactor?: [number, number, number, number];
+                diffuseTexture?: { index: number };
+                glossinessFactor?: number;
+              }
+            | undefined;
+          if (!ext) return Promise.resolve();
+          const pending: Promise<unknown>[] = [];
+          if (ext.diffuseFactor) {
+            const [r, g, b, a] = ext.diffuseFactor;
+            materialParams.color = new THREE.Color(r, g, b);
+            if (a !== undefined && a < 1) {
+              materialParams.opacity = a;
+              materialParams.transparent = true;
+            }
+          }
+          if (ext.diffuseTexture) {
+            pending.push(
+              parser.assignTexture(
+                materialParams,
+                'map',
+                ext.diffuseTexture,
+                THREE.SRGBColorSpace,
+              ),
+            );
+          }
+          if (ext.glossinessFactor !== undefined) {
+            materialParams.roughness = THREE.MathUtils.clamp(
+              1 - ext.glossinessFactor * 0.65,
+              0.2,
+              0.95,
+            );
+          }
+          materialParams.metalness = 0.05;
+          return Promise.all(pending);
+        },
+      }));
+    }
     const gltf = await loader.loadAsync(spec.url);
     const raw = gltf.scene;
 
@@ -388,29 +433,17 @@ export class WaterGunProp {
 
   public raycastCursor(camera: THREE.Camera, map: LoadedMap): number | null {
     if (this.state !== 'ground') return null;
-
-    const dx = camera.position.x - this.x;
-    const dy = camera.position.y - this.y;
-    const dz = camera.position.z - this.z;
-    if (dx * dx + dy * dy + dz * dz > (WaterGunProp.PICKUP_RANGE + 0.8) ** 2) {
-      return null;
-    }
-
     this.root.updateMatrixWorld(true);
-    _raycaster.setFromCamera(_centerNdc, camera);
-    _raycaster.near = 0.05;
-    _raycaster.far = WaterGunProp.PICKUP_RANGE;
-
-    const hits = _raycaster.intersectObject(this.meshPivot, true);
-    if (hits.length === 0) return null;
-
-    const gunDist = hits[0].distance;
-    const mapHit = map.bvh.raycastFirst(_raycaster.ray, THREE.DoubleSide);
-    if (mapHit && mapHit.distance < gunDist - 0.05) {
-      return null;
-    }
-
-    return gunDist;
+    return evaluateCursorPickup({
+      camera,
+      map,
+      meshPivot: this.meshPivot,
+      worldX: this.x,
+      worldY: this.y,
+      worldZ: this.z,
+      maxRange: WaterGunProp.PICKUP_RANGE,
+      approxRadius: 0.22,
+    });
   }
 
   public updateCursorTarget(camera: THREE.Camera, map: LoadedMap, handsFree = true): boolean {

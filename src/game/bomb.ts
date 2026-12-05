@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { FirstPersonController } from './physics';
+import { evaluateCursorPickup } from './pickup';
 import { pickSeparatedSpot, scanRoomSpawnPools, type RoomSpawnPools } from './spawn';
 import type { HeldPose } from './types';
 import type { LoadedMap } from './world';
@@ -279,28 +280,17 @@ export class BombProp {
 
   public raycastCursor(camera: THREE.Camera, map: LoadedMap): number | null {
     if (this.state !== 'ground') return null;
-
-    const dx = camera.position.x - this.x;
-    const dy = camera.position.y - this.y;
-    const dz = camera.position.z - this.z;
-    if (dx * dx + dy * dy + dz * dz > (BombProp.PICKUP_RANGE + 0.8) ** 2) {
-      return null;
-    }
-
     this.root.updateMatrixWorld(true);
-    _raycaster.setFromCamera(_centerNdc, camera);
-    _raycaster.near = 0.05;
-    _raycaster.far = BombProp.PICKUP_RANGE;
-
-    const hits = _raycaster.intersectObject(this.meshPivot, true);
-    if (hits.length === 0) return null;
-
-    const dist = hits[0].distance;
-    const mapHit = map.bvh.raycastFirst(_raycaster.ray, THREE.DoubleSide);
-    if (mapHit && mapHit.distance < dist - 0.05) {
-      return null;
-    }
-    return dist;
+    return evaluateCursorPickup({
+      camera,
+      map,
+      meshPivot: this.meshPivot,
+      worldX: this.x,
+      worldY: this.y,
+      worldZ: this.z,
+      maxRange: BombProp.PICKUP_RANGE,
+      approxRadius: 0.14,
+    });
   }
 
   public canPickup(): boolean {

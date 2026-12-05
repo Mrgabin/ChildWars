@@ -15,6 +15,12 @@ import watergunReloadUrl from './song/watergun/Un rechargement pistolet à haut.
 import watergunShootUrl from './song/watergun/tire.mp4?url';
 import woodgunReloadUrl from './song/woodgun/recharge.mp4?url';
 import woodgunShootUrl from './song/woodgun/tire.mp4?url';
+import nerfReloadUrl from './song/nerf/recharge.mp4?url';
+import nerfShoot1Url from './song/nerf/Untitled Project (1).mp4?url';
+import nerfShoot2Url from './song/nerf/Untitled Project (2).mp4?url';
+import nerfShoot3Url from './song/nerf/Untitled Project (3).mp4?url';
+import nerfShoot4Url from './song/nerf/Untitled Project (4).mp4?url';
+import nerfShoot5Url from './song/nerf/Untitled Project (5).mp4?url';
 import recupeUrl from './song/recupe.mp4?url';
 
 const musicModules = import.meta.glob('./song/music/*.{mp4,mp3,wav,ogg,m4a,webm}', {
@@ -48,6 +54,12 @@ const ALL_SFX_URLS = [
   watergunShootUrl,
   woodgunReloadUrl,
   woodgunShootUrl,
+  nerfReloadUrl,
+  nerfShoot1Url,
+  nerfShoot2Url,
+  nerfShoot3Url,
+  nerfShoot4Url,
+  nerfShoot5Url,
   dropUrl,
   recupeUrl,
 ];
@@ -72,6 +84,7 @@ export class SoundEngine {
   private volumes: AudioVolumes = { ...DEFAULT_AUDIO_VOLUMES };
   private baseVolumes = new WeakMap<HTMLAudioElement, number>();
   private lastLandIndex = -1;
+  private lastNerfShootIndex = -1;
   private unlocked = false;
   private ambientDesired = false;
   private disposed = false;
@@ -572,58 +585,23 @@ export class SoundEngine {
   }
 
   public playNerfShoot(): void {
-    const ctx = this.ensureSfxContext();
-    if (!ctx || !this.noiseBuffer) return;
-    const vol = Math.max(0, Math.min(1, this.volumes.armes));
-    if (vol <= 0.001) return;
-
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const oscGain = ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(340, now);
-    osc.frequency.exponentialRampToValueAtTime(110, now + 0.09);
-    oscGain.gain.setValueAtTime(0.32 * vol, now);
-    oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
-    osc.connect(oscGain);
-    oscGain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.11);
-
-    const src = ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(1100, now);
-    filter.Q.setValueAtTime(1.5, now);
-    const nGain = ctx.createGain();
-    nGain.gain.setValueAtTime(0.22 * vol, now);
-    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
-    src.connect(filter);
-    filter.connect(nGain);
-    nGain.connect(ctx.destination);
-    src.start(now);
-    src.stop(now + 0.09);
+    const nerfUrls = [
+      nerfShoot1Url,
+      nerfShoot2Url,
+      nerfShoot3Url,
+      nerfShoot4Url,
+      nerfShoot5Url,
+    ];
+    let idx = Math.floor(Math.random() * nerfUrls.length);
+    if (nerfUrls.length > 1 && idx === this.lastNerfShootIndex) {
+      idx = (idx + 1 + Math.floor(Math.random() * (nerfUrls.length - 1))) % nerfUrls.length;
+    }
+    this.lastNerfShootIndex = idx;
+    this.playDecodedOrFallback(nerfUrls[idx], this.volumes.armes);
   }
 
   public playNerfReload(): void {
-    const ctx = this.ensureSfxContext();
-    if (!ctx) return;
-    const vol = Math.max(0, Math.min(1, this.volumes.armes));
-    if (vol <= 0.001) return;
-
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'square';
-    osc.frequency.setValueAtTime(240, now);
-    osc.frequency.setValueAtTime(420, now + 0.12);
-    gain.gain.setValueAtTime(0.12 * vol, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.24);
+    this.playDecodedOrFallback(nerfReloadUrl, this.volumes.armes);
   }
 
   public playDartThrow(): void {
