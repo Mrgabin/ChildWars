@@ -1,11 +1,12 @@
 import * as THREE from 'three';
 import {
   createPlayerRigInstance,
+  DEFAULT_CHARACTER_POSE,
   loadCharacterPrototype,
   type CharacterPrototype,
   type PlayerRigInstance,
 } from './playerModel';
-import type { RemotePlayerSnapshot } from './types';
+import type { HeldPose, RemotePlayerSnapshot } from './types';
 
 export interface RemotePlayerHit {
   playerId: string;
@@ -135,6 +136,7 @@ export class RemotePlayerManager {
   private entries = new Map<string, RemotePlayerEntry>();
   private hitSparks: HitSpark[] = [];
   private sparkGeo = new THREE.SphereGeometry(0.032, 6, 6);
+  private characterPose: HeldPose = { ...DEFAULT_CHARACTER_POSE };
 
   private constructor(scene: THREE.Scene, isSoftwareGl: boolean, proto: CharacterPrototype) {
     this.scene = scene;
@@ -149,6 +151,22 @@ export class RemotePlayerManager {
   ): Promise<RemotePlayerManager> {
     const proto = await loadCharacterPrototype(maxAnisotropy);
     return new RemotePlayerManager(scene, isSoftwareGl, proto);
+  }
+
+  public createLocalRig(): PlayerRigInstance | null {
+    if (!this.proto) return null;
+    const rig = createPlayerRigInstance(this.proto, this.isSoftwareGl);
+    rig.setPose(this.characterPose);
+    rig.root.visible = false;
+    this.scene.add(rig.root);
+    return rig;
+  }
+
+  public setCharacterPose(pose: HeldPose): void {
+    this.characterPose = { ...pose };
+    for (const entry of this.entries.values()) {
+      entry.rig.setPose(this.characterPose);
+    }
   }
 
   public syncRoster(players: RemotePlayerSnapshot[], selfId: string | null): void {
@@ -176,6 +194,7 @@ export class RemotePlayerManager {
     }
 
     const rig = createPlayerRigInstance(this.proto, this.isSoftwareGl);
+    rig.setPose(this.characterPose);
     rig.root.position.set(snapshot.x, snapshot.y, snapshot.z);
     rig.root.rotation.y = snapshot.yaw;
     rig.updateNameTag(snapshot.name, snapshot.pain, snapshot.maxPain);

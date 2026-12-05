@@ -12,6 +12,7 @@ import {
 } from './multiplayer';
 import { NerfDartSystem } from './nerfDarts';
 import { FirstPersonController, type StepEvent } from './physics';
+import { DEFAULT_CHARACTER_POSE, type PlayerRigInstance } from './playerModel';
 import { RandomProp, RandomPropManager } from './props';
 import { RemotePlayerManager, type RemotePlayerHit } from './remotePlayers';
 import { scanRoomSpawnPools } from './spawn';
@@ -101,6 +102,14 @@ export class GameEngine {
   private pendingPointerLock = false;
   private suppressNextUnlockPause = false;
   private calibratingGun = false;
+  private calibratingCharacter = false;
+  private characterPose: HeldPose = { ...DEFAULT_CHARACTER_POSE };
+  private localPreviewRig: PlayerRigInstance | null = null;
+  private previewOrbitYaw = 0;
+  private previewOrbitPitch = 0.18;
+  private previewOrbitDist = 2.85;
+  private isOrbitingCharacter = false;
+  private playerName = 'Joueur';
   private settings: GameSettings = { ...DEFAULT_GAME_SETTINGS };
   private keyBindings: KeyBindings = { ...DEFAULT_KEY_BINDINGS };
   private loaded = false;
@@ -339,7 +348,9 @@ export class GameEngine {
         return;
       }
       this.remotePlayers = remoteMgr;
+      this.remotePlayers.setCharacterPose(this.characterPose);
       this.remotePlayers.syncRoster(this.mpState.players, this.mpState.selfId);
+      this.localPreviewRig = remoteMgr.createLocalRig();
 
       if (!this.isSoftwareGl) {
         this.renderer.shadowMap.needsUpdate = true;
@@ -482,6 +493,7 @@ export class GameEngine {
       pickupPromptLabel,
       calibratingGun: this.calibratingGun && Boolean(heldKind),
       calibratingProp: this.calibratingGun && Boolean(heldProp),
+      calibratingCharacter: this.calibratingCharacter,
       heldPropId: heldProp?.id ?? null,
       heldPropScale: heldProp?.scaleMultiplier ?? 1,
       heldPropSizeMeters: heldProp ? heldProp.baseTargetSize * heldProp.scaleMultiplier : 0,
@@ -526,6 +538,7 @@ export class GameEngine {
   }
 
   public setPlayerName(name: string): void {
+    this.playerName = name.trim().slice(0, 16) || 'Joueur';
     this.multiplayer.setPlayerName(name);
   }
 
@@ -703,12 +716,20 @@ export class GameEngine {
     }
   }
 
+  public setCharacterPose(pose: HeldPose): void {
+    this.characterPose = { ...pose };
+    this.remotePlayers?.setCharacterPose(this.characterPose);
+    this.localPreviewRig?.setPose(this.characterPose);
+  }
+
   public setCalibratingGun(active: boolean): void {
     const hasHeld = Boolean(this.getHeldCalibratableKind()) ||
       (this.activeSlot === 2 && this.slot2Item?.kind === 'prop');
     const next = active && hasHeld;
     this.calibratingGun = next;
     if (next) {
+      this.calibratingCharacter = false;
+      if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
       this.pendingPointerLock = false;
       this.clearInputs();
       this.exitPointerLock();
@@ -719,13 +740,41 @@ export class GameEngine {
     this.emitState(true);
   }
 
+  public setCalibratingCharacter(active: boolean): void {
+    const hasHeld =
+      Boolean(this.getHeldCalibratableKind()) ||
+      (this.activeSlot === 2 && this.slot2Item?.kind === 'prop');
+    const next = active && !hasHeld;
+    if (next === this.calibratingCharacter) return;
+    this.calibratingCharacter = next;
+    if (next) {
+      this.calibratingGun = false;
+      this.previewOrbitYaw = this.yaw + Math.PI + 0.35;
+      this.previewOrbitPitch = 0.18;
+      this.previewOrbitDist = 2.85;
+      this.pendingPointerLock = false;
+      this.clearInputs();
+      this.exitPointerLock();
+    } else {
+      this.isOrbitingCharacter = false;
+      if (this.localPreviewRig) {
+        this.localPreviewRig.root.visible = false;
+      }
+      if (this.phase === 'playing') {
+        this.pendingPointerLock = true;
+        this.requestPointerLock();
+      }
+    }
+    this.emitState(true);
+  }
+
   public setPhase(phase: GamePhase): void {
     this.phase = phase;
     if (phase === 'playing') {
       this.sound.setAmbientPlaying(true);
       this.sound.unlock();
       this.lastFrameTime = performance.now();
-      if (!this.calibratingGun) {
+      if (!this.calibratingGun && !this.calibratingCharacter) {
         this.pendingPointerLock = true;
         this.requestPointerLock();
       }
@@ -743,6 +792,11 @@ export class GameEngine {
     this.yaw = 0;
     this.pitch = -0.04;
     this.calibratingGun = false;
+    this.calibratingCharacter = false;
+    this.isOrbitingCharacter = false;
+    if (this.localPreviewRig) {
+      this.localPreviewRig.root.visible = false;
+    }
     this.playerPain = 0;
     this.damageFlash = 0;
     this.cameraShake = 0;
@@ -785,10 +839,14 @@ export class GameEngine {
 
   private switchToSlot(slot: 1 | 2): void {
     if (slot === this.activeSlot) return;
-    if (slot === 2 && !this.slot2Item) return;
 
     this.rightMouseDown = false;
     this.calibratingGun = false;
+    this.calibratingCharacter = false;
+    this.isOrbitingCharacter = false;
+    if (this.localPreviewRig) {
+      this.localPreviewRig.root.visible = false;
+    }
 
     if (slot === 1) {
       this.stashSlot2Item();
@@ -797,9 +855,11 @@ export class GameEngine {
         this.sound.playRecupe();
       }
       this.activeSlot = 1;
-    } else if (this.slot2Item) {
+    } else {
       this.knife?.holster();
-      this.unstashSlot2Item();
+      if (this.slot2Item) {
+        this.unstashSlot2Item();
+      }
       this.activeSlot = 2;
     }
     this.emitState(true);
@@ -895,6 +955,7 @@ export class GameEngine {
     this.ctrlDown = false;
     this.jumpQueued = false;
     this.isDraggingLook = false;
+    this.isOrbitingCharacter = false;
     this.rightMouseDown = false;
     this.pointerDownOnCanvas = false;
     if (this.settings.aimMode === 'hold' && !this.calibratingGun) {
@@ -925,7 +986,13 @@ export class GameEngine {
       return;
     }
 
-    if (this.pendingPointerLock && !this.pointerLocked && !this.calibratingGun && !e.repeat) {
+    if (
+      this.pendingPointerLock &&
+      !this.pointerLocked &&
+      !this.calibratingGun &&
+      !this.calibratingCharacter &&
+      !e.repeat
+    ) {
       this.requestPointerLock();
     }
 
@@ -947,7 +1014,7 @@ export class GameEngine {
 
     if (this.eliminatedTimer > 0) return;
 
-    // Equipment slot switching: [1] Knife, [2] Picked-up weapon/item
+    // Equipment slot switching: [1] Knife, [2] Picked-up weapon/item (or empty hands)
     if (this.matchesAction(e, 'slot1') && !e.repeat) {
       this.switchToSlot(1);
       return;
@@ -964,13 +1031,15 @@ export class GameEngine {
       return;
     }
 
-    // Toggle held item calibration / size editor
+    // Toggle held item calibration / size editor, or character 3D model calibration when empty-handed
     if (this.matchesAction(e, 'calibrate') && !e.repeat) {
       const hasCalibratable =
         Boolean(this.getHeldCalibratableKind()) ||
         (this.activeSlot === 2 && this.slot2Item?.kind === 'prop');
       if (hasCalibratable) {
         this.setCalibratingGun(!this.calibratingGun);
+      } else {
+        this.setCalibratingCharacter(!this.calibratingCharacter);
       }
       return;
     }
@@ -990,6 +1059,8 @@ export class GameEngine {
         this.slot2Item = { kind: 'weapon', weapon: targetedWeapon };
         this.activeSlot = 2;
         this.calibratingGun = false;
+        this.calibratingCharacter = false;
+        if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
         if (targetedWeapon.kind === 'watergun') {
           this.sound.playWatergunEquip();
         } else {
@@ -1003,6 +1074,8 @@ export class GameEngine {
         this.slot2Item = { kind: 'bomb', bomb: targetedBomb };
         this.activeSlot = 2;
         this.calibratingGun = false;
+        this.calibratingCharacter = false;
+        if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
         this.sound.playRecupe();
         this.emitState(true);
       } else if (targetedDart) {
@@ -1012,6 +1085,8 @@ export class GameEngine {
         this.slot2Item = { kind: 'dart', dart: targetedDart };
         this.activeSlot = 2;
         this.calibratingGun = false;
+        this.calibratingCharacter = false;
+        if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
         this.sound.playRecupe();
         this.emitState(true);
       } else if (targetedKnife) {
@@ -1021,6 +1096,8 @@ export class GameEngine {
         targetedKnife.pickup(this.camera);
         this.activeSlot = 1;
         this.calibratingGun = false;
+        this.calibratingCharacter = false;
+        if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
         this.sound.playRecupe();
         this.emitState(true);
       } else if (targetedProp) {
@@ -1031,6 +1108,8 @@ export class GameEngine {
           this.slot2Item = { kind: 'prop', prop: picked };
           this.activeSlot = 2;
           this.calibratingGun = false;
+          this.calibratingCharacter = false;
+          if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
           this.sound.playRecupe();
           this.emitState(true);
         }
@@ -1148,7 +1227,12 @@ export class GameEngine {
     } else if (unlockedFromGame) {
       if (this.suppressNextUnlockPause) {
         this.suppressNextUnlockPause = false;
-      } else if (this.phase === 'playing' && !this.calibratingGun && this.loaded) {
+      } else if (
+        this.phase === 'playing' &&
+        !this.calibratingGun &&
+        !this.calibratingCharacter &&
+        this.loaded
+      ) {
         this.callbacks.onRequestPause();
       }
     }
@@ -1524,6 +1608,15 @@ export class GameEngine {
       return;
     }
 
+    if (this.calibratingCharacter) {
+      if (e.button === 0) {
+        this.isOrbitingCharacter = true;
+        this.lastPointerX = e.clientX;
+        this.lastPointerY = e.clientY;
+      }
+      return;
+    }
+
     if (this.calibratingGun || e.button !== 0) return;
 
     if (this.pointerLocked) {
@@ -1542,6 +1635,22 @@ export class GameEngine {
 
   private onPointerMove = (e: PointerEvent): void => {
     if (this.phase !== 'playing') return;
+
+    if (this.calibratingCharacter) {
+      if (this.isOrbitingCharacter) {
+        const dx = e.clientX - this.lastPointerX;
+        const dy = e.clientY - this.lastPointerY;
+        this.lastPointerX = e.clientX;
+        this.lastPointerY = e.clientY;
+        this.previewOrbitYaw -= dx * 0.008;
+        this.previewOrbitPitch = THREE.MathUtils.clamp(
+          this.previewOrbitPitch + dy * 0.008,
+          -1.05,
+          1.05,
+        );
+      }
+      return;
+    }
 
     if (this.rightMouseDown && e.pointerType === 'mouse' && (e.buttons & 2) === 0) {
       this.rightMouseDown = false;
@@ -1586,6 +1695,7 @@ export class GameEngine {
       this.pointerDownOnCanvas &&
       !this.pointerLocked &&
       !this.calibratingGun &&
+      !this.calibratingCharacter &&
       this.phase === 'playing' &&
       e.button === 0
     ) {
@@ -1595,7 +1705,18 @@ export class GameEngine {
       }
     }
     this.isDraggingLook = false;
+    this.isOrbitingCharacter = false;
     this.pointerDownOnCanvas = false;
+  };
+
+  private onCanvasWheel = (e: WheelEvent): void => {
+    if (this.phase !== 'playing' || !this.calibratingCharacter) return;
+    e.preventDefault();
+    this.previewOrbitDist = THREE.MathUtils.clamp(
+      this.previewOrbitDist + e.deltaY * 0.0022,
+      1.35,
+      5.5,
+    );
   };
 
   private onResize = (): void => {
@@ -1619,6 +1740,7 @@ export class GameEngine {
     window.addEventListener('mouseup', this.onMouseUp);
     document.addEventListener('pointerlockchange', this.onPointerLockChange);
     this.renderer.domElement.addEventListener('mousedown', this.onCanvasMouseDown);
+    this.renderer.domElement.addEventListener('wheel', this.onCanvasWheel, { passive: false });
     this.container.addEventListener('contextmenu', this.onContextMenu);
   }
 
@@ -1631,6 +1753,7 @@ export class GameEngine {
     window.removeEventListener('mouseup', this.onMouseUp);
     document.removeEventListener('pointerlockchange', this.onPointerLockChange);
     this.renderer.domElement.removeEventListener('mousedown', this.onCanvasMouseDown);
+    this.renderer.domElement.removeEventListener('wheel', this.onCanvasWheel);
     this.container.removeEventListener('contextmenu', this.onContextMenu);
   }
 
@@ -1708,6 +1831,9 @@ export class GameEngine {
         this.stepEvents,
       );
       this.updateCameraTransform(dt, false);
+      if (this.localPreviewRig) {
+        this.localPreviewRig.root.visible = false;
+      }
       this.remotePlayers?.update(dt);
       for (const w of this.weapons) {
         w.update(dt, this.controller, this.map, this.controller.walkCycle, false);
@@ -1917,6 +2043,37 @@ export class GameEngine {
     );
     this.remotePlayers?.update(dt);
 
+    if (this.localPreviewRig) {
+      const showPreview =
+        this.calibratingCharacter && this.phase === 'playing' && this.eliminatedTimer === 0;
+      if (showPreview) {
+        this.localPreviewRig.root.position.set(
+          this.controller.x,
+          this.controller.y,
+          this.controller.z,
+        );
+        this.localPreviewRig.root.rotation.y = this.yaw;
+        this.localPreviewRig.updateNameTag(
+          this.playerName,
+          this.playerPain,
+          GameEngine.PLAYER_MAX_PAIN,
+        );
+        this.localPreviewRig.updateAnimation(
+          dt,
+          Math.hypot(this.controller.vx, this.controller.vz),
+          this.controller.crouching,
+          this.controller.sprinting,
+          this.controller.grounded,
+          this.pitch,
+          null,
+          false,
+          false,
+        );
+      } else {
+        this.localPreviewRig.root.visible = false;
+      }
+    }
+
     // Loose props colliding with ground grenades push them off tables/surfaces
     if (this.randomProps) {
       for (const p of this.randomProps.props) {
@@ -1947,7 +2104,7 @@ export class GameEngine {
     }
 
     // Raycast ground pickups with proximity cone across all weapons, bombs, dart, knife, and props
-    const canScanPickups = !this.calibratingGun && !isDead;
+    const canScanPickups = !this.calibratingGun && !this.calibratingCharacter && !isDead;
     let bestKind: 'weapon' | 'bomb' | 'dart' | 'knife' | 'prop' | null = null;
     let bestWeapon: WaterGunProp | null = null;
     let bestBomb: BombProp | null = null;
@@ -2088,6 +2245,35 @@ export class GameEngine {
       this.camera.updateProjectionMatrix();
     }
 
+    if (this.calibratingCharacter) {
+      const targetY =
+        this.controller.y +
+        (this.controller.crouching ? 0.62 : 0.96) * this.characterPose.scale +
+        this.characterPose.posY;
+      const target = new THREE.Vector3(this.controller.x, targetY, this.controller.z);
+      const cosP = Math.cos(this.previewOrbitPitch);
+      const offsetDir = new THREE.Vector3(
+        Math.sin(this.previewOrbitYaw) * cosP,
+        Math.sin(this.previewOrbitPitch),
+        Math.cos(this.previewOrbitYaw) * cosP,
+      ).normalize();
+
+      let dist = this.previewOrbitDist;
+      if (this.map) {
+        const camHit = this.map.bvh.raycastFirst(
+          new THREE.Ray(target, offsetDir),
+          THREE.DoubleSide,
+        );
+        if (camHit && camHit.distance < dist + 0.18) {
+          dist = Math.max(0.85, camHit.distance - 0.18);
+        }
+      }
+
+      this.camera.position.copy(target).addScaledVector(offsetDir, dist);
+      this.camera.lookAt(target);
+      return;
+    }
+
     let shakeX = 0;
     let shakeY = 0;
     let shakeRoll = 0;
@@ -2155,6 +2341,8 @@ export class GameEngine {
     this.unbindEvents();
     this.exitPointerLock();
     this.multiplayer.dispose();
+    this.localPreviewRig?.dispose();
+    this.localPreviewRig = null;
     this.remotePlayers?.dispose();
     this.remotePlayers = null;
     this.splats.dispose();

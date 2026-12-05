@@ -145,6 +145,7 @@ export interface HudState {
   pickupPromptLabel: string | null;
   calibratingGun: boolean;
   calibratingProp: boolean;
+  calibratingCharacter: boolean;
   heldPropId: string | null;
   heldPropScale: number;
   heldPropSizeMeters: number;

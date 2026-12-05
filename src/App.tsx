@@ -12,6 +12,7 @@ import {
   DEFAULT_WOODGUN_HELD_POSE,
 } from './game/item';
 import { DEFAULT_KNIFE_HELD_POSE } from './game/knife';
+import { DEFAULT_CHARACTER_POSE } from './game/playerModel';
 import {
   DEFAULT_GAME_SETTINGS,
   DEFAULT_KEY_BINDINGS,
@@ -124,6 +125,7 @@ export default function App() {
     pickupPromptLabel: null,
     calibratingGun: false,
     calibratingProp: false,
+    calibratingCharacter: false,
     heldPropId: null,
     heldPropScale: 1,
     heldPropSizeMeters: 0,
@@ -181,8 +183,12 @@ export default function App() {
       return '';
     }
   });
+  const [characterPose, setCharacterPose] = useState<HeldPose>(() => ({
+    ...DEFAULT_CHARACTER_POSE,
+  }));
   const [copied, setCopied] = useState(false);
   const [copiedProp, setCopiedProp] = useState(false);
+  const [copiedCharacter, setCopiedCharacter] = useState(false);
   const [copiedAudio, setCopiedAudio] = useState(false);
   const [copiedSettings, setCopiedSettings] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState<'code' | 'link' | null>(null);
@@ -339,6 +345,52 @@ export default function App() {
     setCopiedProp(true);
     window.setTimeout(() => setCopiedProp(false), 2000);
   }, [copyTextWithFallback, propSizeCode]);
+
+  const updateCharacterPoseField = useCallback(
+    <K extends keyof HeldPose>(key: K, value: HeldPose[K]) => {
+      setCharacterPose((prev) => {
+        const nextPose = { ...prev, [key]: value };
+        engineRef.current?.setCharacterPose(nextPose);
+        return nextPose;
+      });
+    },
+    [],
+  );
+
+  const rotateCharacterAxisBy90 = useCallback((axis: 'rotX' | 'rotY' | 'rotZ') => {
+    setCharacterPose((prev) => {
+      const nextPose = { ...prev, [axis]: wrapDeg(prev[axis] + 90) };
+      engineRef.current?.setCharacterPose(nextPose);
+      return nextPose;
+    });
+  }, []);
+
+  const resetCharacterPose = useCallback(() => {
+    const nextPose = { ...DEFAULT_CHARACTER_POSE };
+    engineRef.current?.setCharacterPose(nextPose);
+    setCharacterPose(nextPose);
+  }, []);
+
+  const characterPoseCode = useMemo(
+    () =>
+      JSON.stringify({
+        character: 'personage_oscar_et_diana_35',
+        pos: [
+          Number(characterPose.posX.toFixed(2)),
+          Number(characterPose.posY.toFixed(2)),
+          Number(characterPose.posZ.toFixed(2)),
+        ],
+        rotDeg: [characterPose.rotX, characterPose.rotY, characterPose.rotZ],
+        scale: Number(characterPose.scale.toFixed(2)),
+      }),
+    [characterPose],
+  );
+
+  const copyCharacterPoseCode = useCallback(async () => {
+    await copyTextWithFallback(characterPoseCode);
+    setCopiedCharacter(true);
+    window.setTimeout(() => setCopiedCharacter(false), 2000);
+  }, [characterPoseCode, copyTextWithFallback]);
 
   const updateAudioVolume = useCallback((key: keyof AudioVolumes, value: number) => {
     setAudioVolumes((prev) => {
@@ -899,6 +951,159 @@ export default function App() {
             </div>
           )}
 
+          {/* Left-side live 3D Character calibration drawer [G with empty hands] */}
+          {hudState.calibratingCharacter && (
+            <div
+              className="absolute top-12 left-3 w-72 max-h-[calc(100vh-5rem)] overflow-y-auto rounded-lg border border-emerald-700/80 p-3 space-y-2.5 text-xs pointer-events-auto"
+              style={{ background: 'rgba(10, 14, 22, 0.92)' }}
+            >
+              <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                <span className="font-semibold text-emerald-300 truncate pr-2">
+                  Réglage — Personnage 3D
+                </span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    engineRef.current?.setCalibratingCharacter(false);
+                  }}
+                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[11px] text-slate-200 cursor-pointer shrink-0"
+                >
+                  Fermer [{keyBindings.calibrate.label}]
+                </button>
+              </div>
+
+              <div className="text-[11px] text-slate-400 leading-snug">
+                Glissez sur l’écran pour tourner autour du personnage · Molette pour zoomer.
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                  Position du modèle (m)
+                </div>
+                {(
+                  [
+                    ['posX', 'Gauche / Droite (X)', -1.5, 1.5, 0.01],
+                    ['posY', 'Bas / Haut (Y)', -1.5, 1.5, 0.01],
+                    ['posZ', 'Avant / Arrière (Z)', -1.5, 1.5, 0.01],
+                  ] as const
+                ).map(([key, label, min, max, step]) => (
+                  <label key={key} className="block space-y-0.5">
+                    <div className="flex justify-between text-[11px]">
+                      <span className="text-slate-300">{label}</span>
+                      <span className="font-mono tabular-nums text-emerald-200">
+                        {characterPose[key].toFixed(2)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={min}
+                      max={max}
+                      step={step}
+                      value={characterPose[key]}
+                      onChange={(e) => updateCharacterPoseField(key, Number(e.target.value))}
+                      className="w-full accent-emerald-400 cursor-pointer"
+                    />
+                  </label>
+                ))}
+              </div>
+
+              <div className="space-y-1.5 pt-1 border-t border-slate-800">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                  Rotation (degrés)
+                </div>
+                {(
+                  [
+                    ['rotX', 'Inclinaison (X)'],
+                    ['rotY', 'Orientation (Y)'],
+                    ['rotZ', 'Roulis (Z)'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <div key={key} className="space-y-0.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-slate-300">{label}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono tabular-nums text-emerald-200">
+                          {characterPose[key]}°
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.currentTarget.blur();
+                            rotateCharacterAxisBy90(key);
+                          }}
+                          className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-slate-200 cursor-pointer"
+                        >
+                          +90°
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={-180}
+                      max={180}
+                      step={1}
+                      value={characterPose[key]}
+                      onChange={(e) => updateCharacterPoseField(key, Number(e.target.value))}
+                      className="w-full accent-emerald-400 cursor-pointer"
+                    />
+                  </div>
+                ))}
+              </div>
+
+              <div className="pt-1 border-t border-slate-800">
+                <label className="block space-y-0.5">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-slate-300">Taille (Échelle)</span>
+                    <span className="font-mono tabular-nums text-emerald-200">
+                      {characterPose.scale.toFixed(2)}×
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.2}
+                    max={3.0}
+                    step={0.02}
+                    value={characterPose.scale}
+                    onChange={(e) => updateCharacterPoseField('scale', Number(e.target.value))}
+                    className="w-full accent-emerald-400 cursor-pointer"
+                  />
+                </label>
+              </div>
+
+              <div className="pt-1.5 border-t border-slate-800 space-y-1.5">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                  Code personnage à me renvoyer
+                </div>
+                <pre className="select-all font-mono text-[10px] leading-snug bg-slate-950 border border-slate-800 rounded p-2 text-emerald-200 break-all whitespace-pre-wrap">
+                  {characterPoseCode}
+                </pre>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      copyCharacterPoseCode();
+                    }}
+                    className="flex-1 py-1.5 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-[11px] cursor-pointer transition-colors"
+                  >
+                    {copiedCharacter ? 'Code copié !' : 'Copier le code'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      resetCharacterPose();
+                    }}
+                    className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-medium text-[11px] cursor-pointer transition-colors"
+                  >
+                    Réinitialiser
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Explosion damage red screen flash */}
           {hudState.damageFlash > 0.01 && (
             <div
@@ -1081,25 +1286,27 @@ export default function App() {
           )}
 
           <div className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded bg-slate-950/75 border border-slate-700/60 text-[11px] text-slate-200 whitespace-nowrap">
-            {hudState.calibratingGun
-              ? `Réglage actif${isGunKind ? ' · Clic droit Visée/Normal' : ''} · [${keyBindings.calibrate.label}] Fermer et reprendre la vue`
-              : hudState.calibratingProp
-                ? `Réglage de la taille actif · [${keyBindings.calibrate.label}] Fermer et reprendre la vue`
-                : hudState.heldWeaponKind === 'knife'
-                  ? `Couteau · [Clic G] Couper · ${hudState.slot2Label ? `[${keyBindings.slot2.label}] ${hudState.slot2Label} · ` : `[${keyBindings.pickup.label}] Ramasser · `}[${keyBindings.calibrate.label}] Ajuster · Échap Pause`
-                  : hudState.heldWeaponKind === 'bomb'
-                    ? `Grenade · ${hudState.bombArmed ? '[Clic G] Lancer' : '[Clic G] Dégoupiller'} · [${keyBindings.slot1.label}] Couteau · [${keyBindings.drop.label}] Lâcher · [${keyBindings.calibrate.label}] Ajuster`
-                    : hudState.heldWeaponKind === 'dart'
-                      ? `Fléchette (1 lancer) · [Clic G] Lancer · [${keyBindings.slot1.label}] Couteau · [${keyBindings.drop.label}] Lâcher · [${keyBindings.calibrate.label}] Ajuster`
-                      : hudState.heldWeaponKind === 'watergun' ||
-                          hudState.heldWeaponKind === 'woodgun' ||
-                          hudState.heldWeaponKind === 'nerfgun'
-                        ? `${hudState.aimingGun ? 'Visée active' : hudState.heldItemLabel} · [Clic G] Tirer · [Clic D] Viser (${hudState.aimMode === 'hold' ? 'Maintenir' : 'Basculer'}) · [${keyBindings.reload.label}] Recharger · [${keyBindings.drop.label}] Lâcher · [${keyBindings.slot1.label}] Couteau`
-                        : hudState.heldItemLabel
-                          ? `${hudState.heldItemLabel} en main · [Clic G] Lancer · [${keyBindings.drop.label}] Lâcher · [${keyBindings.slot1.label}] Couteau · [${keyBindings.calibrate.label}] Taille`
-                          : hudState.pointerLocked
-                            ? `${keyBindings.forward.label}/${keyBindings.backward.label}/${keyBindings.left.label}/${keyBindings.right.label} · ${keyBindings.sprint.label} Courir · ${keyBindings.crouch.label} Accroupir · ${keyBindings.jump.label} Saut · [${keyBindings.pickup.label}] Ramasser · Échap Pause`
-                            : `Cliquez pour orienter · [${keyBindings.pickup.label}] Ramasser · Échap Pause`}
+            {hudState.calibratingCharacter
+              ? `Réglage Personnage 3D · Glisser pour tourner · Molette zoom · [${keyBindings.calibrate.label}] Fermer et reprendre`
+              : hudState.calibratingGun
+                ? `Réglage actif${isGunKind ? ' · Clic droit Visée/Normal' : ''} · [${keyBindings.calibrate.label}] Fermer et reprendre la vue`
+                : hudState.calibratingProp
+                  ? `Réglage de la taille actif · [${keyBindings.calibrate.label}] Fermer et reprendre la vue`
+                  : hudState.heldWeaponKind === 'knife'
+                    ? `Couteau · [Clic G] Couper · ${hudState.slot2Label ? `[${keyBindings.slot2.label}] ${hudState.slot2Label}` : `[${keyBindings.slot2.label}] Mains vides · [${keyBindings.pickup.label}] Ramasser`} · [${keyBindings.calibrate.label}] Ajuster · Échap Pause`
+                    : hudState.heldWeaponKind === 'bomb'
+                      ? `Grenade · ${hudState.bombArmed ? '[Clic G] Lancer' : '[Clic G] Dégoupiller'} · [${keyBindings.slot1.label}] Couteau · [${keyBindings.drop.label}] Lâcher · [${keyBindings.calibrate.label}] Ajuster`
+                      : hudState.heldWeaponKind === 'dart'
+                        ? `Fléchette (1 lancer) · [Clic G] Lancer · [${keyBindings.slot1.label}] Couteau · [${keyBindings.drop.label}] Lâcher · [${keyBindings.calibrate.label}] Ajuster`
+                        : hudState.heldWeaponKind === 'watergun' ||
+                            hudState.heldWeaponKind === 'woodgun' ||
+                            hudState.heldWeaponKind === 'nerfgun'
+                          ? `${hudState.aimingGun ? 'Visée active' : hudState.heldItemLabel} · [Clic G] Tirer · [Clic D] Viser (${hudState.aimMode === 'hold' ? 'Maintenir' : 'Basculer'}) · [${keyBindings.reload.label}] Recharger · [${keyBindings.drop.label}] Lâcher · [${keyBindings.slot1.label}] Couteau`
+                          : hudState.heldItemLabel
+                            ? `${hudState.heldItemLabel} en main · [Clic G] Lancer · [${keyBindings.drop.label}] Lâcher · [${keyBindings.slot1.label}] Couteau · [${keyBindings.calibrate.label}] Taille`
+                            : hudState.pointerLocked
+                              ? `Mains vides · [${keyBindings.calibrate.label}] Régler perso 3D · [${keyBindings.pickup.label}] Ramasser · [${keyBindings.slot1.label}] Couteau · Échap Pause`
+                              : `Mains vides · Cliquez pour orienter · [${keyBindings.calibrate.label}] Régler perso 3D · [${keyBindings.pickup.label}] Ramasser`}
           </div>
         </div>
       )}

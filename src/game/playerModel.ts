@@ -2,6 +2,17 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import characterUrl from './Objet/personnage/personage_oscar_et_diana_35.glb?url';
+import type { HeldPose } from './types';
+
+export const DEFAULT_CHARACTER_POSE: HeldPose = {
+  posX: 0,
+  posY: 0,
+  posZ: 0,
+  rotX: 0,
+  rotY: 0,
+  rotZ: 0,
+  scale: 1,
+};
 
 export interface CharacterPrototype {
   geometry: THREE.BufferGeometry;
@@ -38,6 +49,7 @@ export interface PlayerRigInstance {
     outBodyStart: THREE.Vector3,
     outBodyEnd: THREE.Vector3,
   ) => { headRadius: number; bodyRadius: number };
+  setPose: (pose: HeldPose) => void;
   dispose: () => void;
 }
 
@@ -61,7 +73,23 @@ export async function loadCharacterPrototype(
     const raw = gltf.scene;
 
     const geometries: THREE.BufferGeometry[] = [];
+    const partBones: number[] = [];
     let chosenMaterial: THREE.Material | null = null;
+
+    const inferBoneFromAncestors = (obj: THREE.Object3D): number => {
+      let cur: THREE.Object3D | null = obj;
+      while (cur) {
+        const n = cur.name;
+        if (/head|hat/i.test(n)) return 2;
+        if (/left\s*leg/i.test(n)) return 3;
+        if (/right\s*leg/i.test(n)) return 4;
+        if (/left\s*arm/i.test(n)) return 5;
+        if (/right\s*arm/i.test(n)) return 6;
+        if (/body/i.test(n)) return 1;
+        cur = cur.parent;
+      }
+      return -1;
+    };
 
     raw.updateMatrixWorld(true);
     raw.traverse((child) => {
@@ -71,6 +99,11 @@ export async function loadCharacterPrototype(
         g.applyMatrix4(mesh.matrixWorld);
         if (!g.attributes.normal) {
           g.computeVertexNormals();
+        }
+        const assignedBone = inferBoneFromAncestors(mesh);
+        const count = g.attributes.position.count;
+        for (let i = 0; i < count; i++) {
+          partBones.push(assignedBone);
         }
         geometries.push(g);
 
@@ -84,7 +117,7 @@ export async function loadCharacterPrototype(
               std.map.needsUpdate = true;
             }
             std.side = THREE.DoubleSide;
-            std.roughness = std.roughness ?? 0.65;
+            std.roughness = std.roughness ?? 0.68;
             std.needsUpdate = true;
             chosenMaterial = cloned;
           }
@@ -105,16 +138,13 @@ export async function loadCharacterPrototype(
       for (const g of geometries) g.dispose();
     }
 
-    // Rotate from Blender Z-up (-Y front) to Three.js Y-up (+Z front)
-    const rotMat = new THREE.Matrix4().makeRotationX(-Math.PI / 2);
-    merged.applyMatrix4(rotMat);
+    // Model is already Y-up and faces -Z; normalize scale to STAND_HEIGHT with feet at Y=0
     merged.computeBoundingBox();
     const box = merged.boundingBox!;
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
     const scale = STAND_HEIGHT / Math.max(0.001, size.y);
 
-    // Center horizontally around X=0, Z=0 and place feet squarely at Y=0
     const alignMat = new THREE.Matrix4().makeTranslation(
       -center.x,
       -box.min.y,
@@ -137,42 +167,44 @@ export async function loadCharacterPrototype(
       const x = pos.getX(i);
       const y = pos.getY(i);
       const absX = Math.abs(x);
+      const taggedBone = partBones[i] ?? -1;
 
       const w = [0, 0, 0, 0, 0, 0, 0];
 
-      if (y < 0.72) {
-        // Legs + pelvis blend
+      if (taggedBone === 2 || taggedBone === 3 || taggedBone === 4 || taggedBone === 5 || taggedBone === 6) {
+        w[taggedBone] = 1;
+      } else if (taggedBone === 1) {
+        const spineT = smoothstep(0.64, 0.88, y);
+        w[1] = spineT;
+        w[0] = 1 - spineT;
+      } else if (y < 0.72) {
         const hipBlend = smoothstep(0.58, 0.75, y);
         const legWeight = 1 - hipBlend;
         const sideT = smoothstep(-0.045, 0.045, x);
-        w[3] = legWeight * (1 - sideT); // leftLeg
-        w[4] = legWeight * sideT; // rightLeg
-        w[0] = hipBlend; // hips
+        w[3] = legWeight * (1 - sideT);
+        w[4] = legWeight * sideT;
+        w[0] = hipBlend;
       } else if (absX > 0.215 && y >= 0.74) {
-        // Left & right arms (separated from head/torso horizontally)
         const armBlend = smoothstep(0.20, 0.30, absX);
         const torsoBlend = 1 - armBlend;
         const spineT = smoothstep(0.72, 0.88, y);
         if (x < 0) {
-          w[5] = armBlend; // leftArm
+          w[5] = armBlend;
         } else {
-          w[6] = armBlend; // rightArm
+          w[6] = armBlend;
         }
         w[1] = torsoBlend * spineT;
         w[0] = torsoBlend * (1 - spineT);
       } else if (y >= 1.25 && absX <= 0.215) {
-        // Head + neck blend
         const headBlend = smoothstep(1.22, 1.36, y);
         w[2] = headBlend;
         w[1] = 1 - headBlend;
       } else {
-        // Core torso (hips -> spine)
         const spineT = smoothstep(0.72, 0.90, y);
         w[1] = spineT;
         w[0] = 1 - spineT;
       }
 
-      // Pick top 4 bone weights and normalize
       const pairs = w
         .map((weight, boneIdx) => ({ boneIdx, weight }))
         .filter((p) => p.weight > 1e-4)
@@ -225,30 +257,30 @@ export function createPlayerRigInstance(
   const root = new THREE.Group();
 
   const hips = new THREE.Bone();
-  hips.position.set(0, 0.72, 0);
+  hips.position.set(0, 0.64, 0);
 
   const spine = new THREE.Bone();
-  spine.position.set(0, 0.34, 0);
+  spine.position.set(0, 0.30, 0);
   hips.add(spine);
 
   const head = new THREE.Bone();
-  head.position.set(0, 0.34, 0);
+  head.position.set(0, 0.32, 0);
   spine.add(head);
 
   const leftLeg = new THREE.Bone();
-  leftLeg.position.set(-0.14, -0.02, 0);
+  leftLeg.position.set(-0.10, -0.01, 0);
   hips.add(leftLeg);
 
   const rightLeg = new THREE.Bone();
-  rightLeg.position.set(0.14, -0.02, 0);
+  rightLeg.position.set(0.10, -0.01, 0);
   hips.add(rightLeg);
 
   const leftArm = new THREE.Bone();
-  leftArm.position.set(-0.26, 0.20, 0);
+  leftArm.position.set(-0.26, 0.21, 0);
   spine.add(leftArm);
 
   const rightArm = new THREE.Bone();
-  rightArm.position.set(0.26, 0.20, 0);
+  rightArm.position.set(0.26, 0.21, 0);
   spine.add(rightArm);
 
   const bones = [hips, spine, head, leftLeg, rightLeg, leftArm, rightArm];
@@ -263,9 +295,20 @@ export function createPlayerRigInstance(
   skinnedMesh.add(hips);
   skinnedMesh.bind(skeleton);
 
-  // Player model faces +Z; camera yaw=0 looks down -Z, so rotate mesh +PI around Y
+  // Player model faces +Z; camera yaw=0 looks down -Z, so rotate mesh +PI around Y by default
   const modelPivot = new THREE.Group();
-  modelPivot.rotation.y = Math.PI;
+  let currentPose: HeldPose = { ...DEFAULT_CHARACTER_POSE };
+  const applyModelPivotPose = () => {
+    modelPivot.position.set(currentPose.posX, currentPose.posY, currentPose.posZ);
+    modelPivot.rotation.set(
+      THREE.MathUtils.degToRad(currentPose.rotX),
+      THREE.MathUtils.degToRad(currentPose.rotY),
+      THREE.MathUtils.degToRad(currentPose.rotZ),
+      'YXZ',
+    );
+    modelPivot.scale.setScalar(currentPose.scale);
+  };
+  applyModelPivotPose();
   modelPivot.add(skinnedMesh);
   root.add(modelPivot);
 
@@ -366,7 +409,7 @@ export function createPlayerRigInstance(
     const bob = Math.abs(Math.sin(gaitPhase)) * (sprinting ? 0.065 : 0.035) * speedBlend * (1 - airBlend);
 
     // Hips height & crouch squat
-    hips.position.y = 0.72 - crouchBlend * 0.42 + bob + airBlend * 0.06;
+    hips.position.y = 0.64 - crouchBlend * 0.34 + bob + airBlend * 0.06;
     hips.rotation.y = Math.cos(gaitPhase) * 0.07 * speedBlend;
 
     // Spine lean (crouch leans forward, sprint leans forward)
@@ -375,7 +418,7 @@ export function createPlayerRigInstance(
 
     // Head tracks player's vertical look pitch cleanly
     head.rotation.x = THREE.MathUtils.clamp(-pitch * 0.68, -0.75, 0.75) - spine.rotation.x * 0.45;
-    nameSprite.position.y = 2.02 - crouchBlend * 0.60;
+    nameSprite.position.y = (2.02 - crouchBlend * 0.60) * currentPose.scale + currentPose.posY;
 
     // Legs (walk / sprint / crouch bend / airborne tuck)
     const crouchKneeTilt = crouchBlend * -0.58;
@@ -425,6 +468,12 @@ export function createPlayerRigInstance(
     };
   };
 
+  const setPose = (pose: HeldPose) => {
+    currentPose = { ...pose };
+    applyModelPivotPose();
+    nameSprite.position.y = (2.02 - crouchBlend * 0.60) * currentPose.scale + currentPose.posY;
+  };
+
   const dispose = () => {
     root.removeFromParent();
     mat.dispose();
@@ -447,6 +496,7 @@ export function createPlayerRigInstance(
     updateNameTag,
     updateAnimation,
     getHitVolumes,
+    setPose,
     dispose,
   };
 }
