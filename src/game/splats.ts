@@ -27,6 +27,7 @@ interface ActiveDecal {
   mesh: THREE.Mesh;
   geometry: THREE.BufferGeometry;
   material: THREE.MeshStandardMaterial;
+  createdAt: number;
 }
 
 const _ray = new THREE.Ray();
@@ -168,6 +169,27 @@ export class WaterSplatSystem {
         oldest.material.dispose();
       }
     }
+  }
+
+  public getDecalsCount(): number {
+    return this.decals.length;
+  }
+
+  public getOldestDecal(): { createdAt: number; remove: () => void } | null {
+    if (this.decals.length === 0) return null;
+    const oldest = this.decals[0];
+    return {
+      createdAt: oldest.createdAt,
+      remove: () => {
+        const idx = this.decals.indexOf(oldest);
+        if (idx !== -1) {
+          this.decals.splice(idx, 1);
+        }
+        oldest.mesh.removeFromParent();
+        oldest.geometry.dispose();
+        oldest.material.dispose();
+      },
+    };
   }
 
   public setSplatScale(scale: number): void {
@@ -371,15 +393,6 @@ export class WaterSplatSystem {
       polygonOffsetUnits: -4,
     });
 
-    while (this.decals.length >= this.maxDecals) {
-      const oldest = this.decals.shift();
-      if (oldest) {
-        oldest.mesh.removeFromParent();
-        oldest.geometry.dispose();
-        oldest.material.dispose();
-      }
-    }
-
     const decalMesh = new THREE.Mesh(decalGeom, material);
     decalMesh.renderOrder = 2;
     this.scene.add(decalMesh);
@@ -388,6 +401,7 @@ export class WaterSplatSystem {
       mesh: decalMesh,
       geometry: decalGeom,
       material,
+      createdAt: performance.now(),
     });
   }
 

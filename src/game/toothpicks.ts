@@ -14,6 +14,7 @@ interface FlyingToothpick {
 interface StuckToothpick {
   mesh: THREE.Group;
   ownerProp: RandomProp | null;
+  createdAt: number;
 }
 
 const _ray = new THREE.Ray();
@@ -243,13 +244,6 @@ export class ToothpickSystem {
     flightDir: THREE.Vector3,
     ownerProp: RandomProp | null,
   ): void {
-    while (this.stuck.length >= ToothpickSystem.MAX_STUCK) {
-      const oldest = this.stuck.shift();
-      if (oldest) {
-        oldest.mesh.removeFromParent();
-      }
-    }
-
     // Embed slightly into surface along flight direction so tip sits realistically inside
     const worldPos = hitPoint.clone().addScaledVector(flightDir, -0.045);
     mesh.position.copy(worldPos);
@@ -266,7 +260,26 @@ export class ToothpickSystem {
       parent.add(mesh);
     }
 
-    this.stuck.push({ mesh, ownerProp });
+    this.stuck.push({ mesh, ownerProp, createdAt: performance.now() });
+  }
+
+  public getStuckCount(): number {
+    return this.stuck.length;
+  }
+
+  public getOldestStuck(): { createdAt: number; remove: () => void } | null {
+    if (this.stuck.length === 0) return null;
+    const oldest = this.stuck[0];
+    return {
+      createdAt: oldest.createdAt,
+      remove: () => {
+        const idx = this.stuck.indexOf(oldest);
+        if (idx !== -1) {
+          this.stuck.splice(idx, 1);
+        }
+        oldest.mesh.removeFromParent();
+      },
+    };
   }
 
   public clearForProp(prop: RandomProp): void {

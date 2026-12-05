@@ -784,9 +784,9 @@ export default function App() {
                   <div className="space-y-2">
                     <label className="block space-y-0.5">
                       <div className="flex justify-between text-[11px]">
-                        <span className="text-slate-300">Taches max avant remplacement</span>
+                        <span className="text-slate-300">Impacts max (tâches & cure-dents)</span>
                         <span className="font-mono tabular-nums text-sky-200">
-                          {gameSettings.maxDecals} billes
+                          {gameSettings.maxDecals} éléments
                         </span>
                       </div>
                       <input

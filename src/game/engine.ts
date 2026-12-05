@@ -268,6 +268,28 @@ export class GameEngine {
     this.settings = { ...next };
     this.splats.setMaxDecals(next.maxDecals);
     this.splats.setSplatScale(next.splatScale);
+    this.enforceImpactLimit();
+  }
+
+  private enforceImpactLimit(): void {
+    if (!this.splats || !this.toothpicks) return;
+    const maxLimit = this.settings.maxDecals;
+    while (true) {
+      const decalCount = this.splats.getDecalsCount();
+      const stuckCount = this.toothpicks.getStuckCount();
+      if (decalCount + stuckCount <= maxLimit) break;
+
+      const oldestDecal = this.splats.getOldestDecal();
+      const oldestStuck = this.toothpicks.getOldestStuck();
+
+      if (!oldestDecal && !oldestStuck) break;
+
+      if (oldestDecal && (!oldestStuck || oldestDecal.createdAt <= oldestStuck.createdAt)) {
+        oldestDecal.remove();
+      } else if (oldestStuck) {
+        oldestStuck.remove();
+      }
+    }
   }
 
   public clearSplats(): void {
@@ -589,6 +611,7 @@ export class GameEngine {
         this.toothpicks?.spawnShot(muzzlePos, shotDir);
         this.sound.playWoodgunShoot();
       }
+      this.enforceImpactLimit();
     } else if (res === 'empty') {
       if (weapon.startReload()) {
         if (weapon.kind === 'watergun') {
@@ -886,6 +909,7 @@ export class GameEngine {
       ) ?? null;
     this.splats.update(dt, this.map, this.randomProps);
     this.toothpicks?.update(dt, this.map, this.randomProps);
+    this.enforceImpactLimit();
     this.emitState(prevWeaponTarget !== bestWeapon || prevPropTarget !== nowPropTarget);
   }
 
