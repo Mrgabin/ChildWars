@@ -78,9 +78,37 @@ export interface HeldPose {
 
 export type WeaponKind = 'watergun' | 'woodgun' | 'nerfgun' | 'knife' | 'bomb' | 'dart';
 
+export type RoundPhase = 'playing' | 'replay' | 'scoreboard' | 'match_end';
+
+export interface RoundEndSummary {
+  roundNumber: number;
+  reason: 'elimination' | 'timeout';
+  killerId: string | null;
+  killerName: string | null;
+  victimId: string | null;
+  victimName: string | null;
+  weaponKind: string | null;
+  isHeadshot: boolean;
+  matchWinnerId: string | null;
+  matchWinnerName: string | null;
+  replayDurationMs: number;
+  scoreboardDurationMs: number;
+}
+
+export interface MultiplayerMatchState {
+  roundNumber: number;
+  roundPhase: RoundPhase;
+  targetScore: number;
+  roundDurationSec: number;
+  remainingSec: number;
+  lastRoundSummary: RoundEndSummary | null;
+}
+
 export interface RemotePlayerSnapshot {
   id: string;
   name: string;
+  skin: string;
+  spawnSlot: number;
   x: number;
   y: number;
   z: number;
@@ -98,6 +126,7 @@ export interface RemotePlayerSnapshot {
   pain: number;
   maxPain: number;
   eliminated: boolean;
+  score: number;
   kills: number;
   deaths: number;
   headshots: number;
@@ -111,6 +140,7 @@ export interface MultiplayerRoomState {
   hostId: string | null;
   maxPlayers: number;
   players: RemotePlayerSnapshot[];
+  match: MultiplayerMatchState;
   error: string | null;
 }
 
@@ -128,6 +158,15 @@ export interface KillFeedEntry {
   weaponKind: string;
   isHeadshot: boolean;
   timestamp: number;
+}
+
+export interface ReplayHudInfo {
+  killerId: string;
+  killerName: string;
+  victimName: string;
+  weaponKind: string;
+  isHeadshot: boolean;
+  progress: number;
 }
 
 export interface HudState {
@@ -164,6 +203,7 @@ export interface HudState {
   y: number;
   z: number;
   multiplayer: MultiplayerRoomState;
+  replayInfo: ReplayHudInfo | null;
   hitFeedback: HitFeedback | null;
   killFeed: KillFeedEntry[];
 }

@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import { DEFAULT_AUDIO_VOLUMES } from './game/audio';
 import { DEFAULT_BOMB_HELD_POSE } from './game/bomb';
 import { DEFAULT_DART_HELD_POSE } from './game/dart';
 import { GameEngine } from './game/engine';
+import { createDefaultMatchState } from './game/multiplayer';
 import {
   DEFAULT_AIM_POSE,
   DEFAULT_HELD_POSE,
@@ -12,7 +14,12 @@ import {
   DEFAULT_WOODGUN_HELD_POSE,
 } from './game/item';
 import { DEFAULT_KNIFE_HELD_POSE } from './game/knife';
-import { DEFAULT_CHARACTER_POSE } from './game/playerModel';
+import {
+  AVAILABLE_SKINS,
+  DEFAULT_CHARACTER_POSE,
+  getSkinOption,
+  normalizeSkinId,
+} from './game/playerModel';
 import {
   DEFAULT_GAME_SETTINGS,
   DEFAULT_KEY_BINDINGS,
@@ -28,6 +35,7 @@ import {
 
 const KEYBIND_STORAGE_KEY = 'childwars_keybinds_v1';
 const PLAYER_NAME_STORAGE_KEY = 'childwars_player_name_v1';
+const PLAYER_SKIN_STORAGE_KEY = 'childwars_player_skin_v1';
 
 const KEY_ACTION_ITEMS: { action: KeyAction; label: string; group: 'move' | 'actions' }[] = [
   { action: 'forward', label: 'Avancer', group: 'move' },
@@ -98,10 +106,26 @@ function loadSavedPlayerName(): string {
   }
 }
 
+function loadSavedPlayerSkin(): string {
+  try {
+    const raw = localStorage.getItem(PLAYER_SKIN_STORAGE_KEY);
+    return normalizeSkinId(raw);
+  } catch {
+    return normalizeSkinId(null);
+  }
+}
+
 function wrapDeg(deg: number): number {
   let d = ((deg + 180) % 360 + 360) % 360 - 180;
   if (d === -180 && deg > 0) d = 180;
   return Math.round(d);
+}
+
+function formatCountdown(totalSec: number): string {
+  const clamped = Math.max(0, Math.round(totalSec));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 export default function App() {
@@ -151,8 +175,10 @@ export default function App() {
       hostId: null,
       maxPlayers: 5,
       players: [],
+      match: createDefaultMatchState(),
       error: null,
     },
+    replayInfo: null,
     hitFeedback: null,
     killFeed: [],
   });
@@ -176,6 +202,7 @@ export default function App() {
   const [keyBindings, setKeyBindings] = useState<KeyBindings>(() => loadSavedKeyBindings());
   const [rebindingAction, setRebindingAction] = useState<KeyAction | null>(null);
   const [playerName, setPlayerName] = useState<string>(() => loadSavedPlayerName());
+  const [playerSkin, setPlayerSkin] = useState<string>(() => loadSavedPlayerSkin());
   const [roomCodeInput, setRoomCodeInput] = useState<string>(() => {
     try {
       return new URLSearchParams(window.location.search).get('room')?.toUpperCase() ?? '';
@@ -197,6 +224,8 @@ export default function App() {
   keyBindingsRef.current = keyBindings;
   const playerNameRef = useRef(playerName);
   playerNameRef.current = playerName;
+  const playerSkinRef = useRef(playerSkin);
+  playerSkinRef.current = playerSkin;
 
   const phaseRef = useRef<GamePhase>(phase);
   phaseRef.current = phase;
@@ -374,7 +403,7 @@ export default function App() {
   const characterPoseCode = useMemo(
     () =>
       JSON.stringify({
-        character: 'personage_oscar_et_diana_35',
+        character: playerSkin,
         pos: [
           Number(characterPose.posX.toFixed(2)),
           Number(characterPose.posY.toFixed(2)),
@@ -383,7 +412,7 @@ export default function App() {
         rotDeg: [characterPose.rotX, characterPose.rotY, characterPose.rotZ],
         scale: Number(characterPose.scale.toFixed(2)),
       }),
-    [characterPose],
+    [characterPose, playerSkin],
   );
 
   const copyCharacterPoseCode = useCallback(async () => {
@@ -486,6 +515,17 @@ export default function App() {
     }
   }, []);
 
+  const handlePlayerSkinChange = useCallback((skinId: string) => {
+    const normalized = normalizeSkinId(skinId);
+    setPlayerSkin(normalized);
+    engineRef.current?.setPlayerSkin(normalized);
+    try {
+      localStorage.setItem(PLAYER_SKIN_STORAGE_KEY, normalized);
+    } catch {
+      // Ignore
+    }
+  }, []);
+
   const copyRoomCode = useCallback(async () => {
     if (!hudState.multiplayer.roomCode) return;
     await copyTextWithFallback(hudState.multiplayer.roomCode);
@@ -531,11 +571,12 @@ export default function App() {
 
     engine.setKeyBindings(keyBindingsRef.current);
     engine.setPlayerName(playerNameRef.current);
+    engine.setPlayerSkin(playerSkinRef.current);
 
     try {
       const inviteCode = new URLSearchParams(window.location.search).get('room');
       if (inviteCode && inviteCode.trim().length > 0) {
-        engine.joinMultiplayerRoom(inviteCode, playerNameRef.current);
+        engine.joinMultiplayerRoom(inviteCode, playerNameRef.current, playerSkinRef.current);
       }
     } catch {
       // Ignore URL parse error
@@ -600,6 +641,22 @@ export default function App() {
       ? `Course [${keyBindings.sprint.label}]`
       : 'Debout';
 
+  const mpMatch = hudState.multiplayer.match;
+  const isRoundPlaying =
+    !hudState.multiplayer.roomCode || mpMatch.roundPhase === 'playing';
+  const isReplayPhase =
+    Boolean(hudState.multiplayer.roomCode) && mpMatch.roundPhase === 'replay';
+  const isScoreboardPhase =
+    Boolean(hudState.multiplayer.roomCode) &&
+    (mpMatch.roundPhase === 'scoreboard' || mpMatch.roundPhase === 'match_end');
+  const sortedMatchPlayers = useMemo(() => {
+    return [...hudState.multiplayer.players].sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (b.kills !== a.kills) return b.kills - a.kills;
+      return a.deaths - b.deaths;
+    });
+  }, [hudState.multiplayer.players]);
+
   return (
     <div
       className="relative w-screen h-screen overflow-hidden bg-[#0e1318] text-slate-100"
@@ -638,6 +695,67 @@ export default function App() {
               [{keyBindings.noclip.label}] {hudState.noclip ? 'Passe-murs ACTIF' : 'Collisions'}
             </span>
           </div>
+
+          {/* Top-center Multiplayer Match Timer & Score Bar */}
+          {hudState.multiplayer.roomCode && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 flex flex-col items-center gap-1.5">
+              <div className="px-3.5 py-1.5 rounded-lg bg-slate-950/85 border border-slate-700/75 shadow-lg flex items-center gap-3 text-xs font-mono">
+                <span className="text-[11px] uppercase tracking-wider text-amber-300 font-bold">
+                  Manche {mpMatch.roundNumber}
+                </span>
+                <span className="h-3.5 w-px bg-slate-700" />
+                <span
+                  className={`text-sm font-black tabular-nums tracking-wider ${
+                    hudState.multiplayer.players.length < 2
+                      ? 'text-slate-400'
+                      : mpMatch.remainingSec <= 10
+                        ? 'text-red-400 animate-pulse'
+                        : mpMatch.remainingSec <= 30
+                          ? 'text-amber-300'
+                          : 'text-white'
+                  }`}
+                >
+                  {formatCountdown(mpMatch.remainingSec)}
+                </span>
+                <span className="h-3.5 w-px bg-slate-700" />
+                <span className="text-[11px] text-slate-300">
+                  Premier à <strong className="text-emerald-300">{mpMatch.targetScore}</strong>
+                </span>
+              </div>
+
+              {hudState.multiplayer.players.length < 2 ? (
+                <div className="px-2.5 py-0.5 rounded bg-slate-950/75 border border-slate-800 text-[10px] text-slate-400">
+                  En attente d’un autre joueur pour lancer le chrono...
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-center gap-1.5">
+                  {sortedMatchPlayers.map((p) => {
+                    const isSelf = p.id === hudState.multiplayer.selfId;
+                    const skinOpt = getSkinOption(p.skin);
+                    return (
+                      <div
+                        key={p.id}
+                        className={`px-2.5 py-0.5 rounded border text-[11px] font-mono flex items-center gap-1.5 ${
+                          isSelf
+                            ? 'bg-emerald-950/80 border-emerald-500/60 text-emerald-100'
+                            : 'bg-slate-950/80 border-slate-700/70 text-slate-200'
+                        }`}
+                      >
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: skinOpt.accentHex }}
+                        />
+                        <span className="font-sans font-semibold max-w-20 truncate">{p.name}</span>
+                        <span className="font-black text-amber-300 tabular-nums">
+                          {p.score}/{mpMatch.targetScore}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Top-right multiplayer room badge & live killfeed */}
           {(hudState.multiplayer.roomCode || hudState.killFeed.length > 0) && (
@@ -1114,8 +1232,8 @@ export default function App() {
             />
           )}
 
-          {/* Elimination notice */}
-          {hudState.eliminated && (
+          {/* Elimination notice (only when not showing killer POV replay or scoreboard) */}
+          {hudState.eliminated && isRoundPlaying && (
             <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
               <div className="px-5 py-3 rounded-lg bg-red-950/90 border border-red-500/80 text-center space-y-1">
                 <div className="text-base font-bold text-red-200">
@@ -1126,7 +1244,293 @@ export default function App() {
             </div>
           )}
 
+          {/* Broadcast Action Replay / Killer-POV Overlay */}
+          <AnimatePresence>
+            {isReplayPhase && hudState.replayInfo && (
+              <motion.div
+                key="replay-hud"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.25 }}
+                className="absolute inset-0 pointer-events-none flex flex-col justify-between"
+              >
+                <div className="h-12 bg-gradient-to-b from-black/85 to-transparent" />
+                <motion.div
+                  initial={{ y: 24, opacity: 0 }}
+                  animate={{ y: 0, opacity: 1 }}
+                  exit={{ y: 16, opacity: 0 }}
+                  transition={{ type: 'spring', stiffness: 320, damping: 26 }}
+                  className="mx-auto mb-16 w-full max-w-xl px-4"
+                >
+                  <div className="rounded-xl bg-slate-950/90 border border-red-500/60 shadow-2xl p-3.5 space-y-2 backdrop-blur-md">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-ping" />
+                        <span className="text-[11px] font-mono font-black uppercase tracking-widest text-red-400">
+                          REPLAY · POV DE {hudState.replayInfo.killerName}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-600 text-[10px] font-semibold text-slate-200">
+                          {WEAPON_DISPLAY_NAMES[hudState.replayInfo.weaponKind] ??
+                            hudState.replayInfo.weaponKind}
+                        </span>
+                        {hudState.replayInfo.isHeadshot && (
+                          <span className="px-2 py-0.5 rounded bg-amber-500/25 border border-amber-400/70 text-[10px] font-black text-amber-300">
+                            TIR DANS LA TÊTE
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between text-xs text-slate-300">
+                      <span>
+                        Action décisive sur{' '}
+                        <strong className="text-red-300">{hudState.replayInfo.victimName}</strong>
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                        {Math.round(hudState.replayInfo.progress * 100)}%
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-red-500 via-amber-400 to-emerald-400 transition-all duration-75"
+                        style={{
+                          width: `${Math.min(100, Math.round(hudState.replayInfo.progress * 100))}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                </motion.div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          {/* Motion Design Round-End & Match-Win Scoreboard Overlay */}
+          <AnimatePresence>
+            {isScoreboardPhase && (
+              <motion.div
+                key={`scoreboard-${mpMatch.roundNumber}-${mpMatch.roundPhase}`}
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.28 }}
+                className="absolute inset-0 flex items-center justify-center p-4 pointer-events-none"
+                style={{ background: 'rgba(8, 12, 20, 0.72)', backdropFilter: 'blur(6px)' }}
+              >
+                <motion.div
+                  initial={{ opacity: 0, scale: 0.9, y: 26 }}
+                  animate={{ opacity: 1, scale: 1, y: 0 }}
+                  exit={{ opacity: 0, scale: 0.94, y: -16 }}
+                  transition={{ type: 'spring', stiffness: 280, damping: 24 }}
+                  className="w-full max-w-2xl rounded-2xl bg-slate-950/95 border border-slate-700/80 shadow-2xl overflow-hidden"
+                >
+                  {/* Animated Header Banner */}
+                  <div
+                    className={`px-6 py-4 border-b border-slate-800 ${
+                      mpMatch.roundPhase === 'match_end'
+                        ? 'bg-gradient-to-r from-amber-500/25 via-yellow-500/15 to-emerald-500/20'
+                        : mpMatch.lastRoundSummary?.reason === 'timeout'
+                          ? 'bg-gradient-to-r from-sky-500/20 via-slate-900 to-amber-500/15'
+                          : 'bg-gradient-to-r from-red-500/20 via-slate-900 to-amber-500/20'
+                    }`}
+                  >
+                    <motion.div
+                      initial={{ opacity: 0, y: -8 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{ delay: 0.08 }}
+                      className="flex items-center justify-between gap-2"
+                    >
+                      <span className="text-[11px] font-mono uppercase tracking-[0.22em] text-amber-300 font-bold">
+                        {mpMatch.roundPhase === 'match_end'
+                          ? 'FIN DE LA PARTIE · VICTOIRE EN 5'
+                          : `MANCHE ${mpMatch.roundNumber} TERMINÉE`}
+                      </span>
+                      <span className="px-2.5 py-0.5 rounded bg-slate-900/90 border border-slate-700 text-[11px] font-mono text-slate-300">
+                        Objectif : {mpMatch.targetScore} pts
+                      </span>
+                    </motion.div>
+
+                    <motion.h2
+                      initial={{ opacity: 0, x: -14 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      transition={{ type: 'spring', stiffness: 320, damping: 25, delay: 0.14 }}
+                      className="mt-1.5 text-2xl sm:text-3xl font-black tracking-tight text-white"
+                    >
+                      {mpMatch.roundPhase === 'match_end' &&
+                      mpMatch.lastRoundSummary?.matchWinnerName
+                        ? `${mpMatch.lastRoundSummary.matchWinnerName} remporte la partie !`
+                        : mpMatch.lastRoundSummary?.reason === 'timeout'
+                          ? 'Coup de sifflet — Temps écoulé !'
+                          : mpMatch.lastRoundSummary?.killerName
+                            ? mpMatch.lastRoundSummary.killerId ===
+                              mpMatch.lastRoundSummary.victimId
+                              ? `${mpMatch.lastRoundSummary.victimName} s’est fait exploser !`
+                              : `${mpMatch.lastRoundSummary.killerName} remporte la manche !`
+                            : 'Fin de manche'}
+                    </motion.h2>
+
+                    <motion.p
+                      initial={{ opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      transition={{ delay: 0.22 }}
+                      className="mt-1 text-xs text-slate-300 flex flex-wrap items-center gap-2"
+                    >
+                      {mpMatch.lastRoundSummary?.reason === 'timeout' ? (
+                        <span>
+                          Les 5 minutes sont écoulées sans élimination — aucun point attribué.
+                        </span>
+                      ) : mpMatch.lastRoundSummary?.killerName &&
+                        mpMatch.lastRoundSummary?.victimName ? (
+                        <>
+                          <span>
+                            {mpMatch.lastRoundSummary.killerId ===
+                            mpMatch.lastRoundSummary.victimId
+                              ? `${mpMatch.lastRoundSummary.victimName} n’a pas survécu.`
+                              : `${mpMatch.lastRoundSummary.killerName} a éliminé ${mpMatch.lastRoundSummary.victimName}`}
+                          </span>
+                          {mpMatch.lastRoundSummary.weaponKind && (
+                            <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-semibold text-amber-200">
+                              {WEAPON_DISPLAY_NAMES[mpMatch.lastRoundSummary.weaponKind] ??
+                                mpMatch.lastRoundSummary.weaponKind}
+                            </span>
+                          )}
+                          {mpMatch.lastRoundSummary.isHeadshot && (
+                            <span className="px-2 py-0.5 rounded bg-red-500/25 border border-red-400/70 text-[10px] font-bold text-red-200">
+                              TIR DANS LA TÊTE
+                            </span>
+                          )}
+                        </>
+                      ) : null}
+                    </motion.p>
+                  </div>
+
+                  {/* Staggered Ranked Scoreboard Rows */}
+                  <div className="p-5 space-y-2.5">
+                    {sortedMatchPlayers.map((p, index) => {
+                      const isSelf = p.id === hudState.multiplayer.selfId;
+                      const isWinner =
+                        mpMatch.lastRoundSummary?.matchWinnerId === p.id ||
+                        (mpMatch.lastRoundSummary?.reason === 'elimination' &&
+                          mpMatch.lastRoundSummary?.killerId === p.id &&
+                          mpMatch.lastRoundSummary?.killerId !==
+                            mpMatch.lastRoundSummary?.victimId);
+                      const skinOpt = getSkinOption(p.skin);
+
+                      return (
+                        <motion.div
+                          key={p.id}
+                          initial={{ opacity: 0, x: -24, scale: 0.96 }}
+                          animate={{ opacity: 1, x: 0, scale: 1 }}
+                          transition={{
+                            type: 'spring',
+                            stiffness: 300,
+                            damping: 24,
+                            delay: 0.12 + index * 0.07,
+                          }}
+                          className={`rounded-xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                            isWinner
+                              ? 'bg-amber-950/35 border-amber-400/75'
+                              : isSelf
+                                ? 'bg-emerald-950/35 border-emerald-500/60'
+                                : 'bg-slate-900/90 border-slate-800'
+                          }`}
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <span
+                              className={`w-7 h-7 rounded-lg flex items-center justify-center font-mono font-black text-xs shrink-0 ${
+                                index === 0
+                                  ? 'bg-amber-400 text-slate-950'
+                                  : 'bg-slate-800 text-slate-300'
+                              }`}
+                            >
+                              #{index + 1}
+                            </span>
+                            <span
+                              className="w-3 h-3 rounded-full shrink-0 border border-white/40"
+                              style={{ backgroundColor: skinOpt.accentHex }}
+                            />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span className="font-bold text-sm text-white truncate">
+                                  {p.name}
+                                </span>
+                                {isSelf && (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-[10px] font-semibold text-emerald-300">
+                                    Vous
+                                  </span>
+                                )}
+                                {isWinner && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/25 border border-amber-400/60 text-[10px] font-bold text-amber-200">
+                                    {mpMatch.roundPhase === 'match_end' ? 'CHAMPION' : '+1 PT'}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] font-mono text-slate-400 flex items-center gap-2.5 mt-0.5">
+                                <span>{p.kills} Élim.</span>
+                                <span>{p.headshots} Tête</span>
+                                <span>{p.deaths} Morts</span>
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Animated 5-pip Score Bar */}
+                          <div className="flex items-center gap-3 shrink-0">
+                            <div className="flex items-center gap-1.5">
+                              {Array.from({ length: mpMatch.targetScore }).map((_, pipIdx) => {
+                                const filled = pipIdx < p.score;
+                                return (
+                                  <motion.div
+                                    key={pipIdx}
+                                    initial={filled ? { scale: 0.4, opacity: 0.4 } : false}
+                                    animate={{ scale: 1, opacity: 1 }}
+                                    transition={{
+                                      type: 'spring',
+                                      stiffness: 420,
+                                      damping: 18,
+                                      delay: 0.2 + pipIdx * 0.05,
+                                    }}
+                                    className={`w-5 h-3 rounded-sm border ${
+                                      filled
+                                        ? 'bg-gradient-to-t from-amber-500 to-yellow-300 border-amber-200 shadow-sm shadow-amber-400/40'
+                                        : 'bg-slate-800/90 border-slate-700'
+                                    }`}
+                                  />
+                                );
+                              })}
+                            </div>
+                            <span className="min-w-10 text-right font-mono font-black text-base text-amber-300 tabular-nums">
+                              {p.score}/{mpMatch.targetScore}
+                            </span>
+                          </div>
+                        </motion.div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Animated Footer Transition Hint */}
+                  <motion.div
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    transition={{ delay: 0.35 }}
+                    className="px-6 py-3 bg-slate-900/90 border-t border-slate-800 flex items-center justify-between text-xs text-slate-300"
+                  >
+                    <span>
+                      {mpMatch.roundPhase === 'match_end'
+                        ? 'Remise à zéro des scores (0/5) — Nouvelle partie imminente...'
+                        : `Replacement autour de la table pour la manche ${mpMatch.roundNumber + 1}...`}
+                    </span>
+                    <span className="font-mono text-amber-300 font-semibold animate-pulse">
+                      Coup de sifflet imminent
+                    </span>
+                  </motion.div>
+                </motion.div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
           {/* Crosshair + headshot/body hitmarker */}
+          {isRoundPlaying && (
           <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 opacity-90">
             <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">
               <circle cx="13" cy="13" r="1.5" fill="#f8fafc" />
@@ -1176,6 +1580,7 @@ export default function App() {
               )}
             </svg>
           </div>
+          )}
 
           {hudState.hitFeedback && (
             <div
@@ -1663,7 +2068,10 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() =>
-                        engineRef.current?.createMultiplayerRoom(playerName || 'Joueur')
+                        engineRef.current?.createMultiplayerRoom(
+                          playerName || 'Joueur',
+                          playerSkin,
+                        )
                       }
                       disabled={hudState.multiplayer.connecting}
                       className="px-4 py-1.5 rounded bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-bold text-sm cursor-pointer transition-colors"
@@ -1673,6 +2081,53 @@ export default function App() {
                         : 'Créer un salon (max 5)'}
                     </button>
                   )}
+                </div>
+
+                {/* 2-skin selector */}
+                <div className="space-y-1.5 border-b border-slate-800 pb-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] uppercase tracking-wider font-semibold text-emerald-300">
+                      Choix du skin
+                    </span>
+                    <span className="text-[11px] text-slate-400">
+                      Visible par les autres joueurs
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    {AVAILABLE_SKINS.slice(0, 2).map((skinOpt, idx) => {
+                      const active = playerSkin === skinOpt.id;
+                      return (
+                        <button
+                          key={skinOpt.id}
+                          type="button"
+                          onClick={() => handlePlayerSkinChange(skinOpt.id)}
+                          className={`flex items-center gap-2.5 px-3 py-2 rounded border text-left cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-emerald-950/55 border-emerald-400 text-slate-100'
+                              : 'bg-slate-900/90 border-slate-700 hover:bg-slate-800 text-slate-300'
+                          }`}
+                        >
+                          <span
+                            className="w-4 h-4 rounded shrink-0 border border-white/30"
+                            style={{ backgroundColor: skinOpt.accentHex }}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-semibold truncate">
+                              Skin {idx + 1} · {skinOpt.label}
+                            </div>
+                            <div className="text-[10px] text-slate-400 truncate">
+                              {skinOpt.subtitle}
+                            </div>
+                          </div>
+                          {active && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/25 border border-emerald-400/50 text-[10px] text-emerald-300 font-semibold shrink-0">
+                              Actif
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
                 {hudState.multiplayer.error && (
@@ -1705,6 +2160,7 @@ export default function App() {
                           engineRef.current?.joinMultiplayerRoom(
                             roomCodeInput,
                             playerName || 'Joueur',
+                            playerSkin,
                           )
                         }
                         disabled={hudState.multiplayer.connecting || !roomCodeInput.trim()}
@@ -1762,6 +2218,7 @@ export default function App() {
                         {hudState.multiplayer.players.map((p) => {
                           const isSelf = p.id === hudState.multiplayer.selfId;
                           const isHost = p.id === hudState.multiplayer.hostId;
+                          const skinOpt = getSkinOption(p.skin);
                           return (
                             <div
                               key={p.id}
@@ -1772,6 +2229,11 @@ export default function App() {
                               }`}
                             >
                               <div className="flex items-center gap-2">
+                                <span
+                                  className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/30"
+                                  style={{ backgroundColor: skinOpt.accentHex }}
+                                  title={skinOpt.label}
+                                />
                                 <span className="font-semibold">{p.name}</span>
                                 {isHost && (
                                   <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] text-amber-300 font-semibold">
@@ -1785,6 +2247,9 @@ export default function App() {
                                 )}
                               </div>
                               <div className="flex items-center gap-3 font-mono text-[11px]">
+                                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold">
+                                  {p.score}/{mpMatch.targetScore} pts
+                                </span>
                                 <span className="text-amber-300">{p.kills} K</span>
                                 <span className="text-red-300">{p.headshots} Tête</span>
                                 <span className="text-slate-400">{p.deaths} M</span>

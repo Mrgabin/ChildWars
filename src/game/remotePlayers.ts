@@ -1,11 +1,15 @@
 import * as THREE from 'three';
 import {
+  AVAILABLE_SKINS,
   createPlayerRigInstance,
   DEFAULT_CHARACTER_POSE,
+  DEFAULT_SKIN_ID,
   loadCharacterPrototype,
+  normalizeSkinId,
   type CharacterPrototype,
   type PlayerRigInstance,
 } from './playerModel';
+import type { ReplayActorPose } from './replay';
 import type { HeldPose, RemotePlayerSnapshot } from './types';
 
 export interface RemotePlayerHit {
@@ -19,6 +23,7 @@ export interface RemotePlayerHit {
 
 interface RemotePlayerEntry {
   snapshot: RemotePlayerSnapshot;
+  skinId: string;
   rig: PlayerRigInstance;
   renderX: number;
   renderY: number;
@@ -132,16 +137,21 @@ function lerpAngle(current: number, target: number, alpha: number): number {
 export class RemotePlayerManager {
   private scene: THREE.Scene;
   private isSoftwareGl: boolean;
-  private proto: CharacterPrototype | null = null;
+  private protos = new Map<string, CharacterPrototype>();
   private entries = new Map<string, RemotePlayerEntry>();
+  private replayRigs = new Map<string, { rig: PlayerRigInstance; skinId: string }>();
   private hitSparks: HitSpark[] = [];
   private sparkGeo = new THREE.SphereGeometry(0.032, 6, 6);
   private characterPose: HeldPose = { ...DEFAULT_CHARACTER_POSE };
 
-  private constructor(scene: THREE.Scene, isSoftwareGl: boolean, proto: CharacterPrototype) {
+  private constructor(
+    scene: THREE.Scene,
+    isSoftwareGl: boolean,
+    protos: Map<string, CharacterPrototype>,
+  ) {
     this.scene = scene;
     this.isSoftwareGl = isSoftwareGl;
-    this.proto = proto;
+    this.protos = protos;
   }
 
   public static async create(
@@ -149,13 +159,30 @@ export class RemotePlayerManager {
     maxAnisotropy: number,
     isSoftwareGl: boolean,
   ): Promise<RemotePlayerManager> {
-    const proto = await loadCharacterPrototype(maxAnisotropy);
-    return new RemotePlayerManager(scene, isSoftwareGl, proto);
+    const protos = new Map<string, CharacterPrototype>();
+    const loaded = await Promise.all(
+      AVAILABLE_SKINS.map((skin) => loadCharacterPrototype(maxAnisotropy, skin.id)),
+    );
+    for (const proto of loaded) {
+      protos.set(proto.skinId, proto);
+    }
+    return new RemotePlayerManager(scene, isSoftwareGl, protos);
   }
 
-  public createLocalRig(): PlayerRigInstance | null {
-    if (!this.proto) return null;
-    const rig = createPlayerRigInstance(this.proto, this.isSoftwareGl);
+  private getProto(skinId?: string | null): CharacterPrototype | null {
+    const normalized = normalizeSkinId(skinId);
+    return (
+      this.protos.get(normalized) ??
+      this.protos.get(DEFAULT_SKIN_ID) ??
+      this.protos.values().next().value ??
+      null
+    );
+  }
+
+  public createLocalRig(skinId?: string | null): PlayerRigInstance | null {
+    const proto = this.getProto(skinId);
+    if (!proto) return null;
+    const rig = createPlayerRigInstance(proto, this.isSoftwareGl);
     rig.setPose(this.characterPose);
     rig.root.visible = false;
     this.scene.add(rig.root);
@@ -165,6 +192,9 @@ export class RemotePlayerManager {
   public setCharacterPose(pose: HeldPose): void {
     this.characterPose = { ...pose };
     for (const entry of this.entries.values()) {
+      entry.rig.setPose(this.characterPose);
+    }
+    for (const entry of this.replayRigs.values()) {
       entry.rig.setPose(this.characterPose);
     }
   }
@@ -185,15 +215,30 @@ export class RemotePlayerManager {
   }
 
   public upsertPlayer(snapshot: RemotePlayerSnapshot): void {
-    if (!this.proto) return;
+    const desiredSkin = normalizeSkinId(snapshot.skin);
+    const proto = this.getProto(desiredSkin);
+    if (!proto) return;
+
     const existing = this.entries.get(snapshot.id);
     if (existing) {
-      existing.snapshot = { ...snapshot };
-      existing.rig.updateNameTag(snapshot.name, snapshot.pain, snapshot.maxPain);
+      existing.snapshot = { ...snapshot, skin: desiredSkin };
+      if (existing.skinId !== desiredSkin) {
+        existing.rig.dispose();
+        const nextRig = createPlayerRigInstance(proto, this.isSoftwareGl);
+        nextRig.setPose(this.characterPose);
+        nextRig.root.position.set(existing.renderX, existing.renderY, existing.renderZ);
+        nextRig.root.rotation.y = existing.renderYaw;
+        nextRig.updateNameTag(snapshot.name, snapshot.pain, snapshot.maxPain);
+        this.scene.add(nextRig.root);
+        existing.rig = nextRig;
+        existing.skinId = desiredSkin;
+      } else {
+        existing.rig.updateNameTag(snapshot.name, snapshot.pain, snapshot.maxPain);
+      }
       return;
     }
 
-    const rig = createPlayerRigInstance(this.proto, this.isSoftwareGl);
+    const rig = createPlayerRigInstance(proto, this.isSoftwareGl);
     rig.setPose(this.characterPose);
     rig.root.position.set(snapshot.x, snapshot.y, snapshot.z);
     rig.root.rotation.y = snapshot.yaw;
@@ -201,7 +246,8 @@ export class RemotePlayerManager {
     this.scene.add(rig.root);
 
     this.entries.set(snapshot.id, {
-      snapshot: { ...snapshot },
+      snapshot: { ...snapshot, skin: desiredSkin },
+      skinId: desiredSkin,
       rig,
       renderX: snapshot.x,
       renderY: snapshot.y,
@@ -218,7 +264,72 @@ export class RemotePlayerManager {
     this.entries.delete(playerId);
   }
 
+  public clearReplay(): void {
+    for (const r of this.replayRigs.values()) {
+      r.rig.dispose();
+    }
+    this.replayRigs.clear();
+    for (const entry of this.entries.values()) {
+      entry.rig.root.visible = true;
+    }
+  }
+
+  public driveReplayFrame(
+    actors: Map<string, ReplayActorPose>,
+    hiddenActorId: string,
+    dt: number,
+  ): void {
+    for (const entry of this.entries.values()) {
+      entry.rig.root.visible = false;
+    }
+
+    const activeIds = new Set<string>();
+    for (const [id, actor] of actors.entries()) {
+      if (id === hiddenActorId) continue;
+      activeIds.add(id);
+      const skinId = normalizeSkinId(actor.skin);
+      let existing = this.replayRigs.get(id);
+      if (!existing || existing.skinId !== skinId) {
+        existing?.rig.dispose();
+        const proto = this.getProto(skinId);
+        if (!proto) continue;
+        const rig = createPlayerRigInstance(proto, this.isSoftwareGl);
+        rig.setPose(this.characterPose);
+        this.scene.add(rig.root);
+        existing = { rig, skinId };
+        this.replayRigs.set(id, existing);
+      }
+
+      const { rig } = existing;
+      rig.root.visible = true;
+      rig.root.position.set(actor.x, actor.y, actor.z);
+      rig.root.rotation.y = actor.yaw;
+      rig.updateNameTag(actor.name, actor.pain, actor.maxPain);
+      rig.updateAnimation(
+        dt,
+        Math.hypot(actor.vx, actor.vz),
+        actor.crouching,
+        actor.sprinting,
+        actor.grounded,
+        actor.pitch,
+        actor.heldKind,
+        actor.aiming,
+        actor.eliminated,
+      );
+    }
+
+    for (const [id, entry] of this.replayRigs.entries()) {
+      if (!activeIds.has(id)) {
+        entry.rig.dispose();
+        this.replayRigs.delete(id);
+      }
+    }
+
+    this.updateSparks(dt);
+  }
+
   public clearAll(): void {
+    this.clearReplay();
     for (const entry of this.entries.values()) {
       entry.rig.dispose();
     }
@@ -284,6 +395,10 @@ export class RemotePlayerManager {
       );
     }
 
+    this.updateSparks(dt);
+  }
+
+  private updateSparks(dt: number): void {
     for (let i = this.hitSparks.length - 1; i >= 0; i--) {
       const sp = this.hitSparks[i];
       sp.age += dt;

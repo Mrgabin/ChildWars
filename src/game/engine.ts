@@ -12,10 +12,21 @@ import {
 } from './multiplayer';
 import { NerfDartSystem } from './nerfDarts';
 import { FirstPersonController, type StepEvent } from './physics';
-import { DEFAULT_CHARACTER_POSE, type PlayerRigInstance } from './playerModel';
+import {
+  DEFAULT_CHARACTER_POSE,
+  DEFAULT_SKIN_ID,
+  normalizeSkinId,
+  type PlayerRigInstance,
+} from './playerModel';
 import { RandomProp, RandomPropManager } from './props';
 import { RemotePlayerManager, type RemotePlayerHit } from './remotePlayers';
-import { scanRoomSpawnPools } from './spawn';
+import {
+  ReplayRecorder,
+  sampleReplayClip,
+  type ReplayActorPose,
+  type ReplayClip,
+} from './replay';
+import { computeTableSpawnSpot, scanRoomSpawnPools } from './spawn';
 import { WaterSplatSystem } from './splats';
 import { ToothpickSystem } from './toothpicks';
 import {
@@ -31,6 +42,8 @@ import {
   type KeyBindings,
   type KillFeedEntry,
   type MultiplayerRoomState,
+  type RemotePlayerSnapshot,
+  type ReplayHudInfo,
   type WeaponKind,
 } from './types';
 import { loadGameMap, type LoadedMap } from './world';
@@ -70,6 +83,10 @@ export class GameEngine {
   private killFeed: KillFeedEntry[] = [];
   private killFeedSeq = 0;
   private lastNetSyncTime = 0;
+  private replayRecorder = new ReplayRecorder();
+  private activeReplay: ReplayClip | null = null;
+  private replayInfo: ReplayHudInfo | null = null;
+  private wasInMultiplayerRoom = false;
 
   private controller = new FirstPersonController();
   private sound = new SoundEngine();
@@ -110,6 +127,7 @@ export class GameEngine {
   private previewOrbitDist = 2.85;
   private isOrbitingCharacter = false;
   private playerName = 'Joueur';
+  private playerSkin = DEFAULT_SKIN_ID;
   private settings: GameSettings = { ...DEFAULT_GAME_SETTINGS };
   private keyBindings: KeyBindings = { ...DEFAULT_KEY_BINDINGS };
   private loaded = false;
@@ -178,11 +196,28 @@ export class GameEngine {
       },
       onRosterSync: (players, selfId) => {
         this.remotePlayers?.syncRoster(players, selfId);
+        const inRoom = Boolean(this.multiplayer.state.roomCode && selfId);
+        if (!this.wasInMultiplayerRoom && inRoom) {
+          this.wasInMultiplayerRoom = true;
+          if (players.length >= 2 && this.multiplayer.state.match.roundPhase === 'playing') {
+            this.positionLocalPlayerAtTable(players, selfId);
+          }
+        } else if (!inRoom) {
+          this.wasInMultiplayerRoom = false;
+          this.activeReplay = null;
+          this.replayInfo = null;
+          this.replayRecorder.clear();
+          this.remotePlayers?.clearReplay();
+          this.setFirstPersonHandVisible(true);
+        }
       },
       onRemoteRemoved: (playerId) => {
         this.remotePlayers?.removePlayer(playerId);
       },
       onRemoteAction: (ev) => {
+        if (!this.activeReplay && this.mpState.match.roundPhase === 'playing') {
+          this.replayRecorder.recordAction(performance.now(), ev);
+        }
         this.handleRemoteAction(ev);
       },
       onPlayerHit: (ev) => {
@@ -190,6 +225,74 @@ export class GameEngine {
       },
       onPlayerRespawned: (playerId, pain) => {
         this.handleMultiplayerRespawned(playerId, pain);
+      },
+      onRoundStart: (players, selfId, match, playWhistle) => {
+        this.mpState = { ...this.mpState, players, match };
+        this.activeReplay = null;
+        this.replayInfo = null;
+        this.replayRecorder.clear();
+        this.remotePlayers?.clearReplay();
+        this.resetRoundArena();
+        this.positionLocalPlayerAtTable(players, selfId);
+        if (playWhistle) {
+          this.sound.unlock();
+          this.sound.playWhistle();
+        }
+        this.emitState(true);
+      },
+      onRoundEnded: (summary, players, match) => {
+        this.mpState = { ...this.mpState, players, match };
+        this.sound.unlock();
+        this.sound.playWhistle();
+        this.clearInputs();
+        this.sound.stopMovement();
+        this.calibratingGun = false;
+        this.calibratingCharacter = false;
+        if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
+
+        if (summary.reason === 'elimination' && summary.killerId && this.map) {
+          const finalActors = this.collectReplayActors();
+          this.replayRecorder.recordFrame(performance.now() + 45, finalActors);
+          const clip = this.replayRecorder.buildClip({
+            killerId: summary.killerId,
+            killerName: summary.killerName ?? 'Joueur',
+            victimName: summary.victimName ?? 'Joueur',
+            weaponKind: summary.weaponKind ?? 'weapon',
+            isHeadshot: summary.isHeadshot,
+            durationMs: summary.replayDurationMs,
+          });
+          if (clip) {
+            this.activeReplay = clip;
+            this.setFirstPersonHandVisible(false);
+            this.replayInfo = {
+              killerId: clip.killerId,
+              killerName: clip.killerName,
+              victimName: clip.victimName,
+              weaponKind: clip.weaponKind,
+              isHeadshot: clip.isHeadshot,
+              progress: 0,
+            };
+          }
+        }
+        this.emitState(true);
+      },
+      onRoundScoreboard: (match, players) => {
+        this.mpState = { ...this.mpState, players, match };
+        this.activeReplay = null;
+        this.replayInfo = null;
+        this.remotePlayers?.clearReplay();
+        this.setFirstPersonHandVisible(true);
+        this.emitState(true);
+      },
+      onMatchTimer: (remainingSec) => {
+        this.mpState = {
+          ...this.mpState,
+          match: {
+            ...this.mpState.match,
+            remainingSec,
+          },
+        };
+        this.emitState(true);
       },
     });
     this.mpState = { ...this.multiplayer.state };
@@ -350,7 +453,7 @@ export class GameEngine {
       this.remotePlayers = remoteMgr;
       this.remotePlayers.setCharacterPose(this.characterPose);
       this.remotePlayers.syncRoster(this.mpState.players, this.mpState.selfId);
-      this.localPreviewRig = remoteMgr.createLocalRig();
+      this.localPreviewRig = remoteMgr.createLocalRig(this.playerSkin);
 
       if (!this.isSoftwareGl) {
         this.renderer.shadowMap.needsUpdate = true;
@@ -512,6 +615,7 @@ export class GameEngine {
       y: this.controller.y,
       z: this.controller.z,
       multiplayer: this.mpState,
+      replayInfo: this.replayInfo ? { ...this.replayInfo } : null,
       hitFeedback: this.hitFeedback,
       killFeed: [...this.killFeed],
     });
@@ -542,16 +646,187 @@ export class GameEngine {
     this.multiplayer.setPlayerName(name);
   }
 
-  public createMultiplayerRoom(name: string): void {
-    this.multiplayer.createRoom(name);
+  public setPlayerSkin(skinId: string): void {
+    const normalized = normalizeSkinId(skinId);
+    if (normalized === this.playerSkin) return;
+    this.playerSkin = normalized;
+    this.multiplayer.setPlayerSkin(normalized);
+    if (this.remotePlayers) {
+      this.localPreviewRig?.dispose();
+      this.localPreviewRig = this.remotePlayers.createLocalRig(normalized);
+      this.localPreviewRig?.setPose(this.characterPose);
+    }
   }
 
-  public joinMultiplayerRoom(code: string, name: string): void {
-    this.multiplayer.joinRoom(code, name);
+  public createMultiplayerRoom(name: string, skin?: string): void {
+    if (skin !== undefined) {
+      this.playerSkin = normalizeSkinId(skin);
+    }
+    this.multiplayer.createRoom(name, this.playerSkin);
+  }
+
+  public joinMultiplayerRoom(code: string, name: string, skin?: string): void {
+    if (skin !== undefined) {
+      this.playerSkin = normalizeSkinId(skin);
+    }
+    this.multiplayer.joinRoom(code, name, this.playerSkin);
   }
 
   public leaveMultiplayerRoom(): void {
     this.multiplayer.leaveRoom();
+  }
+
+  private setFirstPersonHandVisible(visible: boolean): void {
+    for (const child of this.camera.children) {
+      child.visible = visible;
+    }
+  }
+
+  private getHeldKindForNet(): string | null {
+    return (
+      this.getHeldCalibratableKind() ??
+      (this.activeSlot === 2 && this.slot2Item?.kind === 'prop' ? 'prop' : null)
+    );
+  }
+
+  private collectReplayActors(): ReplayActorPose[] {
+    const actors: ReplayActorPose[] = [];
+    if (this.mpState.selfId) {
+      actors.push({
+        id: this.mpState.selfId,
+        name: this.playerName,
+        skin: this.playerSkin,
+        x: this.controller.x,
+        y: this.controller.y,
+        z: this.controller.z,
+        vx: this.controller.vx,
+        vy: this.controller.vy,
+        vz: this.controller.vz,
+        yaw: this.yaw,
+        pitch: this.pitch,
+        crouching: this.controller.crouching,
+        sprinting: this.controller.sprinting,
+        grounded: this.controller.grounded,
+        heldKind: this.getHeldKindForNet(),
+        aiming: Boolean(this.getHeldWeapon()?.aiming),
+        pain: this.playerPain,
+        maxPain: GameEngine.PLAYER_MAX_PAIN,
+        eliminated: this.eliminatedTimer > 0,
+      });
+    }
+    if (this.remotePlayers) {
+      for (const rp of this.remotePlayers.getRemoteSnapshots()) {
+        actors.push({
+          id: rp.id,
+          name: rp.name,
+          skin: rp.skin,
+          x: rp.x,
+          y: rp.y,
+          z: rp.z,
+          vx: rp.vx,
+          vy: rp.vy,
+          vz: rp.vz,
+          yaw: rp.yaw,
+          pitch: rp.pitch,
+          crouching: rp.crouching,
+          sprinting: rp.sprinting,
+          grounded: rp.grounded,
+          heldKind: rp.heldKind,
+          aiming: rp.aiming,
+          pain: rp.pain,
+          maxPain: rp.maxPain,
+          eliminated: rp.eliminated,
+        });
+      }
+    }
+    return actors;
+  }
+
+  private recordLocalReplayAction(
+    action: string,
+    origin: THREE.Vector3,
+    dir: THREE.Vector3,
+  ): void {
+    if (
+      !this.mpState.roomCode ||
+      !this.mpState.selfId ||
+      this.mpState.match.roundPhase !== 'playing' ||
+      this.activeReplay
+    ) {
+      return;
+    }
+    this.replayRecorder.recordAction(performance.now(), {
+      playerId: this.mpState.selfId,
+      action,
+      origin: [origin.x, origin.y, origin.z],
+      dir: [dir.x, dir.y, dir.z],
+    });
+  }
+
+  private positionLocalPlayerAtTable(
+    players: RemotePlayerSnapshot[],
+    selfId: string | null,
+  ): void {
+    if (!this.map) return;
+    const count = Math.max(1, players.length);
+    const self = selfId ? players.find((p) => p.id === selfId) : null;
+    const slot = self?.spawnSlot ?? 0;
+    const spot = computeTableSpawnSpot(this.map, slot, count);
+    this.controller.reset();
+    this.controller.x = spot.x;
+    this.controller.y = spot.y;
+    this.controller.z = spot.z;
+    this.yaw = spot.yaw;
+    this.pitch = -0.04;
+    this.currentEyeHeight = this.controller.getTargetEyeHeight();
+  }
+
+  private resetRoundArena(): void {
+    this.calibratingGun = false;
+    this.calibratingCharacter = false;
+    this.isOrbitingCharacter = false;
+    if (this.localPreviewRig) {
+      this.localPreviewRig.root.visible = false;
+    }
+    this.playerPain = 0;
+    this.damageFlash = 0;
+    this.cameraShake = 0;
+    this.eliminatedTimer = 0;
+    this.hitFeedback = null;
+    this.splats.clear(this.randomProps);
+    this.toothpicks?.clear();
+    this.nerfDarts?.clear();
+    if (this.map) {
+      const pools = scanRoomSpawnPools(this.map);
+      const avoidSpots: THREE.Vector3[] = [this.map.spawnPoint.clone()];
+      for (const w of this.weapons) {
+        w.randomizeSpawn(pools, this.map, avoidSpots);
+        w.resetToGround(this.scene);
+      }
+      for (let i = 0; i < this.bombs.length; i++) {
+        this.bombs[i].randomizeSpawn(pools, this.map, avoidSpots, i < 2);
+        this.bombs[i].resetToGround(this.scene);
+      }
+      if (this.dart) {
+        this.dart.randomizeSpawn(pools, this.map, avoidSpots);
+        this.dart.resetToGround(this.scene);
+      }
+      this.randomProps?.resetAll(this.scene, this.map, pools, avoidSpots);
+    } else {
+      for (const w of this.weapons) {
+        w.resetToGround(this.scene);
+      }
+      for (const b of this.bombs) {
+        b.resetToGround(this.scene);
+      }
+      this.dart?.resetToGround(this.scene);
+      this.randomProps?.resetAll(this.scene);
+    }
+    this.slot2Item = null;
+    this.activeSlot = 1;
+    this.knife?.equip(this.camera);
+    this.setFirstPersonHandVisible(true);
+    this.sound.stopMovement();
   }
 
   private handleRemoteAction(ev: MultiplayerActionEvent): void {
@@ -1012,7 +1287,9 @@ export class GameEngine {
       e.preventDefault();
     }
 
-    if (this.eliminatedTimer > 0) return;
+    if (this.eliminatedTimer > 0 || (this.mpState.roomCode && this.mpState.match.roundPhase !== 'playing')) {
+      return;
+    }
 
     // Equipment slot switching: [1] Knife, [2] Picked-up weapon/item (or empty hands)
     if (this.matchesAction(e, 'slot1') && !e.repeat) {
@@ -1225,12 +1502,16 @@ export class GameEngine {
       this.suppressNextUnlockPause = false;
       this.pendingPointerLock = false;
     } else if (unlockedFromGame) {
+      const inMatchIntermission = Boolean(
+        this.mpState.roomCode && this.mpState.match.roundPhase !== 'playing',
+      );
       if (this.suppressNextUnlockPause) {
         this.suppressNextUnlockPause = false;
       } else if (
         this.phase === 'playing' &&
         !this.calibratingGun &&
         !this.calibratingCharacter &&
+        !inMatchIntermission &&
         this.loaded
       ) {
         this.callbacks.onRequestPause();
@@ -1285,6 +1566,7 @@ export class GameEngine {
         this.toothpicks?.spawnShot(muzzlePos, shotDir);
         this.sound.playWoodgunShoot();
       }
+      this.recordLocalReplayAction(weapon.kind, muzzlePos, shotDir);
       this.multiplayer.sendAction(
         weapon.kind,
         [muzzlePos.x, muzzlePos.y, muzzlePos.z],
@@ -1307,6 +1589,7 @@ export class GameEngine {
 
   private performPrimaryHandAction(): void {
     if (this.eliminatedTimer > 0) return;
+    if (this.mpState.roomCode && this.mpState.match.roundPhase !== 'playing') return;
 
     if (this.activeSlot === 1) {
       if (this.knife?.trySlash()) {
@@ -1341,6 +1624,7 @@ export class GameEngine {
             hitSomething = true;
           }
         }
+        this.recordLocalReplayAction('knife', origin, dir);
         this.multiplayer.sendAction(
           'knife',
           [origin.x, origin.y, origin.z],
@@ -1445,6 +1729,7 @@ export class GameEngine {
     }
 
     if (!fromRemote) {
+      this.recordLocalReplayAction('bomb_explode', origin, new THREE.Vector3(0, 1, 0));
       this.multiplayer.sendAction('bomb_explode', [origin.x, origin.y, origin.z], [0, 1, 0]);
     }
 
@@ -1452,6 +1737,12 @@ export class GameEngine {
     this.toothpicks?.spawnExplosionBurst(origin, 54, fromRemote);
     this.enforceImpactLimit();
     this.sound.playBombExplosion();
+
+    // During replay or intermission, only show visuals/audio without real damage or knockback
+    if (this.activeReplay || (this.mpState.roomCode && this.mpState.match.roundPhase !== 'playing')) {
+      this.emitState(true);
+      return;
+    }
 
     // Blast impulse on nearby loose props, ground weapons & other grenades
     const blastRadius = 6.8;
@@ -1591,6 +1882,7 @@ export class GameEngine {
 
   private onCanvasMouseDown = (e: MouseEvent): void => {
     if (this.phase !== 'playing') return;
+    if (this.mpState.roomCode && this.mpState.match.roundPhase !== 'playing') return;
     this.sound.unlock();
 
     if (e.button === 2) {
@@ -1635,6 +1927,7 @@ export class GameEngine {
 
   private onPointerMove = (e: PointerEvent): void => {
     if (this.phase !== 'playing') return;
+    if (this.mpState.roomCode && this.mpState.match.roundPhase !== 'playing') return;
 
     if (this.calibratingCharacter) {
       if (this.isOrbitingCharacter) {
@@ -1812,6 +2105,48 @@ export class GameEngine {
       this.damageFlash = Math.max(0, this.damageFlash - dt * 2.2);
     }
 
+    if (
+      this.phase === 'playing' &&
+      this.mpState.roomCode &&
+      this.mpState.match.roundPhase !== 'playing'
+    ) {
+      this.sound.stopMovement();
+      this.setFirstPersonHandVisible(false);
+      if (this.localPreviewRig) {
+        this.localPreviewRig.root.visible = false;
+      }
+
+      if (this.mpState.match.roundPhase === 'replay' && this.activeReplay) {
+        const sample = sampleReplayClip(this.activeReplay, performance.now());
+        if (sample.killerPose) {
+          const kp = sample.killerPose;
+          const eyeH = kp.crouching
+            ? FirstPersonController.CROUCH_EYE_HEIGHT
+            : FirstPersonController.STAND_EYE_HEIGHT;
+          this.camera.position.set(kp.x, kp.y + eyeH, kp.z);
+          this.camera.rotation.set(kp.pitch, kp.yaw, 0, 'YXZ');
+          this.remotePlayers?.driveReplayFrame(sample.actors, this.activeReplay.killerId, dt);
+          for (const act of sample.dueActions) {
+            this.handleRemoteAction(act);
+          }
+          if (this.replayInfo) {
+            this.replayInfo = {
+              ...this.replayInfo,
+              progress: sample.progress,
+            };
+          }
+        }
+      } else {
+        this.remotePlayers?.update(dt);
+      }
+
+      this.splats.update(dt, this.map, this.randomProps, this.bombs, null, () => {});
+      this.toothpicks?.update(dt, this.map, this.randomProps, this.bombs, null, () => {});
+      this.nerfDarts?.update(dt, this.map, this.randomProps, this.bombs, null, () => {});
+      this.emitState(false);
+      return;
+    }
+
     if (this.phase === 'paused') {
       this.sound.stopMovement();
       this.stepEvents.length = 0;
@@ -1896,6 +2231,7 @@ export class GameEngine {
             this.getHeldCalibratableKind() ??
             (this.activeSlot === 2 && this.slot2Item?.kind === 'prop' ? 'prop' : null);
           this.multiplayer.sendLocalState({
+            skin: this.playerSkin,
             x: this.controller.x,
             y: this.controller.y,
             z: this.controller.z,
@@ -2188,13 +2524,15 @@ export class GameEngine {
     this.enforceImpactLimit();
 
     if (this.mpState.roomCode) {
+      if (this.mpState.match.roundPhase === 'playing' && this.mpState.selfId) {
+        this.replayRecorder.recordFrame(performance.now(), this.collectReplayActors());
+      }
       const nowNet = performance.now();
       if (nowNet - this.lastNetSyncTime >= 40) {
         this.lastNetSyncTime = nowNet;
-        const heldKind =
-          this.getHeldCalibratableKind() ??
-          (this.activeSlot === 2 && this.slot2Item?.kind === 'prop' ? 'prop' : null);
+        const heldKind = this.getHeldKindForNet();
         this.multiplayer.sendLocalState({
+          skin: this.playerSkin,
           x: this.controller.x,
           y: this.controller.y,
           z: this.controller.z,

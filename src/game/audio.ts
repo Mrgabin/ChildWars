@@ -21,6 +21,8 @@ import nerfShoot2Url from './song/nerf/Untitled Project (2).mp4?url';
 import nerfShoot3Url from './song/nerf/Untitled Project (3).mp4?url';
 import nerfShoot4Url from './song/nerf/Untitled Project (4).mp4?url';
 import nerfShoot5Url from './song/nerf/Untitled Project (5).mp4?url';
+import bombExplosionUrl from './song/bomb/Explosion.mp4?url';
+import whistleblowUrl from './song/whistleblow.mp4?url';
 import recupeUrl from './song/recupe.mp4?url';
 
 const musicModules = import.meta.glob('./song/music/*.{mp4,mp3,wav,ogg,m4a,webm}', {
@@ -60,6 +62,8 @@ const ALL_SFX_URLS = [
   nerfShoot3Url,
   nerfShoot4Url,
   nerfShoot5Url,
+  bombExplosionUrl,
+  whistleblowUrl,
   dropUrl,
   recupeUrl,
 ];
@@ -531,57 +535,11 @@ export class SoundEngine {
   }
 
   public playBombExplosion(): void {
-    const ctx = this.ensureSfxContext();
-    if (!ctx || !this.noiseBuffer) return;
-    const vol = Math.max(0, Math.min(1, this.volumes.armes));
-    if (vol <= 0.001) return;
+    this.playDecodedOrFallback(bombExplosionUrl, this.volumes.armes);
+  }
 
-    const now = ctx.currentTime;
-
-    // Heavy sub-bass punch
-    const sub = ctx.createOscillator();
-    const subGain = ctx.createGain();
-    sub.type = 'sine';
-    sub.frequency.setValueAtTime(145, now);
-    sub.frequency.exponentialRampToValueAtTime(24, now + 0.72);
-    subGain.gain.setValueAtTime(0.82 * vol, now);
-    subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.85);
-    sub.connect(subGain);
-    subGain.connect(ctx.destination);
-    sub.start(now);
-    sub.stop(now + 0.88);
-
-    // Mid impact crack
-    const crack = ctx.createOscillator();
-    const crackGain = ctx.createGain();
-    crack.type = 'sawtooth';
-    crack.frequency.setValueAtTime(260, now);
-    crack.frequency.exponentialRampToValueAtTime(48, now + 0.22);
-    crackGain.gain.setValueAtTime(0.42 * vol, now);
-    crackGain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
-    crack.connect(crackGain);
-    crackGain.connect(ctx.destination);
-    crack.start(now);
-    crack.stop(now + 0.25);
-
-    // Wide filtered noise blast + rumble tail
-    const src = ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
-
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(3400, now);
-    filter.frequency.exponentialRampToValueAtTime(140, now + 1.45);
-
-    const noiseGain = ctx.createGain();
-    noiseGain.gain.setValueAtTime(0.78 * vol, now);
-    noiseGain.gain.exponentialRampToValueAtTime(0.001, now + 1.5);
-
-    src.connect(filter);
-    filter.connect(noiseGain);
-    noiseGain.connect(ctx.destination);
-    src.start(now);
-    src.stop(now + 1.55);
+  public playWhistle(): void {
+    this.playDecodedOrFallback(whistleblowUrl, Math.max(this.volumes.armes, this.volumes.objets));
   }
 
   public playNerfShoot(): void {

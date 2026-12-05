@@ -1,8 +1,99 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import characterUrl from './Objet/personnage/personage_oscar_et_diana_35.glb?url';
 import type { HeldPose } from './types';
+
+const characterGlob = import.meta.glob('./Objet/personnage/**/*.{glb,GLB}', {
+  eager: true,
+  query: '?url',
+  import: 'default',
+}) as Record<string, string>;
+
+export interface SkinOption {
+  id: string;
+  label: string;
+  subtitle: string;
+  accentHex: string;
+  modelUrl: string;
+}
+
+const KNOWN_SKIN_META: Record<
+  string,
+  { order: number; label: string; subtitle: string; accentHex: string }
+> = {
+  skinemc: {
+    order: 0,
+    label: 'Skin MC',
+    subtitle: 'Personnage Minecraft',
+    accentHex: '#22c55e',
+  },
+  allameenx_mii: {
+    order: 1,
+    label: 'Mii',
+    subtitle: 'Personnage Mii',
+    accentHex: '#38bdf8',
+  },
+};
+
+function buildAvailableSkins(): SkinOption[] {
+  const entries = Object.entries(characterGlob);
+  const palette = ['#22c55e', '#38bdf8', '#a855f7', '#f97316'];
+
+  const mapped = entries.map(([path, url], idx) => {
+    const baseName =
+      path
+        .split('/')
+        .pop()
+        ?.replace(/\.(glb|GLB)$/i, '') ?? `skin_${idx + 1}`;
+    const known = KNOWN_SKIN_META[baseName.toLowerCase()];
+    const pretty =
+      known?.label ??
+      baseName
+        .replace(/[_-]+/g, ' ')
+        .replace(/\b\w/g, (c) => c.toUpperCase());
+    return {
+      order: known?.order ?? 100 + idx,
+      option: {
+        id: baseName,
+        label: pretty,
+        subtitle: known?.subtitle ?? `Personnage #${idx + 1}`,
+        accentHex: known?.accentHex ?? palette[idx % palette.length],
+        modelUrl: url,
+      },
+    };
+  });
+
+  mapped.sort((a, b) => a.order - b.order || a.option.id.localeCompare(b.option.id));
+  if (mapped.length > 0) {
+    return mapped.map((m) => m.option);
+  }
+
+  return [
+    {
+      id: 'skinemc',
+      label: 'Skin MC',
+      subtitle: 'Personnage Minecraft',
+      accentHex: '#22c55e',
+      modelUrl: '',
+    },
+  ];
+}
+
+export const AVAILABLE_SKINS: SkinOption[] = buildAvailableSkins();
+export const DEFAULT_SKIN_ID = AVAILABLE_SKINS[0].id;
+
+export function normalizeSkinId(raw?: string | null): string {
+  if (typeof raw === 'string') {
+    const found = AVAILABLE_SKINS.find((s) => s.id === raw);
+    if (found) return found.id;
+  }
+  return DEFAULT_SKIN_ID;
+}
+
+export function getSkinOption(raw?: string | null): SkinOption {
+  const id = normalizeSkinId(raw);
+  return AVAILABLE_SKINS.find((s) => s.id === id) ?? AVAILABLE_SKINS[0];
+}
 
 export const DEFAULT_CHARACTER_POSE: HeldPose = {
   posX: 0,
@@ -11,13 +102,41 @@ export const DEFAULT_CHARACTER_POSE: HeldPose = {
   rotX: 0,
   rotY: 0,
   rotZ: 0,
-  scale: 1,
+  scale: 1.08,
+};
+
+export interface RigBoneLayout {
+  hipsPos: [number, number, number];
+  spinePos: [number, number, number];
+  headPos: [number, number, number];
+  leftLegPos: [number, number, number];
+  rightLegPos: [number, number, number];
+  leftArmPos: [number, number, number];
+  rightArmPos: [number, number, number];
+  headHitOffset: number;
+  headHitRadius: number;
+  bodyHitRadius: number;
+}
+
+const DEFAULT_BONE_LAYOUT: RigBoneLayout = {
+  hipsPos: [0, 0.64, 0],
+  spinePos: [0, 0.30, 0],
+  headPos: [0, 0.32, 0],
+  leftLegPos: [-0.10, -0.01, 0],
+  rightLegPos: [0.10, -0.01, 0],
+  leftArmPos: [-0.26, 0.21, 0],
+  rightArmPos: [0.26, 0.21, 0],
+  headHitOffset: 0.14,
+  headHitRadius: 0.23,
+  bodyHitRadius: 0.30,
 };
 
 export interface CharacterPrototype {
+  skinId: string;
   geometry: THREE.BufferGeometry;
-  material: THREE.Material;
+  material: THREE.Material | THREE.Material[];
   height: number;
+  layout: RigBoneLayout;
 }
 
 export interface PlayerRigInstance {
@@ -60,194 +179,504 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
-let cachedProtoPromise: Promise<CharacterPrototype> | null = null;
+// Map a GLB bone or node name to one of our 7 canonical rig bones:
+// 0: hips, 1: spine, 2: head, 3: leftLeg, 4: rightLeg, 5: leftArm, 6: rightArm
+function mapNameToRigBone(name: string): number {
+  if (/head|hat|faceline|hair|mask|nose|forehead/i.test(name)) return 2;
+  if (/left\s*leg|leg.*_l(?:_|\b)|ankle.*_l(?:_|\b)/i.test(name)) return 3;
+  if (/right\s*leg|leg.*_r(?:_|\b)|ankle.*_r(?:_|\b)/i.test(name)) return 4;
+  if (/left\s*arm|arm.*_l(?:_|\b)|wrist.*_l(?:_|\b)/i.test(name)) return 5;
+  if (/right\s*arm|arm.*_r(?:_|\b)|wrist.*_r(?:_|\b)/i.test(name)) return 6;
+  if (/spine_2|acce_spine_2|body/i.test(name)) return 1;
+  if (/waist|skirt|spine_1|skl_root/i.test(name)) return 0;
+  return -1;
+}
+
+function inferRigBoneFromAncestors(obj: THREE.Object3D): number {
+  let cur: THREE.Object3D | null = obj;
+  while (cur) {
+    const mapped = mapNameToRigBone(cur.name);
+    if (mapped >= 0) return mapped;
+    cur = cur.parent;
+  }
+  return -1;
+}
+
+function normalizeMaterial(srcMat: THREE.Material, maxAnisotropy: number): THREE.Material {
+  const cloned = srcMat.clone();
+  const std = cloned as THREE.MeshStandardMaterial;
+  if (std.map) {
+    std.map.anisotropy = Math.min(4, maxAnisotropy);
+    std.map.needsUpdate = true;
+  }
+  std.side = THREE.DoubleSide;
+  if (std.roughness === undefined || std.roughness === null) {
+    std.roughness = 0.68;
+  }
+  if (std.transparent) {
+    std.depthWrite = false;
+  }
+  std.needsUpdate = true;
+  return cloned;
+}
+
+const cachedProtoPromises = new Map<string, Promise<CharacterPrototype>>();
 
 export async function loadCharacterPrototype(
   maxAnisotropy: number,
+  skinId?: string,
 ): Promise<CharacterPrototype> {
-  if (cachedProtoPromise) return cachedProtoPromise;
+  const skin = getSkinOption(skinId);
+  const existingPromise = cachedProtoPromises.get(skin.id);
+  if (existingPromise) return existingPromise;
 
-  cachedProtoPromise = (async () => {
+  const promise = (async () => {
+    if (!skin.modelUrl) {
+      throw new Error(`Aucun modèle 3D trouvé pour le skin "${skin.label}".`);
+    }
+
     const loader = new GLTFLoader();
-    const gltf = await loader.loadAsync(characterUrl);
+    const gltf = await loader.loadAsync(skin.modelUrl);
     const raw = gltf.scene;
-
-    const geometries: THREE.BufferGeometry[] = [];
-    const partBones: number[] = [];
-    let chosenMaterial: THREE.Material | null = null;
-
-    const inferBoneFromAncestors = (obj: THREE.Object3D): number => {
-      let cur: THREE.Object3D | null = obj;
-      while (cur) {
-        const n = cur.name;
-        if (/head|hat/i.test(n)) return 2;
-        if (/left\s*leg/i.test(n)) return 3;
-        if (/right\s*leg/i.test(n)) return 4;
-        if (/left\s*arm/i.test(n)) return 5;
-        if (/right\s*arm/i.test(n)) return 6;
-        if (/body/i.test(n)) return 1;
-        cur = cur.parent;
-      }
-      return -1;
-    };
-
     raw.updateMatrixWorld(true);
+
+    // Update any embedded SkinnedMesh skeletons before sampling rest pose
     raw.traverse((child) => {
+      const sm = child as THREE.SkinnedMesh;
+      if (sm.isSkinnedMesh && sm.skeleton) {
+        sm.skeleton.update();
+      }
+    });
+
+    // Detect if model faces +Z (e.g. Mii models with Nose at +Z and Left Arm at +X)
+    let leftWorldXSum = 0;
+    let leftWorldXCount = 0;
+    let rightWorldXSum = 0;
+    let rightWorldXCount = 0;
+    let noseWorldZSum = 0;
+    let noseWorldZCount = 0;
+
+    const jointWorldPositions = new Map<number, THREE.Vector3>();
+    const _tmpPos = new THREE.Vector3();
+
+    raw.traverse((child) => {
+      const mapped = mapNameToRigBone(child.name);
+      if (mapped >= 0) {
+        child.getWorldPosition(_tmpPos);
+        if (mapped === 5 || mapped === 3) {
+          leftWorldXSum += _tmpPos.x;
+          leftWorldXCount++;
+        } else if (mapped === 6 || mapped === 4) {
+          rightWorldXSum += _tmpPos.x;
+          rightWorldXCount++;
+        }
+        if (/waist_36|spine_2_20|head_19|leg_1_l|leg_1_r|arm_1_l|arm_1_r/i.test(child.name)) {
+          jointWorldPositions.set(mapped, _tmpPos.clone());
+        }
+      }
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
-        const g = mesh.geometry.clone();
-        g.applyMatrix4(mesh.matrixWorld);
-        if (!g.attributes.normal) {
-          g.computeVertexNormals();
-        }
-        const assignedBone = inferBoneFromAncestors(mesh);
-        const count = g.attributes.position.count;
-        for (let i = 0; i < count; i++) {
-          partBones.push(assignedBone);
-        }
-        geometries.push(g);
-
-        if (!chosenMaterial) {
-          const srcMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
-          if (srcMat) {
-            const cloned = srcMat.clone();
-            const std = cloned as THREE.MeshStandardMaterial;
-            if (std.map) {
-              std.map.anisotropy = Math.min(4, maxAnisotropy);
-              std.map.needsUpdate = true;
-            }
-            std.side = THREE.DoubleSide;
-            std.roughness = std.roughness ?? 0.68;
-            std.needsUpdate = true;
-            chosenMaterial = cloned;
+        const ancestorNames = `${mesh.name} ${mesh.parent?.name ?? ''} ${mesh.parent?.parent?.name ?? ''}`;
+        if (/nose/i.test(ancestorNames)) {
+          mesh.geometry.computeBoundingBox();
+          if (mesh.geometry.boundingBox) {
+            mesh.geometry.boundingBox.getCenter(_tmpPos).applyMatrix4(mesh.matrixWorld);
+            noseWorldZSum += _tmpPos.z;
+            noseWorldZCount++;
           }
         }
       }
     });
 
-    if (geometries.length === 0) {
-      throw new Error('Aucun maillage trouvé dans le modèle du personnage.');
+    const avgLeftX = leftWorldXCount > 0 ? leftWorldXSum / leftWorldXCount : 0;
+    const avgRightX = rightWorldXCount > 0 ? rightWorldXSum / rightWorldXCount : 0;
+    const avgNoseZ = noseWorldZCount > 0 ? noseWorldZSum / noseWorldZCount : 0;
+    const facesPlusZ =
+      avgLeftX > 0.04 || avgRightX < -0.04 || avgNoseZ > 0.08;
+
+    interface CollectedPart {
+      geo: THREE.BufferGeometry;
+      material: THREE.Material;
+      isOverlay: boolean;
+      hasExplicitJointWeights: boolean;
+      vertexWeights: Float32Array; // 7 floats per vertex
     }
 
-    const merged =
-      geometries.length === 1 ? geometries[0] : mergeGeometries(geometries, false);
-    if (!merged) {
-      throw new Error('Impossible de fusionner le maillage du personnage.');
-    }
-    if (geometries.length > 1) {
-      for (const g of geometries) g.dispose();
+    const parts: CollectedPart[] = [];
+    const sourceMaterialCache = new Map<THREE.Material, THREE.Material>();
+    const getClonedMaterial = (srcMat: THREE.Material): THREE.Material => {
+      let cached = sourceMaterialCache.get(srcMat);
+      if (!cached) {
+        cached = normalizeMaterial(srcMat, maxAnisotropy);
+        sourceMaterialCache.set(srcMat, cached);
+      }
+      return cached;
+    };
+
+    const _v = new THREE.Vector3();
+    const _n = new THREE.Vector3();
+    const _normalMat = new THREE.Matrix3();
+
+    raw.traverse((child) => {
+      if (!(child as THREE.Mesh).isMesh) return;
+      const mesh = child as THREE.Mesh;
+      const isSkinned = Boolean((mesh as THREE.SkinnedMesh).isSkinnedMesh);
+      const skinnedMesh = mesh as THREE.SkinnedMesh;
+
+      const srcMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+      if (!srcMat) return;
+      const clonedMat = getClonedMaterial(srcMat);
+
+      const isOverlay =
+        Boolean((clonedMat as THREE.MeshStandardMaterial).transparent) &&
+        /mask|noseline/i.test(`${mesh.name} ${mesh.parent?.name ?? ''} ${srcMat.name}`);
+
+      // Extract rest-pose world positions and normals into a clean non-indexed geometry
+      const cloned = mesh.geometry.clone();
+      const posAttr = cloned.attributes.position;
+      const vertCount = posAttr.count;
+
+      // Capture 7-bone weights per vertex BEFORE converting to non-indexed
+      const rawWeights7 = new Float32Array(vertCount * 7);
+      let hasExplicitJointWeights = false;
+
+      if (
+        isSkinned &&
+        skinnedMesh.skeleton &&
+        cloned.attributes.skinIndex &&
+        cloned.attributes.skinWeight
+      ) {
+        hasExplicitJointWeights = true;
+        const si = cloned.attributes.skinIndex;
+        const sw = cloned.attributes.skinWeight;
+        const glbBoneToRig = skinnedMesh.skeleton.bones.map((b) => mapNameToRigBone(b.name));
+
+        for (let i = 0; i < vertCount; i++) {
+          const base = i * 7;
+          for (let k = 0; k < 4; k++) {
+            const w = sw.getComponent(i, k);
+            if (w <= 1e-5) continue;
+            const jIdx = si.getComponent(i, k);
+            const rigBone = glbBoneToRig[jIdx] ?? -1;
+            if (rigBone >= 0) {
+              rawWeights7[base + rigBone] += w;
+            }
+          }
+        }
+      } else {
+        const assignedBone = inferRigBoneFromAncestors(mesh);
+        if (assignedBone >= 0) {
+          hasExplicitJointWeights = true;
+          for (let i = 0; i < vertCount; i++) {
+            rawWeights7[i * 7 + assignedBone] = 1;
+          }
+        }
+      }
+
+      // Bake posed vertex positions into scene world space
+      const worldPositions = new Float32Array(vertCount * 3);
+      for (let i = 0; i < vertCount; i++) {
+        if (isSkinned) {
+          skinnedMesh.getVertexPosition(i, _v);
+        } else {
+          _v.fromBufferAttribute(posAttr, i);
+        }
+        _v.applyMatrix4(mesh.matrixWorld);
+        worldPositions[i * 3] = _v.x;
+        worldPositions[i * 3 + 1] = _v.y;
+        worldPositions[i * 3 + 2] = _v.z;
+      }
+      cloned.setAttribute('position', new THREE.BufferAttribute(worldPositions, 3));
+
+      if (cloned.attributes.normal) {
+        const normAttr = cloned.attributes.normal;
+        const worldNormals = new Float32Array(vertCount * 3);
+        _normalMat.getNormalMatrix(mesh.matrixWorld);
+        for (let i = 0; i < vertCount; i++) {
+          _n.fromBufferAttribute(normAttr, i).applyMatrix3(_normalMat).normalize();
+          worldNormals[i * 3] = _n.x;
+          worldNormals[i * 3 + 1] = _n.y;
+          worldNormals[i * 3 + 2] = _n.z;
+        }
+        cloned.setAttribute('normal', new THREE.BufferAttribute(worldNormals, 3));
+      } else {
+        cloned.computeVertexNormals();
+      }
+
+      if (!cloned.attributes.uv) {
+        cloned.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(vertCount * 2), 2));
+      }
+
+      // Temporarily store the 7 weights across two vec4 attributes so .toNonIndexed() expands them cleanly
+      const w03 = new Float32Array(vertCount * 4);
+      const w46 = new Float32Array(vertCount * 4);
+      for (let i = 0; i < vertCount; i++) {
+        const b = i * 7;
+        w03[i * 4] = rawWeights7[b];
+        w03[i * 4 + 1] = rawWeights7[b + 1];
+        w03[i * 4 + 2] = rawWeights7[b + 2];
+        w03[i * 4 + 3] = rawWeights7[b + 3];
+        w46[i * 4] = rawWeights7[b + 4];
+        w46[i * 4 + 1] = rawWeights7[b + 5];
+        w46[i * 4 + 2] = rawWeights7[b + 6];
+        w46[i * 4 + 3] = 0;
+      }
+      cloned.setAttribute('_w03', new THREE.BufferAttribute(w03, 4));
+      cloned.setAttribute('_w46', new THREE.BufferAttribute(w46, 4));
+
+      // Strip extraneous attributes that may differ between meshes
+      for (const key of Object.keys(cloned.attributes)) {
+        if (
+          key !== 'position' &&
+          key !== 'normal' &&
+          key !== 'uv' &&
+          key !== '_w03' &&
+          key !== '_w46'
+        ) {
+          cloned.deleteAttribute(key);
+        }
+      }
+
+      const nonIndexed = cloned.index ? cloned.toNonIndexed() : cloned;
+      if (nonIndexed !== cloned) cloned.dispose();
+
+      const niCount = nonIndexed.attributes.position.count;
+      const niW03 = nonIndexed.attributes._w03;
+      const niW46 = nonIndexed.attributes._w46;
+      const expandedWeights = new Float32Array(niCount * 7);
+      for (let i = 0; i < niCount; i++) {
+        const b = i * 7;
+        expandedWeights[b] = niW03.getX(i);
+        expandedWeights[b + 1] = niW03.getY(i);
+        expandedWeights[b + 2] = niW03.getZ(i);
+        expandedWeights[b + 3] = niW03.getW(i);
+        expandedWeights[b + 4] = niW46.getX(i);
+        expandedWeights[b + 5] = niW46.getY(i);
+        expandedWeights[b + 6] = niW46.getZ(i);
+      }
+      nonIndexed.deleteAttribute('_w03');
+      nonIndexed.deleteAttribute('_w46');
+
+      parts.push({
+        geo: nonIndexed,
+        material: clonedMat,
+        isOverlay,
+        hasExplicitJointWeights,
+        vertexWeights: expandedWeights,
+      });
+    });
+
+    if (parts.length === 0) {
+      throw new Error(`Aucun maillage trouvé dans le modèle "${skin.label}".`);
     }
 
-    // Model is already Y-up and faces -Z; normalize scale to STAND_HEIGHT with feet at Y=0
-    merged.computeBoundingBox();
-    const box = merged.boundingBox!;
-    const size = box.getSize(new THREE.Vector3());
-    const center = box.getCenter(new THREE.Vector3());
-    const scale = STAND_HEIGHT / Math.max(0.001, size.y);
+    // Group opaque vs overlay parts in consistent order (opaque first, transparent overlays last)
+    parts.sort((a, b) => Number(a.isOverlay) - Number(b.isOverlay));
+
+    // Compute normalization box from solid (non-overlay) parts so transparent face halos don't distort height/feet
+    const solidBox = new THREE.Box3();
+    let hasSolid = false;
+    for (const p of parts) {
+      if (p.isOverlay) continue;
+      p.geo.computeBoundingBox();
+      if (p.geo.boundingBox) {
+        solidBox.union(p.geo.boundingBox);
+        hasSolid = true;
+      }
+    }
+    if (!hasSolid) {
+      for (const p of parts) {
+        p.geo.computeBoundingBox();
+        if (p.geo.boundingBox) solidBox.union(p.geo.boundingBox);
+      }
+    }
+
+    const size = solidBox.getSize(new THREE.Vector3());
+    const center = solidBox.getCenter(new THREE.Vector3());
+    const normScale = STAND_HEIGHT / Math.max(0.001, size.y);
 
     const alignMat = new THREE.Matrix4().makeTranslation(
       -center.x,
-      -box.min.y,
+      -solidBox.min.y,
       -center.z,
     );
-    const scaleMat = new THREE.Matrix4().makeScale(scale, scale, scale);
-    merged.applyMatrix4(alignMat);
-    merged.applyMatrix4(scaleMat);
-    merged.computeVertexNormals();
-    merged.computeBoundingBox();
+    const scaleMat = new THREE.Matrix4().makeScale(normScale, normScale, normScale);
+    const normMatrix = new THREE.Matrix4().multiplyMatrices(scaleMat, alignMat);
+    if (facesPlusZ) {
+      const faceMat = new THREE.Matrix4().makeRotationY(Math.PI);
+      normMatrix.premultiply(faceMat);
+    }
 
-    // Compute procedural anatomical skin weights for our 7-bone rig:
-    // 0: hips, 1: spine, 2: head, 3: leftLeg, 4: rightLeg, 5: leftArm, 6: rightArm
+    // Consolidate parts sharing the exact same material to minimize draw calls
+    const uniqueMaterials: THREE.Material[] = [];
+    for (const p of parts) {
+      if (!uniqueMaterials.includes(p.material)) {
+        uniqueMaterials.push(p.material);
+      }
+    }
+
+    const geosToMerge = parts.map((p) => {
+      p.geo.applyMatrix4(normMatrix);
+      return p.geo;
+    });
+
+    const useMultiMat = uniqueMaterials.length > 1;
+    const merged =
+      geosToMerge.length === 1
+        ? geosToMerge[0]
+        : mergeGeometries(geosToMerge, useMultiMat);
+
+    if (!merged) {
+      throw new Error(`Impossible de fusionner le maillage du skin "${skin.label}".`);
+    }
+
+    const totalVerts = merged.attributes.position.count;
     const pos = merged.attributes.position;
-    const vertCount = pos.count;
-    const skinIndices = new Uint16Array(vertCount * 4);
-    const skinWeights = new Float32Array(vertCount * 4);
+    const skinIndices = new Uint16Array(totalVerts * 4);
+    const skinWeights = new Float32Array(totalVerts * 4);
 
-    for (let i = 0; i < vertCount; i++) {
-      const x = pos.getX(i);
-      const y = pos.getY(i);
-      const absX = Math.abs(x);
-      const taggedBone = partBones[i] ?? -1;
+    // Flatten explicit weights & compute fallback weights for any unweighted vertices
+    let cursor = 0;
+    for (const p of parts) {
+      const count = p.geo.attributes.position.count;
+      for (let localI = 0; localI < count; localI++) {
+        const i = cursor + localI;
+        const w = [0, 0, 0, 0, 0, 0, 0];
 
-      const w = [0, 0, 0, 0, 0, 0, 0];
-
-      if (taggedBone === 2 || taggedBone === 3 || taggedBone === 4 || taggedBone === 5 || taggedBone === 6) {
-        w[taggedBone] = 1;
-      } else if (taggedBone === 1) {
-        const spineT = smoothstep(0.64, 0.88, y);
-        w[1] = spineT;
-        w[0] = 1 - spineT;
-      } else if (y < 0.72) {
-        const hipBlend = smoothstep(0.58, 0.75, y);
-        const legWeight = 1 - hipBlend;
-        const sideT = smoothstep(-0.045, 0.045, x);
-        w[3] = legWeight * (1 - sideT);
-        w[4] = legWeight * sideT;
-        w[0] = hipBlend;
-      } else if (absX > 0.215 && y >= 0.74) {
-        const armBlend = smoothstep(0.20, 0.30, absX);
-        const torsoBlend = 1 - armBlend;
-        const spineT = smoothstep(0.72, 0.88, y);
-        if (x < 0) {
-          w[5] = armBlend;
+        if (p.hasExplicitJointWeights) {
+          const base = localI * 7;
+          let explicitSum = 0;
+          for (let b = 0; b < 7; b++) {
+            w[b] = p.vertexWeights[base + b];
+            explicitSum += w[b];
+          }
+          // If vertex was assigned wholly to torso/body (bone 1) in a blocky model, blend hips near waist
+          if (w[1] > 0.99 && explicitSum < 1.01) {
+            const y = pos.getY(i);
+            const spineT = smoothstep(0.64, 0.88, y);
+            w[1] = spineT;
+            w[0] = 1 - spineT;
+          }
         } else {
-          w[6] = armBlend;
+          const x = pos.getX(i);
+          const y = pos.getY(i);
+          const absX = Math.abs(x);
+          if (y < 0.72) {
+            const hipBlend = smoothstep(0.58, 0.75, y);
+            const legWeight = 1 - hipBlend;
+            const sideT = smoothstep(-0.045, 0.045, x);
+            w[3] = legWeight * (1 - sideT);
+            w[4] = legWeight * sideT;
+            w[0] = hipBlend;
+          } else if (absX > 0.215 && y >= 0.74) {
+            const armBlend = smoothstep(0.20, 0.30, absX);
+            const torsoBlend = 1 - armBlend;
+            const spineT = smoothstep(0.72, 0.88, y);
+            if (x < 0) w[5] = armBlend;
+            else w[6] = armBlend;
+            w[1] = torsoBlend * spineT;
+            w[0] = torsoBlend * (1 - spineT);
+          } else if (y >= 1.25 && absX <= 0.215) {
+            const headBlend = smoothstep(1.22, 1.36, y);
+            w[2] = headBlend;
+            w[1] = 1 - headBlend;
+          } else {
+            const spineT = smoothstep(0.72, 0.90, y);
+            w[1] = spineT;
+            w[0] = 1 - spineT;
+          }
         }
-        w[1] = torsoBlend * spineT;
-        w[0] = torsoBlend * (1 - spineT);
-      } else if (y >= 1.25 && absX <= 0.215) {
-        const headBlend = smoothstep(1.22, 1.36, y);
-        w[2] = headBlend;
-        w[1] = 1 - headBlend;
-      } else {
-        const spineT = smoothstep(0.72, 0.90, y);
-        w[1] = spineT;
-        w[0] = 1 - spineT;
-      }
 
-      const pairs = w
-        .map((weight, boneIdx) => ({ boneIdx, weight }))
-        .filter((p) => p.weight > 1e-4)
-        .sort((a, b) => b.weight - a.weight)
-        .slice(0, 4);
+        const pairs = w
+          .map((weight, boneIdx) => ({ boneIdx, weight }))
+          .filter((pair) => pair.weight > 1e-4)
+          .sort((a, b) => b.weight - a.weight)
+          .slice(0, 4);
 
-      let sum = 0;
-      for (const p of pairs) sum += p.weight;
-      if (sum <= 1e-5) {
-        pairs.push({ boneIdx: 1, weight: 1 });
-        sum = 1;
-      }
-      for (let k = 0; k < 4; k++) {
-        if (k < pairs.length) {
-          skinIndices[i * 4 + k] = pairs[k].boneIdx;
-          skinWeights[i * 4 + k] = pairs[k].weight / sum;
-        } else {
-          skinIndices[i * 4 + k] = 0;
-          skinWeights[i * 4 + k] = 0;
+        let sum = 0;
+        for (const pair of pairs) sum += pair.weight;
+        if (sum <= 1e-5) {
+          pairs.push({ boneIdx: 1, weight: 1 });
+          sum = 1;
+        }
+        for (let k = 0; k < 4; k++) {
+          if (k < pairs.length) {
+            skinIndices[i * 4 + k] = pairs[k].boneIdx;
+            skinWeights[i * 4 + k] = pairs[k].weight / sum;
+          } else {
+            skinIndices[i * 4 + k] = 0;
+            skinWeights[i * 4 + k] = 0;
+          }
         }
       }
+      cursor += count;
+    }
+
+    if (geosToMerge.length > 1) {
+      for (const g of geosToMerge) g.dispose();
     }
 
     merged.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(skinIndices, 4));
     merged.setAttribute('skinWeight', new THREE.Float32BufferAttribute(skinWeights, 4));
+    merged.computeBoundingBox();
 
-    if (!chosenMaterial) {
-      chosenMaterial = new THREE.MeshStandardMaterial({
-        color: 0xff4c12,
-        roughness: 0.65,
-        metalness: 0.05,
-        side: THREE.DoubleSide,
-      });
+    // Derive exact rig bone layout from GLB joints if available (e.g. Mii proportions vs Minecraft)
+    let layout: RigBoneLayout = { ...DEFAULT_BONE_LAYOUT };
+    if (
+      jointWorldPositions.has(0) &&
+      jointWorldPositions.has(1) &&
+      jointWorldPositions.has(2) &&
+      jointWorldPositions.has(5) &&
+      jointWorldPositions.has(6)
+    ) {
+      const transformJoint = (boneIdx: number): THREE.Vector3 => {
+        const p = jointWorldPositions.get(boneIdx)!.clone().applyMatrix4(normMatrix);
+        return p;
+      };
+      const hipsW = transformJoint(0);
+      const spineW = transformJoint(1);
+      const headW = transformJoint(2);
+      const lArmW = transformJoint(5);
+      const rArmW = transformJoint(6);
+      const lLegW = jointWorldPositions.has(3)
+        ? transformJoint(3)
+        : new THREE.Vector3(-0.08, hipsW.y - 0.08, 0);
+      const rLegW = jointWorldPositions.has(4)
+        ? transformJoint(4)
+        : new THREE.Vector3(0.08, hipsW.y - 0.08, 0);
+
+      const headTop = STAND_HEIGHT;
+      const headRadius = THREE.MathUtils.clamp((headTop - headW.y) * 0.44, 0.22, 0.34);
+
+      layout = {
+        hipsPos: [hipsW.x, hipsW.y, hipsW.z],
+        spinePos: [spineW.x - hipsW.x, spineW.y - hipsW.y, spineW.z - hipsW.z],
+        headPos: [headW.x - spineW.x, headW.y - spineW.y, headW.z - spineW.z],
+        leftLegPos: [lLegW.x - hipsW.x, lLegW.y - hipsW.y, lLegW.z - hipsW.z],
+        rightLegPos: [rLegW.x - hipsW.x, rLegW.y - hipsW.y, rLegW.z - hipsW.z],
+        leftArmPos: [lArmW.x - spineW.x, lArmW.y - spineW.y, lArmW.z - spineW.z],
+        rightArmPos: [rArmW.x - spineW.x, rArmW.y - spineW.y, rArmW.z - spineW.z],
+        headHitOffset: Math.max(0.14, (headTop - headW.y) * 0.48),
+        headHitRadius: headRadius,
+        bodyHitRadius: 0.28,
+      };
     }
 
+    const materialResult: THREE.Material | THREE.Material[] = useMultiMat
+      ? parts.map((p) => p.material)
+      : uniqueMaterials[0];
+
     return {
+      skinId: skin.id,
       geometry: merged,
-      material: chosenMaterial,
+      material: materialResult,
       height: STAND_HEIGHT,
+      layout,
     };
   })();
 
-  return cachedProtoPromise;
+  cachedProtoPromises.set(skin.id, promise);
+  return promise;
 }
 
 export function createPlayerRigInstance(
@@ -255,38 +684,41 @@ export function createPlayerRigInstance(
   isSoftwareGl: boolean,
 ): PlayerRigInstance {
   const root = new THREE.Group();
+  const { layout } = proto;
 
   const hips = new THREE.Bone();
-  hips.position.set(0, 0.64, 0);
+  hips.position.set(...layout.hipsPos);
 
   const spine = new THREE.Bone();
-  spine.position.set(0, 0.30, 0);
+  spine.position.set(...layout.spinePos);
   hips.add(spine);
 
   const head = new THREE.Bone();
-  head.position.set(0, 0.32, 0);
+  head.position.set(...layout.headPos);
   spine.add(head);
 
   const leftLeg = new THREE.Bone();
-  leftLeg.position.set(-0.10, -0.01, 0);
+  leftLeg.position.set(...layout.leftLegPos);
   hips.add(leftLeg);
 
   const rightLeg = new THREE.Bone();
-  rightLeg.position.set(0.10, -0.01, 0);
+  rightLeg.position.set(...layout.rightLegPos);
   hips.add(rightLeg);
 
   const leftArm = new THREE.Bone();
-  leftArm.position.set(-0.26, 0.21, 0);
+  leftArm.position.set(...layout.leftArmPos);
   spine.add(leftArm);
 
   const rightArm = new THREE.Bone();
-  rightArm.position.set(0.26, 0.21, 0);
+  rightArm.position.set(...layout.rightArmPos);
   spine.add(rightArm);
 
   const bones = [hips, spine, head, leftLeg, rightLeg, leftArm, rightArm];
   const skeleton = new THREE.Skeleton(bones);
 
-  const mat = proto.material.clone();
+  const mat = Array.isArray(proto.material)
+    ? proto.material.map((m) => m.clone())
+    : proto.material.clone();
   const skinnedMesh = new THREE.SkinnedMesh(proto.geometry, mat);
   skinnedMesh.castShadow = !isSoftwareGl;
   skinnedMesh.receiveShadow = true;
@@ -373,6 +805,7 @@ export function createPlayerRigInstance(
   let crouchBlend = 0;
   let airBlend = 0;
   let speedBlend = 0;
+  const baseHipsY = layout.hipsPos[1];
 
   const updateAnimation = (
     dt: number,
@@ -400,7 +833,6 @@ export function createPlayerRigInstance(
     if (horizSpeed > 0.25 && grounded) {
       gaitPhase += dt * strideRate * (0.45 + 0.55 * Math.min(1.5, horizSpeed / 5.5));
     } else if (grounded) {
-      // Gently return toward neutral stride when idle
       gaitPhase += dt * 1.8;
     }
 
@@ -409,7 +841,7 @@ export function createPlayerRigInstance(
     const bob = Math.abs(Math.sin(gaitPhase)) * (sprinting ? 0.065 : 0.035) * speedBlend * (1 - airBlend);
 
     // Hips height & crouch squat
-    hips.position.y = 0.64 - crouchBlend * 0.34 + bob + airBlend * 0.06;
+    hips.position.y = baseHipsY - crouchBlend * (baseHipsY * 0.52) + bob + airBlend * 0.06;
     hips.rotation.y = Math.cos(gaitPhase) * 0.07 * speedBlend;
 
     // Spine lean (model faces -Z, so negative X rotation leans forward)
@@ -452,8 +884,11 @@ export function createPlayerRigInstance(
   ) => {
     root.updateMatrixWorld(true);
     head.getWorldPosition(_headWorld);
-    // Head center sits ~0.16m above the neck/head bone pivot
-    outHeadCenter.set(_headWorld.x, _headWorld.y + 0.14, _headWorld.z);
+    outHeadCenter.set(
+      _headWorld.x,
+      _headWorld.y + layout.headHitOffset * currentPose.scale,
+      _headWorld.z,
+    );
 
     const feetY = root.position.y;
     outBodyStart.set(root.position.x, feetY + 0.24, root.position.z);
@@ -464,8 +899,8 @@ export function createPlayerRigInstance(
     );
 
     return {
-      headRadius: 0.23,
-      bodyRadius: 0.30,
+      headRadius: layout.headHitRadius * currentPose.scale,
+      bodyRadius: layout.bodyHitRadius * currentPose.scale,
     };
   };
 
@@ -477,7 +912,11 @@ export function createPlayerRigInstance(
 
   const dispose = () => {
     root.removeFromParent();
-    mat.dispose();
+    if (Array.isArray(mat)) {
+      for (const m of mat) m.dispose();
+    } else {
+      mat.dispose();
+    }
     tagTexture.dispose();
     spriteMat.dispose();
   };
