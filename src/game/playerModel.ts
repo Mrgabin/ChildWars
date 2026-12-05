@@ -295,7 +295,7 @@ export function createPlayerRigInstance(
   skinnedMesh.add(hips);
   skinnedMesh.bind(skeleton);
 
-  // Player model faces +Z; camera yaw=0 looks down -Z, so rotate mesh +PI around Y by default
+  // Normalized character model already faces -Z (camera yaw=0 forward direction)
   const modelPivot = new THREE.Group();
   let currentPose: HeldPose = { ...DEFAULT_CHARACTER_POSE };
   const applyModelPivotPose = () => {
@@ -412,32 +412,33 @@ export function createPlayerRigInstance(
     hips.position.y = 0.64 - crouchBlend * 0.34 + bob + airBlend * 0.06;
     hips.rotation.y = Math.cos(gaitPhase) * 0.07 * speedBlend;
 
-    // Spine lean (crouch leans forward, sprint leans forward)
+    // Spine lean (model faces -Z, so negative X rotation leans forward)
     const idleBreath = Math.sin(performance.now() * 0.0028) * 0.025;
-    spine.rotation.x = crouchBlend * 0.34 + (sprinting && speedBlend > 0.4 ? 0.18 : 0) + idleBreath;
+    spine.rotation.x =
+      -(crouchBlend * 0.34 + (sprinting && speedBlend > 0.4 ? 0.18 : 0) + idleBreath);
 
-    // Head tracks player's vertical look pitch cleanly
-    head.rotation.x = THREE.MathUtils.clamp(-pitch * 0.68, -0.75, 0.75) - spine.rotation.x * 0.45;
+    // Head tracks player's vertical look pitch cleanly (+pitch looks up toward +Y/-Z)
+    head.rotation.x = THREE.MathUtils.clamp(pitch * 0.68, -0.75, 0.75) - spine.rotation.x * 0.45;
     nameSprite.position.y = (2.02 - crouchBlend * 0.60) * currentPose.scale + currentPose.posY;
 
     // Legs (walk / sprint / crouch bend / airborne tuck)
-    const crouchKneeTilt = crouchBlend * -0.58;
-    leftLeg.rotation.x = stride * swingAmp + crouchKneeTilt - airBlend * 0.38;
-    rightLeg.rotation.x = -stride * swingAmp + crouchKneeTilt + airBlend * 0.28;
+    const crouchKneeTilt = crouchBlend * 0.58;
+    leftLeg.rotation.x = stride * swingAmp + crouchKneeTilt + airBlend * 0.38;
+    rightLeg.rotation.x = -stride * swingAmp + crouchKneeTilt - airBlend * 0.28;
 
-    // Arms (opposite swing + raised aiming/weapon hold pose)
+    // Arms (opposite swing + raised aiming/weapon hold pose forward toward -Z)
     const holdingGun =
       heldKind === 'watergun' || heldKind === 'woodgun' || heldKind === 'nerfgun';
-    const armAimLift = aiming ? -1.15 : holdingGun ? -0.82 : heldKind ? -0.55 : 0;
+    const armAimLift = aiming ? 1.15 : holdingGun ? 0.82 : heldKind ? 0.55 : 0;
 
     leftArm.rotation.x =
       -stride * swingAmp * 0.85 +
-      (aiming ? -0.45 : 0) -
-      airBlend * 0.35 +
+      (aiming ? 0.45 : 0) +
+      airBlend * 0.35 -
       crouchBlend * 0.15;
     rightArm.rotation.x =
       armAimLift +
-      (holdingGun ? THREE.MathUtils.clamp(-pitch * 0.65, -0.7, 0.7) : stride * swingAmp * 0.7) -
+      (holdingGun ? THREE.MathUtils.clamp(pitch * 0.65, -0.7, 0.7) : stride * swingAmp * 0.7) +
       airBlend * 0.25;
     rightArm.rotation.z = holdingGun ? -0.14 : -0.06;
     leftArm.rotation.z = aiming ? 0.22 : 0.06;
