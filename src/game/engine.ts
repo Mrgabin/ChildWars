@@ -436,9 +436,7 @@ export class GameEngine {
         const targetedWeapon = this.getTargetedWeapon();
         if (targetedWeapon) {
           targetedWeapon.pickup(this.camera);
-          if (targetedWeapon.kind === 'watergun') {
-            this.sound.playWatergunEquip();
-          }
+          this.sound.playRecupe();
           this.emitState(true);
         } else if (this.randomProps?.pickupTargeted(this.camera)) {
           this.emitState(true);
@@ -467,6 +465,8 @@ export class GameEngine {
       if (heldWeapon && heldWeapon.startReload()) {
         if (heldWeapon.kind === 'watergun') {
           this.sound.playWatergunReload();
+        } else {
+          this.sound.playWoodgunReload();
         }
         this.emitState(true);
       }
@@ -587,10 +587,15 @@ export class GameEngine {
         this.sound.playWatergunShoot();
       } else {
         this.toothpicks?.spawnShot(muzzlePos, shotDir);
+        this.sound.playWoodgunShoot();
       }
     } else if (res === 'empty') {
-      if (weapon.startReload() && weapon.kind === 'watergun') {
-        this.sound.playWatergunReload();
+      if (weapon.startReload()) {
+        if (weapon.kind === 'watergun') {
+          this.sound.playWatergunReload();
+        } else {
+          this.sound.playWoodgunReload();
+        }
       }
     }
     this.emitState(true);

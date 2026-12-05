@@ -13,6 +13,9 @@ import dropUrl from './song/drop.mp4?url';
 import watergunEquipUrl from './song/watergun/Équipement du watergun.mp4?url';
 import watergunReloadUrl from './song/watergun/Un rechargement pistolet à haut.mp4?url';
 import watergunShootUrl from './song/watergun/tire.mp4?url';
+import woodgunReloadUrl from './song/woodgun /recharge.mp4?url';
+import woodgunShootUrl from './song/woodgun /tire.mp4?url';
+import recupeUrl from './song/recupe.mp4?url';
 
 const musicModules = import.meta.glob('./song/music/*.{mp4,mp3,wav,ogg,m4a,webm}', {
   eager: true,
@@ -23,11 +26,11 @@ const musicModules = import.meta.glob('./song/music/*.{mp4,mp3,wav,ogg,m4a,webm}
 export type MovementAudioMode = 'idle' | 'walk' | 'sprint' | 'crouch';
 
 export const DEFAULT_AUDIO_VOLUMES: AudioVolumes = {
-  ambiance: 0.45,
+  ambiance: 0.75,
   musique: 0.7,
-  armes: 0.9,
-  objets: 0.9,
-  mouvements: 0.8,
+  armes: 1.0,
+  objets: 1.0,
+  mouvements: 1.0,
 };
 
 /**
@@ -47,7 +50,11 @@ export class SoundEngine {
   private watergunReloadAudio: HTMLAudioElement | null = null;
   private watergunShootPool: HTMLAudioElement[] = [];
   private shootPoolIndex = 0;
+  private woodgunReloadAudio: HTMLAudioElement | null = null;
+  private woodgunShootPool: HTMLAudioElement[] = [];
+  private woodgunShootIndex = 0;
   private dropAudio: HTMLAudioElement | null = null;
+  private recupeAudio: HTMLAudioElement | null = null;
 
   private volumes: AudioVolumes = { ...DEFAULT_AUDIO_VOLUMES };
   private primingSet = new WeakSet<HTMLAudioElement>();
@@ -82,7 +89,12 @@ export class SoundEngine {
       this.watergunShootPool = Array.from({ length: 16 }, () =>
         this.createTrack(watergunShootUrl, false, this.volumes.armes),
       );
+      this.woodgunReloadAudio = this.createTrack(woodgunReloadUrl, false, this.volumes.armes);
+      this.woodgunShootPool = Array.from({ length: 16 }, () =>
+        this.createTrack(woodgunShootUrl, false, this.volumes.armes),
+      );
       this.dropAudio = this.createTrack(dropUrl, false, this.volumes.objets);
+      this.recupeAudio = this.createTrack(recupeUrl, false, this.volumes.objets);
     }
   }
 
@@ -113,7 +125,12 @@ export class SoundEngine {
     for (const el of this.watergunShootPool) {
       this.applyTrackVolume(el, this.volumes.armes);
     }
+    this.applyTrackVolume(this.woodgunReloadAudio, this.volumes.armes);
+    for (const el of this.woodgunShootPool) {
+      this.applyTrackVolume(el, this.volumes.armes);
+    }
     this.applyTrackVolume(this.dropAudio, this.volumes.objets);
+    this.applyTrackVolume(this.recupeAudio, this.volumes.objets);
   }
 
   private applyTrackVolume(el: HTMLAudioElement | null, volume: number): void {
@@ -193,7 +210,12 @@ export class SoundEngine {
     for (const el of this.watergunShootPool) {
       this.primeOneShot(el);
     }
+    this.primeOneShot(this.woodgunReloadAudio);
+    for (const el of this.woodgunShootPool) {
+      this.primeOneShot(el);
+    }
     this.primeOneShot(this.dropAudio);
+    this.primeOneShot(this.recupeAudio);
   }
 
   private primeElement(el: HTMLAudioElement | null, activeForMode: MovementAudioMode): void {
@@ -318,8 +340,26 @@ export class SoundEngine {
     this.playOneShot(chosen);
   }
 
+  public playWoodgunReload(): void {
+    this.playOneShot(this.woodgunReloadAudio);
+  }
+
+  public playWoodgunShoot(): void {
+    if (this.woodgunShootPool.length === 0) return;
+    let chosen = this.woodgunShootPool.find((el) => el.paused || el.ended);
+    if (!chosen) {
+      chosen = this.woodgunShootPool[this.woodgunShootIndex % this.woodgunShootPool.length];
+      this.woodgunShootIndex += 1;
+    }
+    this.playOneShot(chosen);
+  }
+
   public playDrop(): void {
     this.playOneShot(this.dropAudio);
+  }
+
+  public playRecupe(): void {
+    this.playOneShot(this.recupeAudio);
   }
 
   public stopMovement(): void {
@@ -361,7 +401,10 @@ export class SoundEngine {
       this.watergunEquipAudio,
       this.watergunReloadAudio,
       ...this.watergunShootPool,
+      this.woodgunReloadAudio,
+      ...this.woodgunShootPool,
       this.dropAudio,
+      this.recupeAudio,
     ];
     for (const el of all) {
       if (el) {
@@ -380,6 +423,9 @@ export class SoundEngine {
     this.watergunEquipAudio = null;
     this.watergunReloadAudio = null;
     this.watergunShootPool = [];
+    this.woodgunReloadAudio = null;
+    this.woodgunShootPool = [];
     this.dropAudio = null;
+    this.recupeAudio = null;
   }
 }
