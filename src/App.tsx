@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DEFAULT_AUDIO_VOLUMES } from './game/audio';
+import { DEFAULT_BOMB_HELD_POSE } from './game/bomb';
+import { DEFAULT_DART_HELD_POSE } from './game/dart';
 import { GameEngine } from './game/engine';
 import {
   DEFAULT_AIM_POSE,
   DEFAULT_HELD_POSE,
+  DEFAULT_NERFGUN_AIM_POSE,
+  DEFAULT_NERFGUN_HELD_POSE,
   DEFAULT_WOODGUN_AIM_POSE,
   DEFAULT_WOODGUN_HELD_POSE,
 } from './game/item';
+import { DEFAULT_KNIFE_HELD_POSE } from './game/knife';
 import {
   DEFAULT_GAME_SETTINGS,
   type AudioVolumes,
@@ -35,8 +40,10 @@ export default function App() {
     noclip: false,
     crouching: false,
     sprinting: false,
-    heldWeaponKind: null,
-    heldItemLabel: null,
+    activeSlot: 1,
+    slot2Label: null,
+    heldWeaponKind: 'knife',
+    heldItemLabel: 'Couteau',
     pickupPromptLabel: null,
     calibratingGun: false,
     calibratingProp: false,
@@ -44,9 +51,16 @@ export default function App() {
     heldPropScale: 1,
     heldPropSizeMeters: 0,
     aimingGun: false,
+    aimMode: DEFAULT_GAME_SETTINGS.aimMode,
     waterGunAmmo: 40,
     waterGunMaxAmmo: 40,
     reloadingWaterGun: false,
+    bombArmed: false,
+    bombFuseRemaining: 0,
+    playerPain: 0,
+    playerMaxPain: 100,
+    damageFlash: 0,
+    eliminated: false,
     x: 0,
     y: 0,
     z: 0,
@@ -57,6 +71,10 @@ export default function App() {
   >(() => ({
     watergun: { held: { ...DEFAULT_HELD_POSE }, aim: { ...DEFAULT_AIM_POSE } },
     woodgun: { held: { ...DEFAULT_WOODGUN_HELD_POSE }, aim: { ...DEFAULT_WOODGUN_AIM_POSE } },
+    nerfgun: { held: { ...DEFAULT_NERFGUN_HELD_POSE }, aim: { ...DEFAULT_NERFGUN_AIM_POSE } },
+    knife: { held: { ...DEFAULT_KNIFE_HELD_POSE }, aim: { ...DEFAULT_KNIFE_HELD_POSE } },
+    bomb: { held: { ...DEFAULT_BOMB_HELD_POSE }, aim: { ...DEFAULT_BOMB_HELD_POSE } },
+    dart: { held: { ...DEFAULT_DART_HELD_POSE }, aim: { ...DEFAULT_DART_HELD_POSE } },
   }));
   const [audioVolumes, setAudioVolumes] = useState<AudioVolumes>(() => ({
     ...DEFAULT_AUDIO_VOLUMES,
@@ -73,7 +91,11 @@ export default function App() {
   phaseRef.current = phase;
 
   const activeWeaponKind: WeaponKind = hudState.heldWeaponKind ?? 'watergun';
-  const isAimMode = hudState.aimingGun;
+  const isGunKind =
+    activeWeaponKind === 'watergun' ||
+    activeWeaponKind === 'woodgun' ||
+    activeWeaponKind === 'nerfgun';
+  const isAimMode = isGunKind && hudState.aimingGun;
   const activePose = isAimMode
     ? weaponPoses[activeWeaponKind].aim
     : weaponPoses[activeWeaponKind].held;
@@ -128,13 +150,23 @@ export default function App() {
     const kind = activeWeaponKind;
     const slot = isAimMode ? 'aim' : 'held';
     const base =
-      kind === 'woodgun'
-        ? slot === 'aim'
-          ? DEFAULT_WOODGUN_AIM_POSE
-          : DEFAULT_WOODGUN_HELD_POSE
-        : slot === 'aim'
-          ? DEFAULT_AIM_POSE
-          : DEFAULT_HELD_POSE;
+      kind === 'knife'
+        ? DEFAULT_KNIFE_HELD_POSE
+        : kind === 'bomb'
+          ? DEFAULT_BOMB_HELD_POSE
+          : kind === 'dart'
+            ? DEFAULT_DART_HELD_POSE
+            : kind === 'woodgun'
+              ? slot === 'aim'
+                ? DEFAULT_WOODGUN_AIM_POSE
+                : DEFAULT_WOODGUN_HELD_POSE
+              : kind === 'nerfgun'
+                ? slot === 'aim'
+                  ? DEFAULT_NERFGUN_AIM_POSE
+                  : DEFAULT_NERFGUN_HELD_POSE
+                : slot === 'aim'
+                  ? DEFAULT_AIM_POSE
+                  : DEFAULT_HELD_POSE;
     const nextPose = { ...base };
     if (slot === 'aim') {
       engineRef.current?.setAimPose(kind, nextPose);
@@ -262,6 +294,7 @@ export default function App() {
           splatScale: Number(gameSettings.splatScale.toFixed(2)),
           mouseSensitivity: Number(gameSettings.mouseSensitivity.toFixed(2)),
           fov: gameSettings.fov,
+          aimMode: gameSettings.aimMode,
         },
       }),
     [gameSettings],
@@ -383,36 +416,38 @@ export default function App() {
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    engineRef.current?.setAimingGun(false);
-                  }}
-                  className={`py-1 rounded border text-[11px] font-semibold cursor-pointer transition-colors ${
-                    !isAimMode
-                      ? 'bg-amber-500 text-slate-950 border-amber-400'
-                      : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
-                  }`}
-                >
-                  Position normale
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    engineRef.current?.setAimingGun(true);
-                  }}
-                  className={`py-1 rounded border text-[11px] font-semibold cursor-pointer transition-colors ${
-                    isAimMode
-                      ? 'bg-amber-500 text-slate-950 border-amber-400'
-                      : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
-                  }`}
-                >
-                  Visée (Clic droit)
-                </button>
-              </div>
+              {isGunKind && (
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      engineRef.current?.setAimingGun(false);
+                    }}
+                    className={`py-1 rounded border text-[11px] font-semibold cursor-pointer transition-colors ${
+                      !isAimMode
+                        ? 'bg-amber-500 text-slate-950 border-amber-400'
+                        : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                    }`}
+                  >
+                    Position normale
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      engineRef.current?.setAimingGun(true);
+                    }}
+                    className={`py-1 rounded border text-[11px] font-semibold cursor-pointer transition-colors ${
+                      isAimMode
+                        ? 'bg-amber-500 text-slate-950 border-amber-400'
+                        : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                    }`}
+                  >
+                    Visée (Clic droit)
+                  </button>
+                </div>
+              )}
 
               <div className="space-y-1.5">
                 <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
@@ -634,6 +669,28 @@ export default function App() {
             </div>
           )}
 
+          {/* Explosion damage red screen flash */}
+          {hudState.damageFlash > 0.01 && (
+            <div
+              className="absolute inset-0 pointer-events-none"
+              style={{
+                background: `radial-gradient(circle, rgba(220,38,38,0) 45%, rgba(220,38,38,${(hudState.damageFlash * 0.58).toFixed(2)}) 100%)`,
+              }}
+            />
+          )}
+
+          {/* Elimination notice */}
+          {hudState.eliminated && (
+            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+              <div className="px-5 py-3 rounded-lg bg-red-950/90 border border-red-500/80 text-center space-y-1">
+                <div className="text-base font-bold text-red-200">
+                  Vous avez crié — Perdu !!
+                </div>
+                <div className="text-xs text-red-300">Réapparition imminente...</div>
+              </div>
+            </div>
+          )}
+
           {/* Crosshair */}
           <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 opacity-80">
             <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
@@ -652,8 +709,67 @@ export default function App() {
             </div>
           )}
 
-          {/* Bottom-right provisional ammo readout when holding a weapon */}
-          {hudState.heldWeaponKind && (
+          {/* Armed bomb countdown alert */}
+          {hudState.bombArmed && (
+            <div className="absolute left-1/2 top-[62%] -translate-x-1/2 px-3.5 py-1 rounded bg-red-950/90 border border-red-400/80 text-xs font-mono font-bold text-red-200 whitespace-nowrap">
+              Grenade dégoupillée · {hudState.bombFuseRemaining.toFixed(1)}s
+              {hudState.heldWeaponKind === 'bomb' ? ' · [Clic G] Lancer' : ''}
+            </div>
+          )}
+
+          {/* Bottom-left Player Pain ("Douleur") & Equipment Slots [1] / [2] */}
+          <div className="absolute bottom-3 left-3 flex flex-col gap-1.5">
+            <div className="px-3 py-1.5 rounded bg-slate-950/80 border border-slate-700/70 flex items-center gap-2.5">
+              <span className="text-[10px] uppercase tracking-wider font-semibold text-slate-400">
+                Douleur
+              </span>
+              <div className="w-24 h-2 rounded-full bg-slate-800 overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-150 ${
+                    hudState.playerPain < 40
+                      ? 'bg-emerald-400'
+                      : hudState.playerPain < 75
+                        ? 'bg-amber-400'
+                        : 'bg-red-500'
+                  }`}
+                  style={{
+                    width: `${Math.round((hudState.playerPain / hudState.playerMaxPain) * 100)}%`,
+                  }}
+                />
+              </div>
+              <span className="text-xs font-mono font-bold tabular-nums text-slate-100">
+                {hudState.playerPain}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 text-[11px] font-mono">
+              <div
+                className={`px-2.5 py-1 rounded border ${
+                  hudState.activeSlot === 1
+                    ? 'bg-amber-500/20 border-amber-400 text-amber-200 font-semibold'
+                    : 'bg-slate-950/75 border-slate-700/70 text-slate-400'
+                }`}
+              >
+                [1] Couteau
+              </div>
+              <div
+                className={`px-2.5 py-1 rounded border ${
+                  hudState.activeSlot === 2
+                    ? 'bg-sky-500/20 border-sky-400 text-sky-200 font-semibold'
+                    : hudState.slot2Label
+                      ? 'bg-slate-950/75 border-slate-700/70 text-slate-300'
+                      : 'bg-slate-950/55 border-slate-800/70 text-slate-500'
+                }`}
+              >
+                [2] {hudState.slot2Label ?? 'Vide'}
+              </div>
+            </div>
+          </div>
+
+          {/* Bottom-right ammo readout when holding a gun */}
+          {(hudState.heldWeaponKind === 'watergun' ||
+            hudState.heldWeaponKind === 'woodgun' ||
+            hudState.heldWeaponKind === 'nerfgun') && (
             <div className="absolute bottom-3 right-3 px-3 py-1.5 rounded bg-slate-950/80 border border-slate-700/70 text-xs font-mono tabular-nums flex items-center gap-2.5">
               {hudState.reloadingWaterGun ? (
                 <span className="text-amber-300 font-semibold">Rechargement...</span>
@@ -678,16 +794,24 @@ export default function App() {
 
           <div className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded bg-slate-950/75 border border-slate-700/60 text-[11px] text-slate-200 whitespace-nowrap">
             {hudState.calibratingGun
-              ? 'Réglage actif · Clic droit Visée/Normal · [G] Fermer et reprendre la vue'
+              ? `Réglage actif${isGunKind ? ' · Clic droit Visée/Normal' : ''} · [G] Fermer et reprendre la vue`
               : hudState.calibratingProp
                 ? 'Réglage de la taille actif · [G] Fermer et reprendre la vue'
-                : hudState.heldWeaponKind
-                  ? `${hudState.aimingGun ? 'Visée active' : hudState.heldItemLabel} · [Clic G] Tirer · [Clic D] Viser · [R] Recharger · [F] Lâcher · [G] Ajuster`
-                  : hudState.heldItemLabel
-                    ? `${hudState.heldItemLabel} en main · [Clic G] Lancer · [F] Lâcher · [G] Taille · ZQSD`
-                    : hudState.pointerLocked
-                      ? 'ZQSD · Maj Courir · Ctrl Accroupir · Espace Saut · [E] Ramasser · Échap Pause'
-                      : 'Cliquez (ou glissez) pour orienter · ZQSD · [E] Ramasser · Échap Pause'}
+                : hudState.heldWeaponKind === 'knife'
+                  ? `Couteau · [Clic G] Couper · ${hudState.slot2Label ? `[2] ${hudState.slot2Label} · ` : '[E] Ramasser · '}[G] Ajuster · Échap Pause`
+                  : hudState.heldWeaponKind === 'bomb'
+                    ? `Grenade · ${hudState.bombArmed ? '[Clic G] Lancer' : '[Clic G] Dégoupiller'} · [1] Couteau · [F] Lâcher · [G] Ajuster`
+                    : hudState.heldWeaponKind === 'dart'
+                      ? 'Fléchette (1 lancer) · [Clic G] Lancer · [1] Couteau · [F] Lâcher · [G] Ajuster'
+                      : hudState.heldWeaponKind === 'watergun' ||
+                          hudState.heldWeaponKind === 'woodgun' ||
+                          hudState.heldWeaponKind === 'nerfgun'
+                        ? `${hudState.aimingGun ? 'Visée active' : hudState.heldItemLabel} · [Clic G] Tirer · [Clic D] Viser (${hudState.aimMode === 'hold' ? 'Maintenir' : 'Basculer'}) · [R] Recharger · [F] Lâcher · [1] Couteau`
+                        : hudState.heldItemLabel
+                          ? `${hudState.heldItemLabel} en main · [Clic G] Lancer · [F] Lâcher · [1] Couteau · [G] Taille`
+                          : hudState.pointerLocked
+                            ? 'ZQSD · Maj Courir · Ctrl Accroupir · Espace Saut · [E] Ramasser · Échap Pause'
+                            : 'Cliquez (ou glissez) pour orienter · ZQSD · [E] Ramasser · Échap Pause'}
           </div>
         </div>
       )}
@@ -856,6 +980,39 @@ export default function App() {
                       />
                     </label>
 
+                    <div className="space-y-1 pt-0.5">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-slate-300">Mode de visée (Clic droit)</span>
+                        <span className="font-mono text-sky-200">
+                          {gameSettings.aimMode === 'hold' ? 'Maintenir' : 'Basculer'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => updateGameSetting('aimMode', 'hold')}
+                          className={`py-1 rounded border text-[11px] font-semibold cursor-pointer transition-colors ${
+                            gameSettings.aimMode === 'hold'
+                              ? 'bg-sky-500 text-slate-950 border-sky-400'
+                              : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                          }`}
+                        >
+                          Maintenir
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateGameSetting('aimMode', 'toggle')}
+                          className={`py-1 rounded border text-[11px] font-semibold cursor-pointer transition-colors ${
+                            gameSettings.aimMode === 'toggle'
+                              ? 'bg-sky-500 text-slate-950 border-sky-400'
+                              : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                          }`}
+                        >
+                          Basculer
+                        </button>
+                      </div>
+                    </div>
+
                     <button
                       type="button"
                       onClick={() => engineRef.current?.clearSplats()}
@@ -913,6 +1070,10 @@ export default function App() {
               <div className="flex justify-between">
                 <span className="text-slate-400">±0,5m</span>
                 <span className="font-mono text-slate-100">OU IJKL</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">Équipements</span>
+                <span className="font-mono text-amber-300">1 / 2</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Passe-murs</span>

@@ -35,7 +35,7 @@ export interface PropProjectileHit {
   hitMesh: THREE.Mesh;
 }
 
-export type RandomPropState = 'ground' | 'held';
+export type RandomPropState = 'ground' | 'held' | 'stashed';
 
 function inferPropMeta(path: string): { label: string; targetSize: number; restitution: number } {
   const filename = path.split('/').pop()?.replace(/\.glb$/i, '') ?? 'Objet';
@@ -319,6 +319,24 @@ export class RandomProp {
     this.meshPivot.scale.setScalar(this.scaleMultiplier);
   }
 
+  public stash(): void {
+    if (this.state !== 'held') return;
+    this.state = 'stashed';
+    this.root.removeFromParent();
+  }
+
+  public unstash(camera: THREE.Camera): void {
+    if (this.state !== 'stashed') return;
+    this.state = 'held';
+    this.root.removeFromParent();
+    camera.add(this.root);
+    const extra = Math.max(0, this.radius - 0.14);
+    this.root.position.set(0.26 + extra * 0.65, -0.2 - extra * 0.35, -0.48 - extra * 1.4);
+    this.root.rotation.set(0, 0, 0);
+    this.meshPivot.quaternion.identity();
+    this.meshPivot.scale.setScalar(this.scaleMultiplier);
+  }
+
   public drop(
     scene: THREE.Scene,
     camera: THREE.Camera,
@@ -347,7 +365,7 @@ export class RandomProp {
     pitch: number,
     isThrow: boolean,
   ): void {
-    if (this.state !== 'held') return;
+    if (this.state !== 'held' && this.state !== 'stashed') return;
     this.state = 'ground';
 
     const forward = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ'));
@@ -392,6 +410,7 @@ export class RandomProp {
     walkCycle: number,
     isMoving: boolean,
   ): void {
+    if (this.state === 'stashed') return;
     if (this.state === 'held') {
       const bobX = isMoving ? Math.cos(walkCycle * 0.5) * 0.008 : 0;
       const bobY = isMoving ? Math.abs(Math.sin(walkCycle * 0.5)) * -0.01 : 0;
@@ -823,6 +842,16 @@ export class RandomPropManager {
     if (!this.heldProp) return false;
     this.heldProp.throwProp(scene, camera, player, yaw, pitch);
     this.heldProp = null;
+    return true;
+  }
+
+  public stashHeld(): void {
+    this.heldProp?.stash();
+  }
+
+  public unstashHeld(camera: THREE.Camera): boolean {
+    if (!this.heldProp) return false;
+    this.heldProp.unstash(camera);
     return true;
   }
 

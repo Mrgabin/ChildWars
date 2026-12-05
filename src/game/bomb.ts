@@ -1,0 +1,639 @@
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { FirstPersonController } from './physics';
+import type { HeldPose } from './types';
+import type { LoadedMap } from './world';
+import bombUrl from './Objet/utiliter/bomb.glb?url';
+
+export const DEFAULT_BOMB_HELD_POSE: HeldPose = {
+  posX: 0.25,
+  posY: -0.21,
+  posZ: -0.46,
+  rotX: -8,
+  rotY: -15,
+  rotZ: 4,
+  scale: 0.95,
+};
+
+export type BombState = 'ground' | 'held' | 'stashed' | 'thrown' | 'respawning';
+
+const _capsuleSeg = new THREE.Line3();
+const _capsuleBox = new THREE.Box3();
+const _triPoint = new THREE.Vector3();
+const _segPoint = new THREE.Vector3();
+const _delta = new THREE.Vector3();
+const _normal = new THREE.Vector3();
+const _triNormal = new THREE.Vector3();
+const _ray = new THREE.Ray();
+const _raycaster = new THREE.Raycaster();
+const _centerNdc = new THREE.Vector2(0, 0);
+const _down = new THREE.Vector3(0, -1, 0);
+const _up = new THREE.Vector3(0, 1, 0);
+
+export interface BombUpdateEvents {
+  tick?: boolean;
+  urgentTick?: boolean;
+  explodedAt?: THREE.Vector3;
+}
+
+export class BombProp {
+  public readonly kind = 'bomb' as const;
+  public readonly label = 'Grenade';
+  public readonly promptLabel = 'la grenade';
+
+  public state: BombState = 'ground';
+  public root = new THREE.Group();
+  private meshPivot = new THREE.Group();
+  private fuseLight: THREE.PointLight;
+  private fuseGlowMat: THREE.MeshBasicMaterial;
+  private fuseGlowMesh: THREE.Mesh;
+
+  public x = 0;
+  public y = 0;
+  public z = 0;
+  public vx = 0;
+  public vy = 0;
+  public vz = 0;
+  private rotVelX = 0;
+  private rotVelY = 0;
+  private rotVelZ = 0;
+  private grounded = false;
+
+  private spawnX = 0;
+  private spawnY = 0;
+  private spawnZ = 0;
+
+  public armed = false;
+  public fuseTimer = 0;
+  private tickAccumulator = 0;
+  private respawnTimer = 0;
+  public cursorTargeted = false;
+
+  private heldPose: HeldPose = { ...DEFAULT_BOMB_HELD_POSE };
+  private currentPose: HeldPose = { ...DEFAULT_BOMB_HELD_POSE };
+  private outlineMeshes: THREE.Mesh[] = [];
+  private disposables: { dispose: () => void }[] = [];
+
+  public static readonly FUSE_DURATION = 3.2;
+  private static readonly RESPAWN_DURATION = 3.5;
+  private static readonly COLLIDER_RADIUS = 0.11;
+  private static readonly REST_HALF_HEIGHT = 0.1;
+  private static readonly PICKUP_RANGE = 2.8;
+  private static readonly GRAVITY = -20.5;
+
+  private constructor() {
+    this.root.add(this.meshPivot);
+
+    this.fuseLight = new THREE.PointLight(0xff4d1a, 0, 2.5, 2);
+    this.fuseLight.position.set(0, 0.11, 0);
+    this.meshPivot.add(this.fuseLight);
+
+    const glowGeo = new THREE.SphereGeometry(0.032, 8, 8);
+    this.fuseGlowMat = new THREE.MeshBasicMaterial({
+      color: 0xff5a1f,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+    });
+    this.fuseGlowMesh = new THREE.Mesh(glowGeo, this.fuseGlowMat);
+    this.fuseGlowMesh.position.set(0, 0.11, 0);
+    this.fuseGlowMesh.raycast = () => {};
+    this.meshPivot.add(this.fuseGlowMesh);
+    this.disposables.push(glowGeo, this.fuseGlowMat);
+  }
+
+  public static async load(
+    scene: THREE.Scene,
+    map: LoadedMap,
+    maxAnisotropy: number,
+    isSoftwareGl: boolean,
+    avoidSpots: THREE.Vector3[] = [],
+  ): Promise<BombProp> {
+    const bomb = new BombProp();
+    const loader = new GLTFLoader();
+    const gltf = await loader.loadAsync(bombUrl);
+    const raw = gltf.scene;
+
+    const sourceMeshes: THREE.Mesh[] = [];
+    const outlineCandidates: THREE.Mesh[] = [];
+
+    raw.traverse((child) => {
+      if ((child as THREE.Mesh).isMesh) {
+        const mesh = child as THREE.Mesh;
+        sourceMeshes.push(mesh);
+        mesh.castShadow = !isSoftwareGl;
+        mesh.receiveShadow = true;
+
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        let isToonOutline = false;
+        for (const m of mats) {
+          if (!m) continue;
+          if (/outline/i.test(m.name)) {
+            isToonOutline = true;
+          }
+          const std = m as THREE.MeshStandardMaterial;
+          if (std.map) {
+            std.map.anisotropy = Math.min(4, maxAnisotropy);
+            std.map.needsUpdate = true;
+          }
+          std.needsUpdate = true;
+        }
+        if (!isToonOutline) {
+          outlineCandidates.push(mesh);
+        }
+      }
+    });
+
+    raw.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(raw);
+    const size = box.getSize(new THREE.Vector3());
+    const center = box.getCenter(new THREE.Vector3());
+    const maxDim = Math.max(size.x, size.y, size.z, 0.001);
+    const scale = 0.22 / maxDim;
+
+    raw.scale.setScalar(scale);
+    raw.position.set(-center.x * scale, -center.y * scale, -center.z * scale);
+    bomb.meshPivot.add(raw);
+
+    const outlineMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uOffset: { value: 0.009 / scale },
+        uColor: { value: new THREE.Color(0x38bdf8) },
+      },
+      vertexShader: `
+        uniform float uOffset;
+        void main() {
+          vec3 pos = position + normal * uOffset;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uColor;
+        void main() {
+          gl_FragColor = vec4(uColor, 1.0);
+        }
+      `,
+      side: THREE.BackSide,
+      depthWrite: false,
+    });
+
+    for (const mesh of outlineCandidates) {
+      if (!mesh.geometry.attributes.normal) {
+        mesh.geometry.computeVertexNormals();
+      }
+      const outlineMesh = new THREE.Mesh(mesh.geometry, outlineMat);
+      outlineMesh.visible = false;
+      outlineMesh.castShadow = false;
+      outlineMesh.receiveShadow = false;
+      outlineMesh.raycast = () => {};
+      mesh.add(outlineMesh);
+      bomb.outlineMeshes.push(outlineMesh);
+    }
+
+    const spot = bomb.findOpenSpot(map, avoidSpots);
+    bomb.spawnX = spot.x;
+    bomb.spawnY = spot.y + BombProp.REST_HALF_HEIGHT;
+    bomb.spawnZ = spot.z;
+    bomb.resetToGround(scene);
+
+    bomb.disposables.push({
+      dispose: () => {
+        outlineMat.dispose();
+        for (const mesh of sourceMeshes) {
+          mesh.geometry.dispose();
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          for (const mat of mats) {
+            if (!mat) continue;
+            const std = mat as THREE.MeshStandardMaterial;
+            std.map?.dispose();
+            mat.dispose();
+          }
+        }
+      },
+    });
+
+    return bomb;
+  }
+
+  private findOpenSpot(map: LoadedMap, avoidSpots: THREE.Vector3[]): THREE.Vector3 {
+    const sp = map.spawnPoint;
+    const candidates: [number, number][] = [
+      [0.85, -1.7],
+      [-0.85, -1.7],
+      [1.5, -1.0],
+      [-1.5, -1.0],
+      [0, -2.1],
+      [1.8, 0.8],
+      [-1.8, 0.8],
+    ];
+
+    for (const [ox, oz] of candidates) {
+      const px = sp.x + ox;
+      const pz = sp.z + oz;
+
+      const tooClose = avoidSpots.some((u) => {
+        const dx = u.x - px;
+        const dz = u.z - pz;
+        return dx * dx + dz * dz < 0.75 * 0.75;
+      });
+      if (tooClose) continue;
+
+      _ray.set(new THREE.Vector3(px, sp.y + 1.4, pz), _down);
+      const floorHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
+      if (!floorHit) continue;
+      if (Math.abs(floorHit.point.y - sp.y) > 0.95) continue;
+
+      _ray.set(new THREE.Vector3(px, floorHit.point.y + 0.1, pz), _up);
+      const upHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
+      if (upHit && upHit.distance < 0.8) continue;
+
+      return new THREE.Vector3(px, floorHit.point.y, pz);
+    }
+
+    return new THREE.Vector3(sp.x - 0.85, sp.y, sp.z - 1.3);
+  }
+
+  public resetToGround(scene: THREE.Scene): void {
+    this.state = 'ground';
+    this.armed = false;
+    this.fuseTimer = 0;
+    this.tickAccumulator = 0;
+    this.respawnTimer = 0;
+    this.setCursorTargeted(false);
+    this.fuseLight.intensity = 0;
+    this.fuseGlowMat.opacity = 0;
+
+    this.x = this.spawnX;
+    this.y = this.spawnY;
+    this.z = this.spawnZ;
+    this.vx = 0;
+    this.vy = 0;
+    this.vz = 0;
+    this.rotVelX = 0;
+    this.rotVelY = 0;
+    this.rotVelZ = 0;
+    this.grounded = true;
+
+    this.root.removeFromParent();
+    scene.add(this.root);
+    this.root.position.set(this.x, this.y, this.z);
+    this.root.rotation.set(0, 0.3, 0);
+    this.meshPivot.rotation.set(0, 0, 0);
+    this.meshPivot.scale.setScalar(1);
+  }
+
+  public setCursorTargeted(active: boolean): void {
+    if (this.cursorTargeted === active) return;
+    this.cursorTargeted = active;
+    for (const m of this.outlineMeshes) {
+      m.visible = active;
+    }
+  }
+
+  public raycastCursor(camera: THREE.Camera, map: LoadedMap): number | null {
+    if (this.state !== 'ground') return null;
+
+    const dx = camera.position.x - this.x;
+    const dy = camera.position.y - this.y;
+    const dz = camera.position.z - this.z;
+    if (dx * dx + dy * dy + dz * dz > (BombProp.PICKUP_RANGE + 0.8) ** 2) {
+      return null;
+    }
+
+    this.root.updateMatrixWorld(true);
+    _raycaster.setFromCamera(_centerNdc, camera);
+    _raycaster.near = 0.05;
+    _raycaster.far = BombProp.PICKUP_RANGE;
+
+    const hits = _raycaster.intersectObject(this.meshPivot, true);
+    if (hits.length === 0) return null;
+
+    const dist = hits[0].distance;
+    const mapHit = map.bvh.raycastFirst(_raycaster.ray, THREE.DoubleSide);
+    if (mapHit && mapHit.distance < dist - 0.05) {
+      return null;
+    }
+    return dist;
+  }
+
+  public canPickup(): boolean {
+    return this.state === 'ground' && this.cursorTargeted;
+  }
+
+  public setHeldPose(pose: HeldPose): void {
+    this.heldPose = { ...pose };
+    if (this.state === 'held') {
+      this.currentPose = { ...pose };
+      this.applyHeldTransform(0, 0);
+    }
+  }
+
+  public getHeldPose(): HeldPose {
+    return { ...this.heldPose };
+  }
+
+  public pickup(camera: THREE.Camera): void {
+    if (this.state !== 'ground') return;
+    this.state = 'held';
+    this.armed = false;
+    this.fuseTimer = 0;
+    this.tickAccumulator = 0;
+    this.setCursorTargeted(false);
+    this.vx = 0;
+    this.vy = 0;
+    this.vz = 0;
+
+    this.currentPose = {
+      ...this.heldPose,
+      posY: this.heldPose.posY - 0.14,
+      rotX: this.heldPose.rotX + 18,
+    };
+
+    this.root.removeFromParent();
+    camera.add(this.root);
+    this.applyHeldTransform(0, 0);
+  }
+
+  public stash(): void {
+    if (this.state !== 'held') return;
+    this.state = 'stashed';
+    this.root.removeFromParent();
+  }
+
+  public unstash(camera: THREE.Camera): void {
+    if (this.state !== 'stashed') return;
+    this.state = 'held';
+    this.currentPose = {
+      ...this.heldPose,
+      posY: this.heldPose.posY - 0.14,
+      rotX: this.heldPose.rotX + 18,
+    };
+    this.root.removeFromParent();
+    camera.add(this.root);
+    this.applyHeldTransform(0, 0);
+  }
+
+  public arm(): boolean {
+    if (this.state !== 'held' || this.armed) return false;
+    this.armed = true;
+    this.fuseTimer = BombProp.FUSE_DURATION;
+    this.tickAccumulator = 0;
+    return true;
+  }
+
+  public throwArmed(
+    scene: THREE.Scene,
+    camera: THREE.Camera,
+    player: FirstPersonController,
+    yaw: number,
+    pitch: number,
+  ): void {
+    this.releaseFromHand(scene, camera, player, yaw, pitch, true);
+  }
+
+  public drop(
+    scene: THREE.Scene,
+    camera: THREE.Camera,
+    player: FirstPersonController,
+    yaw: number,
+    pitch: number,
+  ): void {
+    this.releaseFromHand(scene, camera, player, yaw, pitch, false);
+  }
+
+  private releaseFromHand(
+    scene: THREE.Scene,
+    camera: THREE.Camera,
+    player: FirstPersonController,
+    yaw: number,
+    pitch: number,
+    isThrow: boolean,
+  ): void {
+    if (this.state !== 'held' && this.state !== 'stashed') return;
+    this.state = this.armed ? 'thrown' : 'ground';
+
+    const forward = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ'));
+    const spawnPos = new THREE.Vector3();
+    camera.getWorldPosition(spawnPos);
+    spawnPos.addScaledVector(forward, isThrow ? 0.55 : 0.45);
+    if (!isThrow) {
+      spawnPos.y -= 0.15;
+    }
+
+    this.x = spawnPos.x;
+    this.y = spawnPos.y;
+    this.z = spawnPos.z;
+
+    if (isThrow) {
+      this.vx = player.vx * 0.4 + forward.x * 14.5;
+      this.vy = forward.y * 14.5 + 2.8;
+      this.vz = player.vz * 0.4 + forward.z * 14.5;
+      this.rotVelX = (Math.random() - 0.5) * 14;
+      this.rotVelY = (Math.random() - 0.5) * 12;
+      this.rotVelZ = (Math.random() - 0.5) * 14;
+    } else {
+      this.vx = player.vx * 0.6 + forward.x * 2.2;
+      this.vy = Math.max(0.4, forward.y * 1.8 + 0.7);
+      this.vz = player.vz * 0.6 + forward.z * 2.2;
+      this.rotVelX = (Math.random() - 0.5) * 4;
+      this.rotVelY = (Math.random() - 0.5) * 4;
+      this.rotVelZ = 0;
+    }
+
+    this.grounded = false;
+    this.root.removeFromParent();
+    scene.add(this.root);
+    this.root.position.set(this.x, this.y, this.z);
+    this.root.rotation.set(0, yaw, 0);
+    this.meshPivot.scale.setScalar(1);
+  }
+
+  private applyHeldTransform(bobX: number, bobY: number): void {
+    const p = this.currentPose;
+    const jitter = this.armed ? Math.sin(performance.now() * 0.045) * 0.003 : 0;
+    const armedOffsetZ = this.armed ? 0.03 : 0;
+    this.root.position.set(p.posX + bobX + jitter, p.posY + bobY + jitter, p.posZ + armedOffsetZ);
+    this.root.rotation.set(0, 0, 0);
+    this.meshPivot.rotation.set(
+      THREE.MathUtils.degToRad(p.rotX),
+      THREE.MathUtils.degToRad(p.rotY),
+      THREE.MathUtils.degToRad(p.rotZ),
+      'YXZ',
+    );
+    this.meshPivot.scale.setScalar(p.scale);
+  }
+
+  public update(
+    dt: number,
+    scene: THREE.Scene,
+    camera: THREE.Camera,
+    player: FirstPersonController,
+    map: LoadedMap,
+    walkCycle: number,
+    isMoving: boolean,
+  ): BombUpdateEvents {
+    const events: BombUpdateEvents = {};
+
+    if (this.state === 'respawning') {
+      this.respawnTimer -= dt;
+      if (this.respawnTimer <= 0) {
+        this.resetToGround(scene);
+      }
+      return events;
+    }
+
+    if (this.armed) {
+      this.fuseTimer = Math.max(0, this.fuseTimer - dt);
+      const urgent = this.fuseTimer < 1.1;
+      const tickInterval = urgent ? 0.18 : 0.42;
+      this.tickAccumulator += dt;
+      if (this.tickAccumulator >= tickInterval) {
+        this.tickAccumulator -= tickInterval;
+        if (urgent) events.urgentTick = true;
+        else events.tick = true;
+      }
+
+      const pulse = 0.5 + 0.5 * Math.sin(performance.now() * (urgent ? 0.036 : 0.016));
+      this.fuseLight.intensity = 0.8 + pulse * 1.8;
+      this.fuseGlowMat.opacity = 0.4 + pulse * 0.6;
+
+      if (this.fuseTimer <= 0) {
+        const boomPos = new THREE.Vector3();
+        if (this.state === 'held' || this.state === 'stashed') {
+          camera.getWorldPosition(boomPos);
+          const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+          boomPos.addScaledVector(fwd, 0.35);
+        } else {
+          boomPos.set(this.x, this.y, this.z);
+        }
+        this.armed = false;
+        this.fuseLight.intensity = 0;
+        this.fuseGlowMat.opacity = 0;
+        this.root.removeFromParent();
+        this.state = 'respawning';
+        this.respawnTimer = BombProp.RESPAWN_DURATION;
+        events.explodedAt = boomPos;
+        return events;
+      }
+    } else {
+      this.fuseLight.intensity = 0;
+      this.fuseGlowMat.opacity = 0;
+    }
+
+    if (this.state === 'stashed') {
+      return events;
+    }
+
+    if (this.state === 'held') {
+      const damp = 18;
+      this.currentPose.posX = THREE.MathUtils.damp(this.currentPose.posX, this.heldPose.posX, damp, dt);
+      this.currentPose.posY = THREE.MathUtils.damp(this.currentPose.posY, this.heldPose.posY, damp, dt);
+      this.currentPose.posZ = THREE.MathUtils.damp(this.currentPose.posZ, this.heldPose.posZ, damp, dt);
+      this.currentPose.rotX = THREE.MathUtils.damp(this.currentPose.rotX, this.heldPose.rotX, damp, dt);
+      this.currentPose.rotY = THREE.MathUtils.damp(this.currentPose.rotY, this.heldPose.rotY, damp, dt);
+      this.currentPose.rotZ = THREE.MathUtils.damp(this.currentPose.rotZ, this.heldPose.rotZ, damp, dt);
+      this.currentPose.scale = THREE.MathUtils.damp(this.currentPose.scale, this.heldPose.scale, damp, dt);
+
+      const bobX = isMoving ? Math.cos(walkCycle * 0.5) * 0.008 : 0;
+      const bobY = isMoving ? Math.abs(Math.sin(walkCycle * 0.5)) * -0.01 : 0;
+      this.applyHeldTransform(bobX, bobY);
+      return events;
+    }
+
+    // Ground or Thrown physics
+    const subSteps = Math.min(4, Math.max(1, Math.ceil(dt / (1 / 120))));
+    const subDt = dt / subSteps;
+
+    for (let s = 0; s < subSteps; s++) {
+      this.vy += BombProp.GRAVITY * subDt;
+      this.x += this.vx * subDt;
+      this.y += this.vy * subDt;
+      this.z += this.vz * subDt;
+
+      const pad = BombProp.COLLIDER_RADIUS + 0.12;
+      this.x = Math.max(map.bounds.min.x + pad, Math.min(map.bounds.max.x - pad, this.x));
+      this.z = Math.max(map.bounds.min.z + pad, Math.min(map.bounds.max.z - pad, this.z));
+
+      const r = BombProp.COLLIDER_RADIUS;
+      _capsuleSeg.start.set(this.x, this.y, this.z);
+      _capsuleSeg.end.set(this.x, this.y + 0.005, this.z);
+      _capsuleBox.makeEmpty();
+      _capsuleBox.expandByPoint(_capsuleSeg.start);
+      _capsuleBox.expandByScalar(r + 0.15);
+
+      let hitFloor = false;
+      map.bvh.shapecast({
+        intersectsBounds: (box) => _capsuleBox.intersectsBox(box),
+        intersectsTriangle: (tri) => {
+          const dist = tri.closestPointToSegment(_capsuleSeg, _triPoint, _segPoint);
+          if (dist >= r) return false;
+
+          _delta.subVectors(_segPoint, _triPoint);
+          const d = _delta.length();
+          if (d > 1e-6) {
+            _normal.copy(_delta).divideScalar(d);
+          } else {
+            tri.getNormal(_triNormal);
+            _normal.copy(_triNormal);
+          }
+
+          const pen = r - d;
+          _capsuleSeg.start.addScaledVector(_normal, pen);
+          _capsuleSeg.end.addScaledVector(_normal, pen);
+
+          const vn = this.vx * _normal.x + this.vy * _normal.y + this.vz * _normal.z;
+          if (vn < 0) {
+            if (_normal.y > 0.55) {
+              hitFloor = true;
+              this.vy = -vn > 1.4 ? -vn * 0.42 : 0;
+            } else {
+              this.vx -= 1.45 * vn * _normal.x;
+              this.vy -= 1.3 * vn * _normal.y;
+              this.vz -= 1.45 * vn * _normal.z;
+            }
+          } else if (_normal.y > 0.55) {
+            hitFloor = true;
+          }
+          return false;
+        },
+      });
+
+      this.x = _capsuleSeg.start.x;
+      this.y = _capsuleSeg.start.y;
+      this.z = _capsuleSeg.start.z;
+      this.grounded = hitFloor;
+
+      const damp = this.grounded ? 5.2 : 0.35;
+      const alpha = Math.exp(-damp * subDt);
+      this.vx *= alpha;
+      this.vz *= alpha;
+      const rotDamp = Math.exp((this.grounded ? -6.5 : -0.6) * subDt);
+      this.rotVelX *= rotDamp;
+      this.rotVelY *= rotDamp;
+      this.rotVelZ *= rotDamp;
+      this.meshPivot.rotation.x += this.rotVelX * subDt;
+      this.meshPivot.rotation.y += this.rotVelY * subDt;
+      this.meshPivot.rotation.z += this.rotVelZ * subDt;
+    }
+
+    if (this.y < map.bounds.min.y - 5) {
+      this.x = this.spawnX;
+      this.y = this.spawnY;
+      this.z = this.spawnZ;
+      this.vx = 0;
+      this.vy = 0;
+      this.vz = 0;
+    }
+
+    this.root.position.set(this.x, this.y, this.z);
+    return events;
+  }
+
+  public dispose(): void {
+    this.root.removeFromParent();
+    for (const d of this.disposables) {
+      d.dispose();
+    }
+    this.disposables = [];
+  }
+}

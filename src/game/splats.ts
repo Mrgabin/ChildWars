@@ -30,6 +30,17 @@ interface ActiveDecal {
   createdAt: number;
 }
 
+interface ActiveSmokePuff {
+  mesh: THREE.Mesh;
+  material: THREE.MeshStandardMaterial;
+  vel: THREE.Vector3;
+  age: number;
+  maxAge: number;
+  startScale: number;
+  endScale: number;
+  startOpacity: number;
+}
+
 const _ray = new THREE.Ray();
 const _stepVec = new THREE.Vector3();
 const _lookTarget = new THREE.Vector3();
@@ -134,17 +145,88 @@ function createRandomSplatTexture(seed: number): THREE.CanvasTexture {
   return tex;
 }
 
+function createSootTexture(seed: number): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    return new THREE.CanvasTexture(canvas);
+  }
+
+  let s = (seed + 11) * 7919 + 31337;
+  const rand = () => {
+    s = (s * 9301 + 49297) % 233280;
+    return s / 233280;
+  };
+
+  const cx = size * 0.5;
+  const cy = size * 0.5;
+  ctx.clearRect(0, 0, size, size);
+
+  // Soft wispy central soot & smoke cloud dispersion
+  const puffs = 10;
+  for (let i = 0; i < puffs; i++) {
+    const angle = (i / puffs) * Math.PI * 2 + rand() * 0.6;
+    const dist = i === 0 ? 0 : size * (0.06 + rand() * 0.17);
+    const px = cx + Math.cos(angle) * dist;
+    const py = cy + Math.sin(angle) * dist;
+    const r = size * (i === 0 ? 0.34 : 0.16 + rand() * 0.14);
+
+    const grad = ctx.createRadialGradient(px, py, r * 0.08, px, py, r);
+    const peakAlpha = i === 0 ? 0.85 : 0.48 + rand() * 0.25;
+    grad.addColorStop(0, `rgba(255, 255, 255, ${peakAlpha.toFixed(2)})`);
+    grad.addColorStop(0.45, `rgba(255, 255, 255, ${(peakAlpha * 0.55).toFixed(2)})`);
+    grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(px, py, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Fine radial ash/cinder streaks & speckles
+  const specks = 42;
+  for (let i = 0; i < specks; i++) {
+    const angle = rand() * Math.PI * 2;
+    const dist = size * (0.14 + rand() * 0.31);
+    const sx = cx + Math.cos(angle) * dist;
+    const sy = cy + Math.sin(angle) * dist;
+    const rx = 2 + rand() * 8;
+    const ry = 1 + rand() * 3.5;
+
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.rotate(angle);
+    ctx.fillStyle = `rgba(255, 255, 255, ${(0.18 + rand() * 0.35).toFixed(2)})`;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export class WaterSplatSystem {
   private scene: THREE.Scene;
   private pearlGeometry: THREE.BufferGeometry;
+  private smokeGeometry: THREE.BufferGeometry;
   private splatTextures: THREE.CanvasTexture[] = [];
+  private sootTextures: THREE.CanvasTexture[] = [];
   private pearls: ActivePearl[] = [];
   private decals: ActiveDecal[] = [];
+  private ashDecals: ActiveDecal[] = [];
+  private smokePuffs: ActiveSmokePuff[] = [];
   private colorCursor = 0;
   private maxDecals = 64;
   private splatScale = 1;
 
-  private static readonly MAX_PEARLS = 24;
+  private static readonly MAX_PEARLS = 52;
+  private static readonly MAX_ASH_DECALS = 72;
   private static readonly PEARL_SPEED = 28;
   private static readonly PEARL_GRAVITY = -9.5;
 
@@ -153,9 +235,13 @@ export class WaterSplatSystem {
     // Elongated bead/pearl geometry (stretched along +Z so lookAt aims tip forward)
     this.pearlGeometry = new THREE.SphereGeometry(0.022, 10, 8);
     this.pearlGeometry.scale(1, 1, 2.75);
+    this.smokeGeometry = new THREE.SphereGeometry(0.28, 10, 8);
 
     for (let i = 0; i < 8; i++) {
       this.splatTextures.push(createRandomSplatTexture(i));
+    }
+    for (let i = 0; i < 4; i++) {
+      this.sootTextures.push(createSootTexture(i));
     }
   }
 
@@ -234,6 +320,185 @@ export class WaterSplatSystem {
     });
   }
 
+  public spawnExplosion(
+    origin: THREE.Vector3,
+    map: LoadedMap,
+    randomProps?: RandomPropManager | null,
+  ): void {
+    // 1. Expanding blast flash + billowing ash/smoke puffs
+    const flashMat = new THREE.MeshStandardMaterial({
+      color: 0xffb347,
+      emissive: 0xff6a00,
+      emissiveIntensity: 2.2,
+      roughness: 0.4,
+      transparent: true,
+      opacity: 0.9,
+      depthWrite: false,
+    });
+    const flashMesh = new THREE.Mesh(this.smokeGeometry, flashMat);
+    flashMesh.position.copy(origin);
+    flashMesh.scale.setScalar(0.6);
+    flashMesh.raycast = () => {};
+    this.scene.add(flashMesh);
+    this.smokePuffs.push({
+      mesh: flashMesh,
+      material: flashMat,
+      vel: new THREE.Vector3(0, 0.3, 0),
+      age: 0,
+      maxAge: 0.22,
+      startScale: 0.6,
+      endScale: 3.4,
+      startOpacity: 0.92,
+    });
+
+    for (let i = 0; i < 14; i++) {
+      const dark = Math.random() < 0.7;
+      const mat = new THREE.MeshStandardMaterial({
+        color: dark ? 0x1a1a1d : 0x3a3734,
+        roughness: 0.95,
+        metalness: 0.0,
+        transparent: true,
+        opacity: 0.58,
+        depthWrite: false,
+      });
+      const puff = new THREE.Mesh(this.smokeGeometry, mat);
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 1.2 + Math.random() * 3.4;
+      puff.position.set(
+        origin.x + (Math.random() - 0.5) * 0.35,
+        origin.y + Math.random() * 0.25,
+        origin.z + (Math.random() - 0.5) * 0.35,
+      );
+      puff.raycast = () => {};
+      this.scene.add(puff);
+      this.smokePuffs.push({
+        mesh: puff,
+        material: mat,
+        vel: new THREE.Vector3(Math.cos(ang) * spd, 0.9 + Math.random() * 2.1, Math.sin(ang) * spd),
+        age: 0,
+        maxAge: 1.2 + Math.random() * 1.1,
+        startScale: 0.5 + Math.random() * 0.5,
+        endScale: 2.5 + Math.random() * 2.0,
+        startOpacity: 0.52 + Math.random() * 0.18,
+      });
+    }
+
+    // 2. Flying paint pearls bursting outward in 3D
+    const dir = new THREE.Vector3();
+    for (let i = 0; i < 26; i++) {
+      if (this.pearls.length >= WaterSplatSystem.MAX_PEARLS) {
+        const oldest = this.pearls.shift();
+        if (oldest) {
+          oldest.mesh.removeFromParent();
+          oldest.material.dispose();
+        }
+      }
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(THREE.MathUtils.lerp(-0.4, 0.95, Math.random()));
+      dir.set(
+        Math.sin(phi) * Math.cos(theta),
+        Math.cos(phi),
+        Math.sin(phi) * Math.sin(theta),
+      ).normalize();
+
+      const color = SPLAT_PALETTE[this.colorCursor % SPLAT_PALETTE.length];
+      this.colorCursor += 1;
+
+      const material = new THREE.MeshStandardMaterial({
+        color,
+        emissive: color,
+        emissiveIntensity: 0.38,
+        roughness: 0.14,
+        metalness: 0.05,
+        transparent: true,
+        opacity: 0.94,
+      });
+
+      const startPos = origin.clone().addScaledVector(dir, 0.1);
+      const mesh = new THREE.Mesh(this.pearlGeometry, material);
+      mesh.position.copy(startPos);
+      _lookTarget.copy(startPos).add(dir);
+      mesh.lookAt(_lookTarget);
+      this.scene.add(mesh);
+
+      const speed = 11 + Math.random() * 14;
+      this.pearls.push({
+        mesh,
+        material,
+        pos: startPos,
+        vel: dir.clone().multiplyScalar(speed),
+        color,
+        age: 0,
+      });
+    }
+
+    // 3. Radial ash/soot dispersion on nearby surfaces (floor, walls, furniture, props)
+    const ashOrigin = origin.clone();
+    ashOrigin.y += 0.12;
+    const ashRays = 22;
+    for (let i = 0; i < ashRays; i++) {
+      if (i < 4) {
+        // Guarantee downward & near-ground scorch marks around the detonation point
+        const a = (i / 4) * Math.PI * 2 + Math.random() * 0.5;
+        dir.set(Math.cos(a) * 0.35, -0.92, Math.sin(a) * 0.35).normalize();
+      } else {
+        const theta = Math.random() * Math.PI * 2;
+        const phi = Math.acos(THREE.MathUtils.lerp(-0.92, 0.78, Math.random()));
+        dir.set(
+          Math.sin(phi) * Math.cos(theta),
+          Math.cos(phi),
+          Math.sin(phi) * Math.sin(theta),
+        ).normalize();
+      }
+
+      _ray.set(ashOrigin, dir);
+      const hit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
+      const maxAshDist = 4.8;
+      if (hit && hit.distance <= maxAshDist) {
+        if (hit.face) {
+          _hitNormal.copy(hit.face.normal);
+          if (_hitNormal.dot(dir) > 0) _hitNormal.negate();
+        } else {
+          _hitNormal.copy(dir).negate();
+        }
+        _hitNormal.normalize();
+        const falloff = Math.max(0.25, 1 - hit.distance / maxAshDist);
+        this.createAshDecal(hit.point, _hitNormal, falloff, map);
+      }
+
+      const propHit = randomProps?.raycastProjectile(ashOrigin, dir, maxAshDist) ?? null;
+      if (propHit && (!hit || propHit.distance < hit.distance)) {
+        const falloff = Math.max(0.3, 1 - propHit.distance / maxAshDist);
+        this.createPropAshDecal(propHit, falloff);
+      }
+    }
+
+    // 4. Immediate close-range paint splatters in the blast zone
+    for (let i = 0; i < 12; i++) {
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(THREE.MathUtils.lerp(-0.85, 0.8, Math.random()));
+      dir.set(
+        Math.sin(phi) * Math.cos(theta),
+        Math.cos(phi),
+        Math.sin(phi) * Math.sin(theta),
+      ).normalize();
+      _ray.set(ashOrigin, dir);
+      const hit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
+      if (hit && hit.distance <= 3.8) {
+        if (hit.face) {
+          _hitNormal.copy(hit.face.normal);
+          if (_hitNormal.dot(dir) > 0) _hitNormal.negate();
+        } else {
+          _hitNormal.copy(dir).negate();
+        }
+        _hitNormal.normalize();
+        const color = SPLAT_PALETTE[this.colorCursor % SPLAT_PALETTE.length];
+        this.colorCursor += 1;
+        this.createConformalSplat(hit.point, _hitNormal, color, map);
+      }
+    }
+  }
+
   public update(dt: number, map: LoadedMap, randomProps?: RandomPropManager | null): void {
     for (let i = this.pearls.length - 1; i >= 0; i--) {
       const p = this.pearls[i];
@@ -285,6 +550,23 @@ export class WaterSplatSystem {
       p.mesh.position.copy(p.pos);
       _lookTarget.copy(p.pos).add(p.vel);
       p.mesh.lookAt(_lookTarget);
+    }
+
+    for (let i = this.smokePuffs.length - 1; i >= 0; i--) {
+      const puff = this.smokePuffs[i];
+      puff.age += dt;
+      if (puff.age >= puff.maxAge) {
+        puff.mesh.removeFromParent();
+        puff.material.dispose();
+        this.smokePuffs.splice(i, 1);
+        continue;
+      }
+      const t = puff.age / puff.maxAge;
+      puff.mesh.position.addScaledVector(puff.vel, dt);
+      puff.vel.multiplyScalar(Math.exp(-2.1 * dt));
+      const scale = THREE.MathUtils.lerp(puff.startScale, puff.endScale, 1 - Math.pow(1 - t, 2));
+      puff.mesh.scale.setScalar(scale);
+      puff.material.opacity = puff.startOpacity * (1 - t);
     }
   }
 
@@ -463,6 +745,175 @@ export class WaterSplatSystem {
     prop.addAttachedDecal(decalMesh, decalGeom, material);
   }
 
+  private createAshDecal(
+    hitPoint: THREE.Vector3,
+    hitNormal: THREE.Vector3,
+    intensity: number,
+    map: LoadedMap,
+  ): void {
+    while (this.ashDecals.length >= WaterSplatSystem.MAX_ASH_DECALS) {
+      const oldest = this.ashDecals.shift();
+      if (oldest) {
+        oldest.mesh.removeFromParent();
+        oldest.geometry.dispose();
+        oldest.material.dispose();
+      }
+    }
+
+    const baseSize = (0.95 + Math.random() * 1.1) * (0.65 + 0.55 * intensity);
+    const size = new THREE.Vector3(baseSize, baseSize, 0.28);
+
+    _helper.position.copy(hitPoint);
+    _lookTarget.copy(hitPoint).add(hitNormal);
+    _helper.lookAt(_lookTarget);
+    _helper.rotateZ(Math.random() * Math.PI * 2);
+
+    const halfMax = baseSize * 0.72;
+    _decalBox.min.set(hitPoint.x - halfMax, hitPoint.y - halfMax, hitPoint.z - halfMax);
+    _decalBox.max.set(hitPoint.x + halfMax, hitPoint.y + halfMax, hitPoint.z + halfMax);
+
+    const posArr: number[] = [];
+    const normArr: number[] = [];
+
+    map.bvh.shapecast({
+      intersectsBounds: (box) => _decalBox.intersectsBox(box),
+      intersectsTriangle: (tri) => {
+        _v0.copy(tri.a);
+        _v1.copy(tri.b);
+        _v2.copy(tri.c);
+        _e1.subVectors(_v1, _v0);
+        _e2.subVectors(_v2, _v0);
+        _triNormal.crossVectors(_e1, _e2);
+        const len = _triNormal.length();
+        if (len < 1e-8) return false;
+        _triNormal.divideScalar(len);
+
+        posArr.push(_v0.x, _v0.y, _v0.z, _v1.x, _v1.y, _v1.z, _v2.x, _v2.y, _v2.z);
+        normArr.push(
+          _triNormal.x,
+          _triNormal.y,
+          _triNormal.z,
+          _triNormal.x,
+          _triNormal.y,
+          _triNormal.z,
+          _triNormal.x,
+          _triNormal.y,
+          _triNormal.z,
+        );
+        return false;
+      },
+    });
+
+    if (posArr.length === 0) return;
+
+    const localSurface = new THREE.BufferGeometry();
+    localSurface.setAttribute('position', new THREE.Float32BufferAttribute(posArr, 3));
+    localSurface.setAttribute('normal', new THREE.Float32BufferAttribute(normArr, 3));
+
+    const proxyMesh = new THREE.Mesh(localSurface);
+    proxyMesh.updateMatrixWorld(true);
+
+    const decalGeom = new DecalGeometry(proxyMesh, hitPoint, _helper.rotation, size);
+    localSurface.dispose();
+
+    const posAttr = decalGeom.attributes.position;
+    if (!posAttr || posAttr.count === 0) {
+      decalGeom.dispose();
+      return;
+    }
+
+    for (let i = 0; i < posAttr.count; i++) {
+      posAttr.setXYZ(
+        i,
+        posAttr.getX(i) + hitNormal.x * 0.0014,
+        posAttr.getY(i) + hitNormal.y * 0.0014,
+        posAttr.getZ(i) + hitNormal.z * 0.0014,
+      );
+    }
+    posAttr.needsUpdate = true;
+
+    const tex = this.sootTextures[Math.floor(Math.random() * this.sootTextures.length)];
+    const material = new THREE.MeshStandardMaterial({
+      color: Math.random() < 0.5 ? 0x101114 : 0x1a1715,
+      map: tex,
+      transparent: true,
+      opacity: THREE.MathUtils.clamp(0.32 + intensity * 0.48, 0.25, 0.8),
+      depthWrite: false,
+      roughness: 0.96,
+      metalness: 0.0,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+
+    const decalMesh = new THREE.Mesh(decalGeom, material);
+    decalMesh.renderOrder = 1;
+    this.scene.add(decalMesh);
+
+    this.ashDecals.push({
+      mesh: decalMesh,
+      geometry: decalGeom,
+      material,
+      createdAt: performance.now(),
+    });
+  }
+
+  private createPropAshDecal(propHit: PropProjectileHit, intensity: number): void {
+    const prop = propHit.prop;
+    const hitPoint = propHit.point;
+    const hitNormal = propHit.normal;
+    const maxSplat = Math.max(0.2, prop.radius * 1.8);
+    const splatSize = Math.min(maxSplat, (0.35 + Math.random() * 0.25) * (0.7 + intensity * 0.5));
+    const size = new THREE.Vector3(splatSize, splatSize, Math.min(0.2, prop.radius * 1.1));
+
+    _helper.position.copy(hitPoint);
+    _lookTarget.copy(hitPoint).add(hitNormal);
+    _helper.lookAt(_lookTarget);
+    _helper.rotateZ(Math.random() * Math.PI * 2);
+
+    propHit.hitMesh.updateMatrixWorld(true);
+    const decalGeom = new DecalGeometry(propHit.hitMesh, hitPoint, _helper.rotation, size);
+    const posAttr = decalGeom.attributes.position;
+    if (!posAttr || posAttr.count === 0) {
+      decalGeom.dispose();
+      return;
+    }
+
+    for (let i = 0; i < posAttr.count; i++) {
+      posAttr.setXYZ(
+        i,
+        posAttr.getX(i) + hitNormal.x * 0.0018,
+        posAttr.getY(i) + hitNormal.y * 0.0018,
+        posAttr.getZ(i) + hitNormal.z * 0.0018,
+      );
+    }
+    _invMatrix.copy(propHit.hitMesh.matrixWorld).invert();
+    decalGeom.applyMatrix4(_invMatrix);
+    decalGeom.computeBoundingSphere();
+
+    const tex = this.sootTextures[Math.floor(Math.random() * this.sootTextures.length)];
+    const material = new THREE.MeshStandardMaterial({
+      color: 0x121214,
+      map: tex,
+      transparent: true,
+      opacity: THREE.MathUtils.clamp(0.35 + intensity * 0.45, 0.25, 0.78),
+      depthWrite: false,
+      roughness: 0.96,
+      metalness: 0.0,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+
+    const decalMesh = new THREE.Mesh(decalGeom, material);
+    decalMesh.renderOrder = 1;
+    decalMesh.raycast = () => {};
+    propHit.hitMesh.add(decalMesh);
+    prop.addAttachedDecal(decalMesh, decalGeom, material);
+  }
+
   public clear(randomProps?: RandomPropManager | null): void {
     for (const p of this.pearls) {
       p.mesh.removeFromParent();
@@ -477,15 +928,33 @@ export class WaterSplatSystem {
     }
     this.decals = [];
 
+    for (const a of this.ashDecals) {
+      a.mesh.removeFromParent();
+      a.geometry.dispose();
+      a.material.dispose();
+    }
+    this.ashDecals = [];
+
+    for (const s of this.smokePuffs) {
+      s.mesh.removeFromParent();
+      s.material.dispose();
+    }
+    this.smokePuffs = [];
+
     randomProps?.clearAllDecals();
   }
 
   public dispose(): void {
     this.clear();
     this.pearlGeometry.dispose();
+    this.smokeGeometry.dispose();
     for (const t of this.splatTextures) {
       t.dispose();
     }
     this.splatTextures = [];
+    for (const t of this.sootTextures) {
+      t.dispose();
+    }
+    this.sootTextures = [];
   }
 }

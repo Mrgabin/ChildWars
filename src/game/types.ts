@@ -1,5 +1,7 @@
 export type GamePhase = 'playing' | 'paused';
 
+export type AimMode = 'hold' | 'toggle';
+
 export interface AudioVolumes {
   ambiance: number;
   musique: number;
@@ -13,6 +15,7 @@ export interface GameSettings {
   splatScale: number;
   mouseSensitivity: number;
   fov: number;
+  aimMode: AimMode;
 }
 
 export const DEFAULT_GAME_SETTINGS: GameSettings = {
@@ -20,6 +23,7 @@ export const DEFAULT_GAME_SETTINGS: GameSettings = {
   splatScale: 1,
   mouseSensitivity: 1,
   fov: 75,
+  aimMode: 'hold',
 };
 
 export interface HeldPose {
@@ -32,7 +36,7 @@ export interface HeldPose {
   scale: number;
 }
 
-export type WeaponKind = 'watergun' | 'woodgun';
+export type WeaponKind = 'watergun' | 'woodgun' | 'nerfgun' | 'knife' | 'bomb' | 'dart';
 
 export interface HudState {
   pointerLocked: boolean;
@@ -41,6 +45,8 @@ export interface HudState {
   noclip: boolean;
   crouching: boolean;
   sprinting: boolean;
+  activeSlot: 1 | 2;
+  slot2Label: string | null;
   heldWeaponKind: WeaponKind | null;
   heldItemLabel: string | null;
   pickupPromptLabel: string | null;
@@ -50,9 +56,16 @@ export interface HudState {
   heldPropScale: number;
   heldPropSizeMeters: number;
   aimingGun: boolean;
+  aimMode: AimMode;
   waterGunAmmo: number;
   waterGunMaxAmmo: number;
   reloadingWaterGun: boolean;
+  bombArmed: boolean;
+  bombFuseRemaining: number;
+  playerPain: number;
+  playerMaxPain: number;
+  damageFlash: number;
+  eliminated: boolean;
   x: number;
   y: number;
   z: number;

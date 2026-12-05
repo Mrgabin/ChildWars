@@ -5,6 +5,7 @@ import type { HeldPose, WeaponKind } from './types';
 import type { LoadedMap } from './world';
 import watergunUrl from './Objet/utiliter/watergun.glb?url';
 import woodgunUrl from './Objet/utiliter/woodgun.glb?url';
+import nerfgunUrl from './Objet/utiliter/nerf_jolt_pistol.glb?url';
 
 export const DEFAULT_HELD_POSE: HeldPose = {
   posX: 0.28,
@@ -46,6 +47,26 @@ export const DEFAULT_WOODGUN_AIM_POSE: HeldPose = {
   scale: 0.92,
 };
 
+export const DEFAULT_NERFGUN_HELD_POSE: HeldPose = {
+  posX: 0.27,
+  posY: -0.19,
+  posZ: -0.48,
+  rotX: -14,
+  rotY: -174,
+  rotZ: -4,
+  scale: 0.95,
+};
+
+export const DEFAULT_NERFGUN_AIM_POSE: HeldPose = {
+  posX: 0.12,
+  posY: -0.17,
+  posZ: -0.4,
+  rotX: -16,
+  rotY: -170,
+  rotZ: 0,
+  scale: 0.95,
+};
+
 interface WeaponSpec {
   url: string;
   label: string;
@@ -60,7 +81,9 @@ interface WeaponSpec {
   defaultAimPose: HeldPose;
 }
 
-const WEAPON_SPECS: Record<WeaponKind, WeaponSpec> = {
+type GunKind = 'watergun' | 'woodgun' | 'nerfgun';
+
+const WEAPON_SPECS: Record<GunKind, WeaponSpec> = {
   watergun: {
     url: watergunUrl,
     label: 'Pistolet à eau',
@@ -87,9 +110,22 @@ const WEAPON_SPECS: Record<WeaponKind, WeaponSpec> = {
     defaultHeldPose: DEFAULT_WOODGUN_HELD_POSE,
     defaultAimPose: DEFAULT_WOODGUN_AIM_POSE,
   },
+  nerfgun: {
+    url: nerfgunUrl,
+    label: 'Pistolet Nerf',
+    promptLabel: 'le pistolet Nerf',
+    targetSize: 0.28,
+    preRotY: 0,
+    muzzleLocal: [0, 0.045, 0.14],
+    maxAmmo: 6,
+    reloadDuration: 1.4,
+    fireCooldown: 0.22,
+    defaultHeldPose: DEFAULT_NERFGUN_HELD_POSE,
+    defaultAimPose: DEFAULT_NERFGUN_AIM_POSE,
+  },
 };
 
-export type WaterGunState = 'ground' | 'held';
+export type WaterGunState = 'ground' | 'held' | 'stashed';
 
 const _capsuleSeg = new THREE.Line3();
 const _capsuleBox = new THREE.Box3();
@@ -105,7 +141,7 @@ const _down = new THREE.Vector3(0, -1, 0);
 const _up = new THREE.Vector3(0, 1, 0);
 
 export class WaterGunProp {
-  public readonly kind: WeaponKind;
+  public readonly kind: GunKind;
   public readonly label: string;
   public readonly promptLabel: string;
   public readonly maxAmmo: number;
@@ -154,7 +190,7 @@ export class WaterGunProp {
   private outlineMeshes: THREE.Mesh[] = [];
   private disposables: { dispose: () => void }[] = [];
 
-  private constructor(kind: WeaponKind, spec: WeaponSpec) {
+  private constructor(kind: GunKind, spec: WeaponSpec) {
     this.kind = kind;
     this.label = spec.label;
     this.promptLabel = spec.promptLabel;
@@ -170,7 +206,7 @@ export class WaterGunProp {
   }
 
   public static async load(
-    kind: WeaponKind,
+    kind: GunKind,
     scene: THREE.Scene,
     map: LoadedMap,
     maxAnisotropy: number,
@@ -310,6 +346,10 @@ export class WaterGunProp {
       [-1.4, 1.2],
       [2.1, -1.3],
       [-2.1, -1.3],
+      [0.85, 2.0],
+      [-0.85, 2.0],
+      [2.4, 0.4],
+      [-2.4, 0.4],
     ];
 
     for (const [ox, oz] of candidates) {
@@ -509,6 +549,38 @@ export class WaterGunProp {
     this.applyHeldTransform(0, 0);
   }
 
+  public stash(): void {
+    if (this.state !== 'held') return;
+    this.state = 'stashed';
+    this.aiming = false;
+    this.reloadTimer = 0;
+    this.recoilKick = 0;
+    this.root.removeFromParent();
+  }
+
+  public unstash(camera: THREE.Camera): void {
+    if (this.state !== 'stashed') return;
+    this.state = 'held';
+    this.aiming = false;
+    this.currentPose = {
+      ...this.heldPose,
+      posY: this.heldPose.posY - 0.14,
+      rotX: this.heldPose.rotX + 18,
+    };
+    this.root.removeFromParent();
+    camera.add(this.root);
+    this.applyHeldTransform(0, 0);
+  }
+
+  public applyBlastImpulse(impulseDir: THREE.Vector3, strength: number): void {
+    if (this.state !== 'ground') return;
+    this.vx += impulseDir.x * strength;
+    this.vy += Math.max(1.2, impulseDir.y * strength * 0.7 + 1.8);
+    this.vz += impulseDir.z * strength;
+    this.angVel += (Math.random() - 0.5) * 6;
+    this.grounded = false;
+  }
+
   public drop(
     scene: THREE.Scene,
     camera: THREE.Camera,
@@ -516,7 +588,7 @@ export class WaterGunProp {
     yaw: number,
     pitch: number,
   ): void {
-    if (this.state !== 'held') return;
+    if (this.state !== 'held' && this.state !== 'stashed') return;
     this.state = 'ground';
     this.aiming = false;
     this.reloadTimer = 0;
@@ -552,6 +624,7 @@ export class WaterGunProp {
     walkCycle: number,
     isMoving: boolean,
   ): void {
+    if (this.state === 'stashed') return;
     if (this.state === 'held') {
       if (this.fireCooldownTimer > 0) {
         this.fireCooldownTimer = Math.max(0, this.fireCooldownTimer - dt);

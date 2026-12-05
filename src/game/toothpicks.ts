@@ -31,7 +31,7 @@ export class ToothpickSystem {
   private stuck: StuckToothpick[] = [];
   private disposables: { dispose: () => void }[] = [];
 
-  private static readonly MAX_FLYING = 32;
+  private static readonly MAX_FLYING = 64;
   private static readonly MAX_STUCK = 50;
   private static readonly SPEED = 34;
   private static readonly GRAVITY = -9.5;
@@ -191,6 +191,39 @@ export class ToothpickSystem {
       vel: direction.clone().normalize().multiplyScalar(ToothpickSystem.SPEED),
       age: 0,
     });
+  }
+
+  public spawnExplosionBurst(origin: THREE.Vector3, count = 24): void {
+    const dir = new THREE.Vector3();
+    for (let i = 0; i < count; i++) {
+      if (this.flying.length >= ToothpickSystem.MAX_FLYING) {
+        const oldest = this.flying.shift();
+        if (oldest) oldest.mesh.removeFromParent();
+      }
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(THREE.MathUtils.lerp(-0.35, 0.96, Math.random()));
+      dir.set(
+        Math.sin(phi) * Math.cos(theta),
+        Math.cos(phi),
+        Math.sin(phi) * Math.sin(theta),
+      ).normalize();
+
+      const startPos = origin.clone().addScaledVector(dir, 0.12);
+      const speed = 18 + Math.random() * 16;
+
+      const mesh = this.prototype.clone(true);
+      mesh.position.copy(startPos);
+      _lookTarget.copy(startPos).add(dir);
+      mesh.lookAt(_lookTarget);
+      this.scene.add(mesh);
+
+      this.flying.push({
+        mesh,
+        pos: startPos,
+        vel: dir.clone().multiplyScalar(speed),
+        age: 0,
+      });
+    }
   }
 
   public update(dt: number, map: LoadedMap, randomProps?: RandomPropManager | null): void {

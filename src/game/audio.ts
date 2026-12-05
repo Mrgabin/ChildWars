@@ -13,8 +13,8 @@ import dropUrl from './song/drop.mp4?url';
 import watergunEquipUrl from './song/watergun/Équipement du watergun.mp4?url';
 import watergunReloadUrl from './song/watergun/Un rechargement pistolet à haut.mp4?url';
 import watergunShootUrl from './song/watergun/tire.mp4?url';
-import woodgunReloadUrl from './song/woodgun /recharge.mp4?url';
-import woodgunShootUrl from './song/woodgun /tire.mp4?url';
+import woodgunReloadUrl from './song/woodgun/recharge.mp4?url';
+import woodgunShootUrl from './song/woodgun/tire.mp4?url';
 import recupeUrl from './song/recupe.mp4?url';
 
 const musicModules = import.meta.glob('./song/music/*.{mp4,mp3,wav,ogg,m4a,webm}', {
@@ -64,6 +64,8 @@ export class SoundEngine {
   private ambientDesired = false;
   private disposed = false;
   private currentMode: MovementAudioMode = 'idle';
+  private sfxCtx: AudioContext | null = null;
+  private noiseBuffer: AudioBuffer | null = null;
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -216,6 +218,29 @@ export class SoundEngine {
     }
     this.primeOneShot(this.dropAudio);
     this.primeOneShot(this.recupeAudio);
+    this.ensureSfxContext();
+  }
+
+  private ensureSfxContext(): AudioContext | null {
+    if (typeof window === 'undefined' || this.disposed) return null;
+    if (!this.sfxCtx) {
+      const Ctx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctx) return null;
+      this.sfxCtx = new Ctx();
+      const length = Math.floor(this.sfxCtx.sampleRate * 1.4);
+      const buffer = this.sfxCtx.createBuffer(1, length, this.sfxCtx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < length; i++) {
+        data[i] = Math.random() * 2 - 1;
+      }
+      this.noiseBuffer = buffer;
+    }
+    if (this.sfxCtx.state === 'suspended') {
+      this.sfxCtx.resume().catch(() => {});
+    }
+    return this.sfxCtx;
   }
 
   private primeElement(el: HTMLAudioElement | null, activeForMode: MovementAudioMode): void {
@@ -362,6 +387,230 @@ export class SoundEngine {
     this.playOneShot(this.recupeAudio);
   }
 
+  public playKnifeSlash(hit = false): void {
+    const ctx = this.ensureSfxContext();
+    if (!ctx || !this.noiseBuffer) return;
+    const vol = Math.max(0, Math.min(1, this.volumes.armes));
+    if (vol <= 0.001) return;
+
+    const now = ctx.currentTime;
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.Q.setValueAtTime(1.8, now);
+    filter.frequency.setValueAtTime(1600, now);
+    filter.frequency.exponentialRampToValueAtTime(380, now + 0.14);
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.28 * vol, now + 0.025);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    src.start(now);
+    src.stop(now + 0.17);
+
+    if (hit) {
+      const thud = ctx.createOscillator();
+      const thudGain = ctx.createGain();
+      thud.type = 'triangle';
+      thud.frequency.setValueAtTime(190, now);
+      thud.frequency.exponentialRampToValueAtTime(65, now + 0.09);
+      thudGain.gain.setValueAtTime(0.32 * vol, now);
+      thudGain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+      thud.connect(thudGain);
+      thudGain.connect(ctx.destination);
+      thud.start(now);
+      thud.stop(now + 0.11);
+    }
+  }
+
+  public playBombArm(): void {
+    const ctx = this.ensureSfxContext();
+    if (!ctx) return;
+    const vol = Math.max(0, Math.min(1, this.volumes.armes));
+    if (vol <= 0.001) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(920, now);
+    osc.frequency.exponentialRampToValueAtTime(1480, now + 0.045);
+    gain.gain.setValueAtTime(0.14 * vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.09);
+  }
+
+  public playBombTick(urgent = false): void {
+    const ctx = this.ensureSfxContext();
+    if (!ctx) return;
+    const vol = Math.max(0, Math.min(1, this.volumes.armes));
+    if (vol <= 0.001) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(urgent ? 1320 : 880, now);
+    gain.gain.setValueAtTime((urgent ? 0.12 : 0.07) * vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.05);
+  }
+
+  public playBombExplosion(): void {
+    const ctx = this.ensureSfxContext();
+    if (!ctx || !this.noiseBuffer) return;
+    const vol = Math.max(0, Math.min(1, this.volumes.armes));
+    if (vol <= 0.001) return;
+
+    const now = ctx.currentTime;
+
+    // Deep sub-bass punch
+    const sub = ctx.createOscillator();
+    const subGain = ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(125, now);
+    sub.frequency.exponentialRampToValueAtTime(28, now + 0.55);
+    subGain.gain.setValueAtTime(0.65 * vol, now);
+    subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.65);
+    sub.connect(subGain);
+    subGain.connect(ctx.destination);
+    sub.start(now);
+    sub.stop(now + 0.68);
+
+    // Filtered noise blast wave
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(2400, now);
+    filter.frequency.exponentialRampToValueAtTime(160, now + 1.1);
+
+    const noiseGain = ctx.createGain();
+    noiseGain.gain.setValueAtTime(0.62 * vol, now);
+    noiseGain.gain.exponentialRampToValueAtTime(0.001, now + 1.2);
+
+    src.connect(filter);
+    filter.connect(noiseGain);
+    noiseGain.connect(ctx.destination);
+    src.start(now);
+    src.stop(now + 1.25);
+  }
+
+  public playNerfShoot(): void {
+    const ctx = this.ensureSfxContext();
+    if (!ctx || !this.noiseBuffer) return;
+    const vol = Math.max(0, Math.min(1, this.volumes.armes));
+    if (vol <= 0.001) return;
+
+    const now = ctx.currentTime;
+    // Spring plunger pop
+    const osc = ctx.createOscillator();
+    const oscGain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(340, now);
+    osc.frequency.exponentialRampToValueAtTime(110, now + 0.09);
+    oscGain.gain.setValueAtTime(0.32 * vol, now);
+    oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+    osc.connect(oscGain);
+    oscGain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.11);
+
+    // Air puff
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(1100, now);
+    filter.Q.setValueAtTime(1.5, now);
+    const nGain = ctx.createGain();
+    nGain.gain.setValueAtTime(0.22 * vol, now);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+    src.connect(filter);
+    filter.connect(nGain);
+    nGain.connect(ctx.destination);
+    src.start(now);
+    src.stop(now + 0.09);
+  }
+
+  public playNerfReload(): void {
+    const ctx = this.ensureSfxContext();
+    if (!ctx) return;
+    const vol = Math.max(0, Math.min(1, this.volumes.armes));
+    if (vol <= 0.001) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(240, now);
+    osc.frequency.setValueAtTime(420, now + 0.12);
+    gain.gain.setValueAtTime(0.12 * vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.24);
+  }
+
+  public playDartThrow(): void {
+    const ctx = this.ensureSfxContext();
+    if (!ctx || !this.noiseBuffer) return;
+    const vol = Math.max(0, Math.min(1, this.volumes.armes));
+    if (vol <= 0.001) return;
+
+    const now = ctx.currentTime;
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.Q.setValueAtTime(2.6, now);
+    filter.frequency.setValueAtTime(2200, now);
+    filter.frequency.exponentialRampToValueAtTime(650, now + 0.14);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.26 * vol, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    src.start(now);
+    src.stop(now + 0.17);
+  }
+
+  public playDartImpact(): void {
+    const ctx = this.ensureSfxContext();
+    if (!ctx) return;
+    const vol = Math.max(0, Math.min(1, this.volumes.armes));
+    if (vol <= 0.001) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(280, now);
+    osc.frequency.exponentialRampToValueAtTime(70, now + 0.08);
+    gain.gain.setValueAtTime(0.38 * vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.11);
+  }
+
   public stopMovement(): void {
     this.currentMode = 'idle';
     this.pauseTrack(this.walkAudio);
@@ -427,5 +676,10 @@ export class SoundEngine {
     this.woodgunShootPool = [];
     this.dropAudio = null;
     this.recupeAudio = null;
+    if (this.sfxCtx) {
+      this.sfxCtx.close().catch(() => {});
+      this.sfxCtx = null;
+    }
+    this.noiseBuffer = null;
   }
 }

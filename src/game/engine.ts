@@ -1,9 +1,13 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { SoundEngine, type MovementAudioMode } from './audio';
+import { BombProp } from './bomb';
+import { DartProp } from './dart';
 import { WaterGunProp } from './item';
+import { KnifeProp } from './knife';
+import { NerfDartSystem } from './nerfDarts';
 import { FirstPersonController, type StepEvent } from './physics';
-import { RandomPropManager } from './props';
+import { RandomProp, RandomPropManager } from './props';
 import { WaterSplatSystem } from './splats';
 import { ToothpickSystem } from './toothpicks';
 import {
@@ -22,6 +26,12 @@ export interface EngineCallbacks {
   onRequestPause: () => void;
 }
 
+type Slot2Item =
+  | { kind: 'weapon'; weapon: WaterGunProp }
+  | { kind: 'bomb'; bomb: BombProp }
+  | { kind: 'dart'; dart: DartProp }
+  | { kind: 'prop'; prop: RandomProp };
+
 export class GameEngine {
   private container: HTMLElement;
   private callbacks: EngineCallbacks;
@@ -31,12 +41,19 @@ export class GameEngine {
   private camera: THREE.PerspectiveCamera;
   private envRenderTarget: THREE.WebGLRenderTarget;
   private map: LoadedMap | null = null;
+  private knife: KnifeProp | null = null;
+  private bomb: BombProp | null = null;
+  private dart: DartProp | null = null;
   private weapons: WaterGunProp[] = [];
   private randomProps: RandomPropManager | null = null;
   private splats: WaterSplatSystem;
   private toothpicks: ToothpickSystem | null = null;
+  private nerfDarts: NerfDartSystem | null = null;
   private controller = new FirstPersonController();
   private sound = new SoundEngine();
+
+  private activeSlot: 1 | 2 = 1;
+  private slot2Item: Slot2Item | null = null;
 
   private isSoftwareGl: boolean;
   private phase: GamePhase = 'playing';
@@ -53,6 +70,7 @@ export class GameEngine {
   private ctrlDown = false;
   private jumpQueued = false;
   private isDraggingLook = false;
+  private rightMouseDown = false;
   private pointerDownOnCanvas = false;
   private pointerDownX = 0;
   private pointerDownY = 0;
@@ -65,6 +83,11 @@ export class GameEngine {
   private settings: GameSettings = { ...DEFAULT_GAME_SETTINGS };
   private loaded = false;
   private loadError: string | null = null;
+
+  private playerPain = 0;
+  private static readonly PLAYER_MAX_PAIN = 100;
+  private damageFlash = 0;
+  private eliminatedTimer = 0;
 
   private clock = new THREE.Clock();
   private frameId = 0;
@@ -167,10 +190,69 @@ export class GameEngine {
       this.weapons.push(woodGun);
       avoidSpots.push(new THREE.Vector3(woodGun.x, woodGun.y, woodGun.z));
 
+      const nerfGun = await WaterGunProp.load(
+        'nerfgun',
+        this.scene,
+        loadedMap,
+        maxAniso,
+        this.isSoftwareGl,
+        avoidSpots,
+      );
+      if (this.disposed) {
+        nerfGun.dispose();
+        return;
+      }
+      this.weapons.push(nerfGun);
+      avoidSpots.push(new THREE.Vector3(nerfGun.x, nerfGun.y, nerfGun.z));
+
+      const bomb = await BombProp.load(
+        this.scene,
+        loadedMap,
+        maxAniso,
+        this.isSoftwareGl,
+        avoidSpots,
+      );
+      if (this.disposed) {
+        bomb.dispose();
+        return;
+      }
+      this.bomb = bomb;
+      avoidSpots.push(new THREE.Vector3(bomb.x, bomb.y, bomb.z));
+
+      const dart = await DartProp.load(
+        this.scene,
+        loadedMap,
+        maxAniso,
+        this.isSoftwareGl,
+        avoidSpots,
+      );
+      if (this.disposed) {
+        dart.dispose();
+        return;
+      }
+      this.dart = dart;
+      avoidSpots.push(new THREE.Vector3(dart.x, dart.y, dart.z));
+
+      const knife = await KnifeProp.load(maxAniso, this.isSoftwareGl);
+      if (this.disposed) {
+        knife.dispose();
+        return;
+      }
+      this.knife = knife;
+      this.activeSlot = 1;
+      this.knife.equip(this.camera);
+
       this.toothpicks = await ToothpickSystem.load(this.scene, maxAniso, this.isSoftwareGl);
       if (this.disposed) {
         this.toothpicks.dispose();
         this.toothpicks = null;
+        return;
+      }
+
+      this.nerfDarts = await NerfDartSystem.load(this.scene, maxAniso, this.isSoftwareGl);
+      if (this.disposed) {
+        this.nerfDarts.dispose();
+        this.nerfDarts = null;
         return;
       }
 
@@ -215,7 +297,42 @@ export class GameEngine {
   }
 
   private getHeldWeapon(): WaterGunProp | null {
-    return this.weapons.find((w) => w.state === 'held') ?? null;
+    if (this.activeSlot === 2 && this.slot2Item?.kind === 'weapon') {
+      return this.slot2Item.weapon;
+    }
+    return null;
+  }
+
+  private getHeldBomb(): BombProp | null {
+    if (this.activeSlot === 2 && this.slot2Item?.kind === 'bomb') {
+      return this.slot2Item.bomb;
+    }
+    return null;
+  }
+
+  private getHeldDart(): DartProp | null {
+    if (this.activeSlot === 2 && this.slot2Item?.kind === 'dart') {
+      return this.slot2Item.dart;
+    }
+    return null;
+  }
+
+  private getHeldCalibratableKind(): WeaponKind | null {
+    if (this.activeSlot === 1 && this.knife) return 'knife';
+    if (this.activeSlot === 2) {
+      if (this.slot2Item?.kind === 'weapon') return this.slot2Item.weapon.kind;
+      if (this.slot2Item?.kind === 'bomb') return 'bomb';
+      if (this.slot2Item?.kind === 'dart') return 'dart';
+    }
+    return null;
+  }
+
+  private getSlot2Label(): string | null {
+    if (!this.slot2Item) return null;
+    if (this.slot2Item.kind === 'weapon') return this.slot2Item.weapon.label;
+    if (this.slot2Item.kind === 'bomb') return this.slot2Item.bomb.label;
+    if (this.slot2Item.kind === 'dart') return this.slot2Item.dart.label;
+    return this.slot2Item.prop.label;
   }
 
   private getTargetedWeapon(): WaterGunProp | null {
@@ -228,12 +345,37 @@ export class GameEngine {
     this.lastStateEmit = now;
 
     const heldWeapon = this.getHeldWeapon();
+    const heldBomb = this.getHeldBomb();
+    const heldDart = this.getHeldDart();
+    const heldProp =
+      this.activeSlot === 2 && this.slot2Item?.kind === 'prop' ? this.slot2Item.prop : null;
+    const heldKind = this.getHeldCalibratableKind();
+
     const targetedWeapon = this.getTargetedWeapon();
-    const heldProp = this.randomProps?.heldProp ?? null;
+    const targetedBomb = this.bomb && this.bomb.canPickup() ? this.bomb : null;
+    const targetedDart = this.dart && this.dart.canPickup() ? this.dart : null;
     const pickupPromptLabel = targetedWeapon
       ? targetedWeapon.promptLabel
-      : (this.randomProps?.targetedProp?.label ?? null);
-    const heldItemLabel = heldWeapon ? heldWeapon.label : (heldProp?.label ?? null);
+      : targetedBomb
+        ? targetedBomb.promptLabel
+        : targetedDart
+          ? targetedDart.promptLabel
+          : (this.randomProps?.targetedProp?.label ?? null);
+
+    let heldItemLabel: string | null = null;
+    if (this.activeSlot === 1 && this.knife) {
+      heldItemLabel = this.knife.label;
+    } else if (heldWeapon) {
+      heldItemLabel = heldWeapon.label;
+    } else if (heldBomb) {
+      heldItemLabel = heldBomb.label;
+    } else if (heldDart) {
+      heldItemLabel = heldDart.label;
+    } else if (heldProp) {
+      heldItemLabel = heldProp.label;
+    }
+
+    const armedBomb = this.bomb && this.bomb.armed ? this.bomb : null;
 
     this.callbacks.onStateChange({
       pointerLocked: this.pointerLocked,
@@ -242,18 +384,27 @@ export class GameEngine {
       noclip: this.controller.noclip,
       crouching: this.controller.crouching,
       sprinting: this.controller.sprinting,
-      heldWeaponKind: heldWeapon?.kind ?? null,
+      activeSlot: this.activeSlot,
+      slot2Label: this.getSlot2Label(),
+      heldWeaponKind: heldKind,
       heldItemLabel,
       pickupPromptLabel,
-      calibratingGun: this.calibratingGun && Boolean(heldWeapon),
+      calibratingGun: this.calibratingGun && Boolean(heldKind),
       calibratingProp: this.calibratingGun && Boolean(heldProp),
       heldPropId: heldProp?.id ?? null,
       heldPropScale: heldProp?.scaleMultiplier ?? 1,
       heldPropSizeMeters: heldProp ? heldProp.baseTargetSize * heldProp.scaleMultiplier : 0,
       aimingGun: Boolean(heldWeapon && heldWeapon.aiming),
+      aimMode: this.settings.aimMode,
       waterGunAmmo: heldWeapon?.ammo ?? WaterGunProp.MAX_AMMO,
       waterGunMaxAmmo: heldWeapon?.maxAmmo ?? WaterGunProp.MAX_AMMO,
       reloadingWaterGun: Boolean(heldWeapon && heldWeapon.isReloading),
+      bombArmed: Boolean(armedBomb),
+      bombFuseRemaining: armedBomb ? armedBomb.fuseTimer : 0,
+      playerPain: this.playerPain,
+      playerMaxPain: GameEngine.PLAYER_MAX_PAIN,
+      damageFlash: this.damageFlash,
+      eliminated: this.eliminatedTimer > 0,
       x: this.controller.x,
       y: this.controller.y,
       z: this.controller.z,
@@ -268,41 +419,60 @@ export class GameEngine {
     this.settings = { ...next };
     this.splats.setMaxDecals(next.maxDecals);
     this.splats.setSplatScale(next.splatScale);
+    if (next.aimMode === 'hold' && !this.rightMouseDown && !this.calibratingGun) {
+      this.getHeldWeapon()?.setAiming(false);
+    }
     this.enforceImpactLimit();
+    this.emitState(true);
   }
 
   private enforceImpactLimit(): void {
-    if (!this.splats || !this.toothpicks) return;
+    if (!this.splats) return;
     const maxLimit = this.settings.maxDecals;
     while (true) {
       const decalCount = this.splats.getDecalsCount();
-      const stuckCount = this.toothpicks.getStuckCount();
-      if (decalCount + stuckCount <= maxLimit) break;
+      const toothpickCount = this.toothpicks?.getStuckCount() ?? 0;
+      const nerfDartCount = this.nerfDarts?.getStuckCount() ?? 0;
+      if (decalCount + toothpickCount + nerfDartCount <= maxLimit) break;
 
-      const oldestDecal = this.splats.getOldestDecal();
-      const oldestStuck = this.toothpicks.getOldestStuck();
+      const candidates = [
+        this.splats.getOldestDecal(),
+        this.toothpicks?.getOldestStuck() ?? null,
+        this.nerfDarts?.getOldestStuck() ?? null,
+      ].filter((c): c is { createdAt: number; remove: () => void } => c !== null);
 
-      if (!oldestDecal && !oldestStuck) break;
-
-      if (oldestDecal && (!oldestStuck || oldestDecal.createdAt <= oldestStuck.createdAt)) {
-        oldestDecal.remove();
-      } else if (oldestStuck) {
-        oldestStuck.remove();
-      }
+      if (candidates.length === 0) break;
+      candidates.sort((a, b) => a.createdAt - b.createdAt);
+      candidates[0].remove();
     }
   }
 
   public clearSplats(): void {
     this.splats.clear(this.randomProps);
     this.toothpicks?.clear();
+    this.nerfDarts?.clear();
   }
 
   public setHeldPose(kind: WeaponKind, pose: HeldPose): void {
+    if (kind === 'knife') {
+      this.knife?.setHeldPose(pose);
+      return;
+    }
+    if (kind === 'bomb') {
+      this.bomb?.setHeldPose(pose);
+      return;
+    }
+    if (kind === 'dart') {
+      this.dart?.setHeldPose(pose);
+      return;
+    }
     this.weapons.find((w) => w.kind === kind)?.setHeldPose(pose);
   }
 
   public setAimPose(kind: WeaponKind, pose: HeldPose): void {
-    this.weapons.find((w) => w.kind === kind)?.setAimPose(pose);
+    if (kind === 'watergun' || kind === 'woodgun' || kind === 'nerfgun') {
+      this.weapons.find((w) => w.kind === kind)?.setAimPose(pose);
+    }
   }
 
   public setAimingGun(active: boolean): void {
@@ -313,13 +483,16 @@ export class GameEngine {
   }
 
   public setHeldPropScale(scale: number): void {
-    if (this.randomProps?.setHeldScale(scale)) {
-      this.emitState(true);
+    if (this.activeSlot === 2 && this.slot2Item?.kind === 'prop') {
+      if (this.randomProps?.setHeldScale(scale)) {
+        this.emitState(true);
+      }
     }
   }
 
   public setCalibratingGun(active: boolean): void {
-    const hasHeld = Boolean(this.getHeldWeapon()) || Boolean(this.randomProps?.heldProp);
+    const hasHeld = Boolean(this.getHeldCalibratableKind()) ||
+      (this.activeSlot === 2 && this.slot2Item?.kind === 'prop');
     const next = active && hasHeld;
     this.calibratingGun = next;
     if (next) {
@@ -357,14 +530,92 @@ export class GameEngine {
     this.yaw = 0;
     this.pitch = -0.04;
     this.calibratingGun = false;
+    this.playerPain = 0;
+    this.damageFlash = 0;
+    this.eliminatedTimer = 0;
     this.splats.clear(this.randomProps);
     this.toothpicks?.clear();
+    this.nerfDarts?.clear();
     for (const w of this.weapons) {
       w.resetToGround(this.scene);
     }
+    this.bomb?.resetToGround(this.scene);
+    this.dart?.resetToGround(this.scene);
     this.randomProps?.resetAll(this.scene);
+    this.slot2Item = null;
+    this.activeSlot = 1;
+    this.knife?.equip(this.camera);
     this.sound.stopMovement();
     this.emitState(true);
+  }
+
+  private switchToSlot(slot: 1 | 2): void {
+    if (slot === this.activeSlot) return;
+    if (slot === 2 && !this.slot2Item) return;
+
+    this.rightMouseDown = false;
+    this.calibratingGun = false;
+
+    if (slot === 1) {
+      if (this.slot2Item) {
+        if (this.slot2Item.kind === 'weapon') {
+          this.slot2Item.weapon.stash();
+        } else if (this.slot2Item.kind === 'bomb') {
+          this.slot2Item.bomb.stash();
+        } else if (this.slot2Item.kind === 'dart') {
+          this.slot2Item.dart.stash();
+        } else {
+          this.randomProps?.stashHeld();
+        }
+      }
+      this.knife?.equip(this.camera);
+      this.activeSlot = 1;
+      this.sound.playRecupe();
+    } else if (this.slot2Item) {
+      this.knife?.holster();
+      if (this.slot2Item.kind === 'weapon') {
+        this.slot2Item.weapon.unstash(this.camera);
+        if (this.slot2Item.weapon.kind === 'watergun') {
+          this.sound.playWatergunEquip();
+        } else {
+          this.sound.playRecupe();
+        }
+      } else if (this.slot2Item.kind === 'bomb') {
+        this.slot2Item.bomb.unstash(this.camera);
+        this.sound.playRecupe();
+      } else if (this.slot2Item.kind === 'dart') {
+        this.slot2Item.dart.unstash(this.camera);
+        this.sound.playRecupe();
+      } else {
+        this.randomProps?.unstashHeld(this.camera);
+        this.sound.playRecupe();
+      }
+      this.activeSlot = 2;
+    }
+    this.emitState(true);
+  }
+
+  private dropSlot2Item(): void {
+    if (!this.slot2Item) return;
+    if (this.slot2Item.kind === 'weapon') {
+      this.slot2Item.weapon.drop(this.scene, this.camera, this.controller, this.yaw, this.pitch);
+    } else if (this.slot2Item.kind === 'bomb') {
+      this.slot2Item.bomb.drop(this.scene, this.camera, this.controller, this.yaw, this.pitch);
+    } else if (this.slot2Item.kind === 'dart') {
+      if (this.map) {
+        this.slot2Item.dart.drop(
+          this.scene,
+          this.camera,
+          this.controller,
+          this.yaw,
+          this.pitch,
+          this.map,
+        );
+      }
+    } else {
+      this.randomProps?.dropHeld(this.scene, this.camera, this.controller, this.yaw, this.pitch);
+    }
+    this.slot2Item = null;
   }
 
   public requestPointerLock(): void {
@@ -400,7 +651,11 @@ export class GameEngine {
     this.ctrlDown = false;
     this.jumpQueued = false;
     this.isDraggingLook = false;
+    this.rightMouseDown = false;
     this.pointerDownOnCanvas = false;
+    if (this.settings.aimMode === 'hold' && !this.calibratingGun) {
+      this.getHeldWeapon()?.setAiming(false);
+    }
   }
 
   private onKeyDown = (e: KeyboardEvent): void => {
@@ -436,6 +691,18 @@ export class GameEngine {
       e.preventDefault();
     }
 
+    if (this.eliminatedTimer > 0) return;
+
+    // Equipment slot switching: [1] Knife, [2] Picked-up weapon/item
+    if ((e.code === 'Digit1' || e.code === 'Numpad1') && !e.repeat) {
+      this.switchToSlot(1);
+      return;
+    }
+    if ((e.code === 'Digit2' || e.code === 'Numpad2') && !e.repeat) {
+      this.switchToSlot(2);
+      return;
+    }
+
     // Toggle noclip (passe-murs) with N
     if (e.code === 'KeyN' && !e.repeat) {
       this.controller.toggleNoclip();
@@ -445,48 +712,88 @@ export class GameEngine {
 
     // Toggle held item calibration / size editor (G)
     if (e.code === 'KeyG' && !e.repeat) {
-      if (Boolean(this.getHeldWeapon()) || Boolean(this.randomProps?.heldProp)) {
+      const hasCalibratable =
+        Boolean(this.getHeldCalibratableKind()) ||
+        (this.activeSlot === 2 && this.slot2Item?.kind === 'prop');
+      if (hasCalibratable) {
         this.setCalibratingGun(!this.calibratingGun);
       }
       return;
     }
 
-    // Pickup utility gun or random prop (E) / Drop held item (F) / Reload weapon (R)
+    // Pickup utility item or prop (E) into Slot 2 (swapping previous Slot 2 item if needed)
     if (e.code === 'KeyE' && !e.repeat) {
-      const handsFree = !this.getHeldWeapon() && !this.randomProps?.heldProp;
-      if (handsFree) {
-        const targetedWeapon = this.getTargetedWeapon();
-        if (targetedWeapon) {
-          targetedWeapon.pickup(this.camera);
+      const targetedWeapon = this.getTargetedWeapon();
+      const targetedBomb = this.bomb && this.bomb.canPickup() ? this.bomb : null;
+      const targetedDart = this.dart && this.dart.canPickup() ? this.dart : null;
+      const targetedProp = this.randomProps?.targetedProp ?? null;
+
+      if (targetedWeapon) {
+        if (this.slot2Item) this.dropSlot2Item();
+        this.knife?.holster();
+        targetedWeapon.pickup(this.camera);
+        this.slot2Item = { kind: 'weapon', weapon: targetedWeapon };
+        this.activeSlot = 2;
+        this.calibratingGun = false;
+        if (targetedWeapon.kind === 'watergun') {
+          this.sound.playWatergunEquip();
+        } else {
           this.sound.playRecupe();
-          this.emitState(true);
-        } else if (this.randomProps?.pickupTargeted(this.camera)) {
+        }
+        this.emitState(true);
+      } else if (targetedBomb) {
+        if (this.slot2Item) this.dropSlot2Item();
+        this.knife?.holster();
+        targetedBomb.pickup(this.camera);
+        this.slot2Item = { kind: 'bomb', bomb: targetedBomb };
+        this.activeSlot = 2;
+        this.calibratingGun = false;
+        this.sound.playRecupe();
+        this.emitState(true);
+      } else if (targetedDart) {
+        if (this.slot2Item) this.dropSlot2Item();
+        this.knife?.holster();
+        targetedDart.pickup(this.camera);
+        this.slot2Item = { kind: 'dart', dart: targetedDart };
+        this.activeSlot = 2;
+        this.calibratingGun = false;
+        this.sound.playRecupe();
+        this.emitState(true);
+      } else if (targetedProp) {
+        if (this.slot2Item) this.dropSlot2Item();
+        this.knife?.holster();
+        const picked = this.randomProps?.pickupTargeted(this.camera);
+        if (picked) {
+          this.slot2Item = { kind: 'prop', prop: picked };
+          this.activeSlot = 2;
+          this.calibratingGun = false;
+          this.sound.playRecupe();
           this.emitState(true);
         }
       }
       return;
     }
+
+    // Drop held Slot 2 item (F). Slot 1 Knife cannot be dropped!
     if (e.code === 'KeyF' && !e.repeat) {
-      const heldWeapon = this.getHeldWeapon();
-      if (heldWeapon) {
+      if (this.activeSlot === 2 && this.slot2Item) {
         this.calibratingGun = false;
-        heldWeapon.drop(this.scene, this.camera, this.controller, this.yaw, this.pitch);
-        this.sound.playDrop();
-        this.emitState(true);
-      } else if (
-        this.randomProps?.dropHeld(this.scene, this.camera, this.controller, this.yaw, this.pitch)
-      ) {
-        this.calibratingGun = false;
+        this.dropSlot2Item();
+        this.activeSlot = 1;
+        this.knife?.equip(this.camera);
         this.sound.playDrop();
         this.emitState(true);
       }
       return;
     }
+
     if (e.code === 'KeyR' && !e.repeat) {
       const heldWeapon = this.getHeldWeapon();
       if (heldWeapon && heldWeapon.startReload()) {
         if (heldWeapon.kind === 'watergun') {
           this.sound.playWatergunReload();
+        } else if (heldWeapon.kind === 'nerfgun') {
+          this.sound.playNerfReload();
         } else {
           this.sound.playWoodgunReload();
         }
@@ -607,6 +914,9 @@ export class GameEngine {
       if (weapon.kind === 'watergun') {
         this.splats.spawnShot(muzzlePos, shotDir);
         this.sound.playWatergunShoot();
+      } else if (weapon.kind === 'nerfgun') {
+        this.nerfDarts?.spawnShot(muzzlePos, shotDir);
+        this.sound.playNerfShoot();
       } else {
         this.toothpicks?.spawnShot(muzzlePos, shotDir);
         this.sound.playWoodgunShoot();
@@ -616,6 +926,8 @@ export class GameEngine {
       if (weapon.startReload()) {
         if (weapon.kind === 'watergun') {
           this.sound.playWatergunReload();
+        } else if (weapon.kind === 'nerfgun') {
+          this.sound.playNerfReload();
         } else {
           this.sound.playWoodgunReload();
         }
@@ -625,27 +937,203 @@ export class GameEngine {
   }
 
   private performPrimaryHandAction(): void {
-    if (this.getHeldWeapon()) {
+    if (this.eliminatedTimer > 0) return;
+
+    if (this.activeSlot === 1) {
+      if (this.knife?.trySlash()) {
+        const origin = new THREE.Vector3();
+        this.camera.getWorldPosition(origin);
+        const dir = new THREE.Vector3(0, 0, -1).applyEuler(
+          new THREE.Euler(this.pitch, this.yaw, 0, 'YXZ'),
+        );
+        const propHit = this.randomProps?.raycastProjectile(origin, dir, 2.2);
+        if (propHit) {
+          propHit.prop.applyProjectileImpact(dir, 6.2);
+          this.sound.playKnifeSlash(true);
+        } else {
+          this.sound.playKnifeSlash(false);
+        }
+      }
+      return;
+    }
+
+    if (!this.slot2Item) return;
+
+    if (this.slot2Item.kind === 'weapon') {
       this.fireHeldWeapon();
       return;
     }
+
+    if (this.slot2Item.kind === 'bomb') {
+      const b = this.slot2Item.bomb;
+      if (!b.armed) {
+        if (b.arm()) {
+          this.sound.playBombArm();
+          this.emitState(true);
+        }
+      } else {
+        b.throwArmed(this.scene, this.camera, this.controller, this.yaw, this.pitch);
+        this.slot2Item = null;
+        this.activeSlot = 1;
+        this.knife?.equip(this.camera);
+        this.calibratingGun = false;
+        this.emitState(true);
+      }
+      return;
+    }
+
+    if (this.slot2Item.kind === 'dart') {
+      const d = this.slot2Item.dart;
+      const aimOrigin = new THREE.Vector3();
+      this.camera.getWorldPosition(aimOrigin);
+      const aimDir = new THREE.Vector3(0, 0, -1).applyEuler(
+        new THREE.Euler(this.pitch, this.yaw, 0, 'YXZ'),
+      );
+      let bestDist = 45;
+      let targetPoint = aimOrigin.clone().addScaledVector(aimDir, 45);
+      if (this.map) {
+        const aimRay = new THREE.Ray(aimOrigin, aimDir);
+        const hit = this.map.bvh.raycastFirst(aimRay, THREE.DoubleSide);
+        if (hit && hit.distance > 0.35 && hit.distance < bestDist) {
+          bestDist = hit.distance;
+          targetPoint = hit.point.clone();
+        }
+      }
+      const propHit = this.randomProps?.raycastProjectile(aimOrigin, aimDir, bestDist);
+      if (propHit && propHit.distance > 0.35 && propHit.distance < bestDist) {
+        targetPoint = propHit.point.clone();
+      }
+      d.throwOnce(this.scene, this.camera, aimOrigin, targetPoint);
+      this.sound.playDartThrow();
+      this.slot2Item = null;
+      this.activeSlot = 1;
+      this.knife?.equip(this.camera);
+      this.calibratingGun = false;
+      this.emitState(true);
+      return;
+    }
+
     if (
+      this.slot2Item.kind === 'prop' &&
       this.randomProps?.throwHeld(this.scene, this.camera, this.controller, this.yaw, this.pitch)
     ) {
+      this.slot2Item = null;
+      this.activeSlot = 1;
+      this.knife?.equip(this.camera);
       this.calibratingGun = false;
       this.emitState(true);
     }
   }
 
-  private onCanvasPointerDown = (e: PointerEvent): void => {
+  private handleBombExplosion(origin: THREE.Vector3): void {
+    if (!this.map) return;
+
+    if (this.slot2Item?.kind === 'bomb') {
+      this.slot2Item = null;
+      if (this.activeSlot === 2) {
+        this.activeSlot = 1;
+        this.knife?.equip(this.camera);
+      }
+      this.calibratingGun = false;
+    }
+
+    this.splats.spawnExplosion(origin, this.map, this.randomProps);
+    this.toothpicks?.spawnExplosionBurst(origin, 24);
+    this.enforceImpactLimit();
+    this.sound.playBombExplosion();
+
+    // Blast impulse on nearby loose props & ground weapons
+    const blastRadius = 6.0;
+    const tmpDir = new THREE.Vector3();
+    if (this.randomProps) {
+      for (const p of this.randomProps.props) {
+        if (p.state !== 'ground') continue;
+        tmpDir.set(p.x - origin.x, p.y - origin.y + 0.25, p.z - origin.z);
+        const dist = tmpDir.length();
+        if (dist < blastRadius && dist > 1e-4) {
+          tmpDir.divideScalar(dist);
+          const strength = (1 - dist / blastRadius) * 12.5;
+          p.applyProjectileImpact(tmpDir, strength);
+        }
+      }
+    }
+    for (const w of this.weapons) {
+      if (w.state !== 'ground') continue;
+      tmpDir.set(w.x - origin.x, w.y - origin.y + 0.25, w.z - origin.z);
+      const dist = tmpDir.length();
+      if (dist < blastRadius && dist > 1e-4) {
+        tmpDir.divideScalar(dist);
+        w.applyBlastImpulse(tmpDir, (1 - dist / blastRadius) * 9.5);
+      }
+    }
+
+    // Damage & knockback on player (even the thrower!)
+    const playerCenter = new THREE.Vector3(
+      this.controller.x,
+      this.controller.y + 0.9,
+      this.controller.z,
+    );
+    const toPlayer = playerCenter.clone().sub(origin);
+    const distToPlayer = toPlayer.length();
+    if (distToPlayer < blastRadius) {
+      const losOrigin = origin.clone();
+      losOrigin.y += 0.12;
+      const losDir = playerCenter.clone().sub(losOrigin);
+      const losLen = losDir.length();
+      let occlusionFactor = 1.0;
+      if (losLen > 0.2) {
+        losDir.divideScalar(losLen);
+        const losRay = new THREE.Ray(losOrigin, losDir);
+        const wallHit = this.map.bvh.raycastFirst(losRay, THREE.DoubleSide);
+        if (wallHit && wallHit.distance < losLen - 0.25 && distToPlayer > 1.4) {
+          occlusionFactor = 0.42;
+        }
+      }
+
+      const falloff = Math.max(0, 1 - distToPlayer / blastRadius);
+      const damage = Math.max(
+        6,
+        Math.round(85 * Math.pow(falloff, 1.3) * occlusionFactor),
+      );
+      this.playerPain = Math.min(GameEngine.PLAYER_MAX_PAIN, this.playerPain + damage);
+      this.damageFlash = 1.0;
+
+      if (distToPlayer > 1e-4) {
+        toPlayer.divideScalar(distToPlayer);
+      } else {
+        toPlayer.set(0, 1, 0);
+      }
+      const knock = (4.5 + 8.5 * falloff) * occlusionFactor;
+      this.controller.vx += toPlayer.x * knock;
+      this.controller.vz += toPlayer.z * knock;
+      this.controller.vy = Math.max(this.controller.vy, (2.4 + 4.2 * falloff) * occlusionFactor);
+      this.controller.grounded = false;
+      this.controller.triggerMicroStun(0.35);
+
+      if (this.playerPain >= GameEngine.PLAYER_MAX_PAIN) {
+        this.eliminatedTimer = 1.8;
+        this.clearInputs();
+        this.sound.stopMovement();
+      }
+    }
+
+    this.emitState(true);
+  }
+
+  private onCanvasMouseDown = (e: MouseEvent): void => {
     if (this.phase !== 'playing') return;
     this.sound.unlock();
 
     if (e.button === 2) {
       e.preventDefault();
+      this.rightMouseDown = true;
       const weapon = this.getHeldWeapon();
-      if (weapon) {
-        weapon.setAiming(!weapon.aiming);
+      if (weapon && !weapon.isReloading) {
+        if (this.calibratingGun || this.settings.aimMode === 'toggle') {
+          weapon.setAiming(!weapon.aiming);
+        } else {
+          weapon.setAiming(true);
+        }
         this.emitState(true);
       }
       return;
@@ -670,6 +1158,15 @@ export class GameEngine {
   private onPointerMove = (e: PointerEvent): void => {
     if (this.phase !== 'playing') return;
 
+    if (this.rightMouseDown && e.pointerType === 'mouse' && (e.buttons & 2) === 0) {
+      this.rightMouseDown = false;
+      const weapon = this.getHeldWeapon();
+      if (weapon && !this.calibratingGun && this.settings.aimMode === 'hold' && weapon.aiming) {
+        weapon.setAiming(false);
+        this.emitState(true);
+      }
+    }
+
     const sens = 0.0022 * this.settings.mouseSensitivity;
     if (this.pointerLocked) {
       this.yaw -= e.movementX * sens;
@@ -689,7 +1186,17 @@ export class GameEngine {
     this.pitch = Math.max(-maxPitch, Math.min(maxPitch, this.pitch));
   };
 
-  private onPointerUp = (e: PointerEvent): void => {
+  private onMouseUp = (e: MouseEvent): void => {
+    if (e.button === 2) {
+      this.rightMouseDown = false;
+      const weapon = this.getHeldWeapon();
+      if (weapon && !this.calibratingGun && this.settings.aimMode === 'hold') {
+        weapon.setAiming(false);
+        this.emitState(true);
+      }
+      return;
+    }
+
     if (
       this.pointerDownOnCanvas &&
       !this.pointerLocked &&
@@ -724,9 +1231,9 @@ export class GameEngine {
     window.addEventListener('blur', this.onWindowBlur);
     window.addEventListener('resize', this.onResize);
     window.addEventListener('pointermove', this.onPointerMove);
-    window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('mouseup', this.onMouseUp);
     document.addEventListener('pointerlockchange', this.onPointerLockChange);
-    this.renderer.domElement.addEventListener('pointerdown', this.onCanvasPointerDown);
+    this.renderer.domElement.addEventListener('mousedown', this.onCanvasMouseDown);
     this.container.addEventListener('contextmenu', this.onContextMenu);
   }
 
@@ -736,9 +1243,9 @@ export class GameEngine {
     window.removeEventListener('blur', this.onWindowBlur);
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('pointermove', this.onPointerMove);
-    window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('mouseup', this.onMouseUp);
     document.removeEventListener('pointerlockchange', this.onPointerLockChange);
-    this.renderer.domElement.removeEventListener('pointerdown', this.onCanvasPointerDown);
+    this.renderer.domElement.removeEventListener('mousedown', this.onCanvasMouseDown);
     this.container.removeEventListener('contextmenu', this.onContextMenu);
   }
 
@@ -794,8 +1301,11 @@ export class GameEngine {
       return;
     }
 
+    if (this.damageFlash > 0) {
+      this.damageFlash = Math.max(0, this.damageFlash - dt * 2.2);
+    }
+
     if (this.phase === 'paused') {
-      // Keep world physics, props, projectiles & ambient audio running while pause menu is open
       this.sound.stopMovement();
       this.stepEvents.length = 0;
       this.controller.step(
@@ -818,15 +1328,60 @@ export class GameEngine {
         w.update(dt, this.controller, this.map, this.controller.walkCycle, false);
         w.setCursorTargeted(false);
       }
+      if (this.bomb) {
+        const ev = this.bomb.update(
+          dt,
+          this.scene,
+          this.camera,
+          this.controller,
+          this.map,
+          this.controller.walkCycle,
+          false,
+        );
+        this.bomb.setCursorTargeted(false);
+        if (ev.explodedAt) this.handleBombExplosion(ev.explodedAt);
+      }
+      if (this.dart) {
+        const dartEv = this.dart.update(
+          dt,
+          this.map,
+          this.controller.walkCycle,
+          false,
+          this.randomProps,
+        );
+        this.dart.setCursorTargeted(false);
+        if (dartEv.stuckNow) this.sound.playDartImpact();
+      }
+      this.knife?.update(dt, this.controller.walkCycle, false);
       this.randomProps?.update(dt, this.controller, this.map, this.controller.walkCycle, false);
       this.splats.update(dt, this.map, this.randomProps);
       this.toothpicks?.update(dt, this.map, this.randomProps);
+      this.nerfDarts?.update(dt, this.map, this.randomProps);
       this.randomProps?.updateCursorTarget(this.camera, this.map, false);
       return;
     }
 
-    const axes = this.readMovementAxes();
-    const jumpJustPressed = this.jumpQueued;
+    if (this.eliminatedTimer > 0) {
+      this.eliminatedTimer = Math.max(0, this.eliminatedTimer - dt);
+      if (this.eliminatedTimer === 0) {
+        this.controller.reset();
+        this.currentEyeHeight = this.controller.getTargetEyeHeight();
+        this.yaw = 0;
+        this.pitch = -0.04;
+        this.playerPain = 0;
+        this.damageFlash = 0;
+        this.slot2Item = null;
+        this.activeSlot = 1;
+        this.knife?.equip(this.camera);
+        this.emitState(true);
+      }
+    }
+
+    const isDead = this.eliminatedTimer > 0;
+    const axes = isDead
+      ? { forward: 0, right: 0, vertical: 0, sprint: false, crouch: false, jumpHeld: false }
+      : this.readMovementAxes();
+    const jumpJustPressed = !isDead && this.jumpQueued;
     this.jumpQueued = false;
 
     this.stepEvents.length = 0;
@@ -855,8 +1410,8 @@ export class GameEngine {
       }
     }
 
-    // Trigger only the two requested movement soundtracks (Courir & Accroupi)
     const isMovingHoriz =
+      !isDead &&
       (axes.forward !== 0 || axes.right !== 0) &&
       Math.hypot(this.controller.vx, this.controller.vz) > 0.4;
     const onGroundOrNoclip = this.controller.grounded || this.controller.noclip;
@@ -874,11 +1429,43 @@ export class GameEngine {
     this.sound.updateMovementAudio(audioMode);
 
     this.updateCameraTransform(dt, this.controller.sprinting);
+
     const prevWeaponTarget = this.getTargetedWeapon();
+    const prevBombTargeted = Boolean(this.bomb?.cursorTargeted);
+    const prevDartTargeted = Boolean(this.dart?.cursorTargeted);
     const prevPropTarget = this.randomProps?.targetedProp ?? null;
+
     for (const w of this.weapons) {
       w.update(dt, this.controller, this.map, this.controller.walkCycle, isMovingHoriz);
     }
+
+    if (this.bomb) {
+      const ev = this.bomb.update(
+        dt,
+        this.scene,
+        this.camera,
+        this.controller,
+        this.map,
+        this.controller.walkCycle,
+        isMovingHoriz,
+      );
+      if (ev.urgentTick) this.sound.playBombTick(true);
+      else if (ev.tick) this.sound.playBombTick(false);
+      if (ev.explodedAt) this.handleBombExplosion(ev.explodedAt);
+    }
+
+    if (this.dart) {
+      const dartEv = this.dart.update(
+        dt,
+        this.map,
+        this.controller.walkCycle,
+        isMovingHoriz,
+        this.randomProps,
+      );
+      if (dartEv.stuckNow) this.sound.playDartImpact();
+    }
+
+    this.knife?.update(dt, this.controller.walkCycle, isMovingHoriz);
     this.randomProps?.update(
       dt,
       this.controller,
@@ -886,31 +1473,64 @@ export class GameEngine {
       this.controller.walkCycle,
       isMovingHoriz,
     );
-    const handsFree = !this.getHeldWeapon() && !this.randomProps?.heldProp;
+
+    // Raycast ground pickups (available whether holding Slot 1 Knife or Slot 2 item)
+    const canScanPickups = !this.calibratingGun && !isDead;
+    let bestKind: 'weapon' | 'bomb' | 'dart' | null = null;
     let bestWeapon: WaterGunProp | null = null;
-    let bestWeaponDist = Infinity;
-    if (handsFree) {
+    let bestDist = Infinity;
+
+    if (canScanPickups) {
       for (const w of this.weapons) {
         const dist = w.raycastCursor(this.camera, this.map);
-        if (dist !== null && dist < bestWeaponDist) {
-          bestWeaponDist = dist;
+        if (dist !== null && dist < bestDist) {
+          bestDist = dist;
           bestWeapon = w;
+          bestKind = 'weapon';
+        }
+      }
+      if (this.bomb) {
+        const bombDist = this.bomb.raycastCursor(this.camera, this.map);
+        if (bombDist !== null && bombDist < bestDist) {
+          bestDist = bombDist;
+          bestWeapon = null;
+          bestKind = 'bomb';
+        }
+      }
+      if (this.dart) {
+        const dartDist = this.dart.raycastCursor(this.camera, this.map);
+        if (dartDist !== null && dartDist < bestDist) {
+          bestDist = dartDist;
+          bestWeapon = null;
+          bestKind = 'dart';
         }
       }
     }
+
     for (const w of this.weapons) {
-      w.setCursorTargeted(w === bestWeapon);
+      w.setCursorTargeted(bestKind === 'weapon' && w === bestWeapon);
     }
+    this.bomb?.setCursorTargeted(bestKind === 'bomb');
+    this.dart?.setCursorTargeted(bestKind === 'dart');
+
     const nowPropTarget =
       this.randomProps?.updateCursorTarget(
         this.camera,
         this.map,
-        handsFree && !bestWeapon,
+        canScanPickups && bestKind === null,
       ) ?? null;
+
     this.splats.update(dt, this.map, this.randomProps);
     this.toothpicks?.update(dt, this.map, this.randomProps);
+    this.nerfDarts?.update(dt, this.map, this.randomProps);
     this.enforceImpactLimit();
-    this.emitState(prevWeaponTarget !== bestWeapon || prevPropTarget !== nowPropTarget);
+
+    const targetChanged =
+      prevWeaponTarget !== bestWeapon ||
+      prevBombTargeted !== Boolean(this.bomb?.cursorTargeted) ||
+      prevDartTargeted !== Boolean(this.dart?.cursorTargeted) ||
+      prevPropTarget !== nowPropTarget;
+    this.emitState(targetChanged);
   }
 
   private updateCameraTransform(dt: number, isSprinting: boolean): void {
@@ -991,6 +1611,14 @@ export class GameEngine {
     this.exitPointerLock();
     this.splats.dispose();
     this.toothpicks?.dispose();
+    this.nerfDarts?.dispose();
+    this.nerfDarts = null;
+    this.knife?.dispose();
+    this.knife = null;
+    this.bomb?.dispose();
+    this.bomb = null;
+    this.dart?.dispose();
+    this.dart = null;
     for (const w of this.weapons) {
       w.dispose();
     }
