@@ -158,10 +158,16 @@ export class RemotePlayerManager {
     scene: THREE.Scene,
     maxAnisotropy: number,
     isSoftwareGl: boolean,
+    onSkinProgress?: (skinId: string, label: string, phase: 'start' | 'done') => void,
   ): Promise<RemotePlayerManager> {
     const protos = new Map<string, CharacterPrototype>();
     const loaded = await Promise.all(
-      AVAILABLE_SKINS.map((skin) => loadCharacterPrototype(maxAnisotropy, skin.id)),
+      AVAILABLE_SKINS.map(async (skin) => {
+        onSkinProgress?.(skin.id, skin.label, 'start');
+        const proto = await loadCharacterPrototype(maxAnisotropy, skin.id);
+        onSkinProgress?.(skin.id, skin.label, 'done');
+        return proto;
+      }),
     );
     for (const proto of loaded) {
       protos.set(proto.skinId, proto);

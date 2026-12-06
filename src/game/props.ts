@@ -730,6 +730,14 @@ export class RandomProp {
   }
 }
 
+export function getRandomPropDescriptors(): { id: string; label: string }[] {
+  const entries = Object.entries(rdmGlbModules).sort(([a], [b]) => a.localeCompare(b));
+  return entries.map(([path], index) => ({
+    id: `rdm_${index}`,
+    label: inferPropMeta(path).label,
+  }));
+}
+
 export class RandomPropManager {
   public props: RandomProp[] = [];
   public targetedProp: RandomProp | null = null;
@@ -744,6 +752,7 @@ export class RandomPropManager {
     maxAnisotropy: number,
     isSoftwareGl: boolean,
     pools?: RoomSpawnPools,
+    onPropProgress?: (id: string, label: string, phase: 'start' | 'done') => void,
   ): Promise<RandomPropManager> {
     const mgr = new RandomPropManager();
     const entries = Object.entries(rdmGlbModules).sort(([a], [b]) => a.localeCompare(b));
@@ -756,9 +765,11 @@ export class RandomPropManager {
     for (let i = 0; i < entries.length; i++) {
       const [, url] = entries[i];
       const meta = metas[i];
+      const id = `rdm_${i}`;
+      onPropProgress?.(id, meta.label, 'start');
       const spot = spots[i] ?? map.spawnPoint.clone();
       const prop = await RandomProp.load(
-        `rdm_${i}`,
+        id,
         url,
         meta,
         scene,
@@ -767,6 +778,7 @@ export class RandomPropManager {
         isSoftwareGl,
       );
       mgr.props.push(prop);
+      onPropProgress?.(id, meta.label, 'done');
     }
 
     return mgr;

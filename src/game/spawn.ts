@@ -149,7 +149,7 @@ export interface TableSpawnSpot {
 /**
  * Computes a floor-level multiplayer spawn position around the dining table
  * (never on top of the table):
- * - 2 players: one at each end of the table, facing each other
+ * - 2 players: exact calibrated opposite ends of the table facing each other
  * - 3+ players: evenly dispersed around the table perimeter facing the center
  */
 export function computeTableSpawnSpot(
@@ -160,18 +160,39 @@ export function computeTableSpawnSpot(
   const count = Math.max(1, totalPlayers);
   const idx = ((slotIndex % count) + count) % count;
 
-  // Center & perimeter around the DiningRoom table (x in [-7.5..0.5], z in [2.7..7.0], floor y ~ -5.8)
-  const sp = map.spawnPoint;
-  const cx = -3.5;
-  const cz = 5.0;
-  const angle =
-    count <= 2
-      ? idx === 0
-        ? Math.PI
-        : 0
-      : Math.PI + (idx / count) * Math.PI * 2;
+  const twoPlayerSpots = [
+    { x: 2.0, y: -3.0, z: -5.1 },
+    { x: -9.3, y: -3.0, z: -4.8 },
+  ] as const;
 
-  const baseRx = 4.95;
+  const snapFloorNear = (px: number, pz: number, targetY: number): number => {
+    _ray.set(new THREE.Vector3(px, targetY + 0.65, pz), _down);
+    const hit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
+    if (hit && Math.abs(hit.point.y - targetY) <= 0.45) {
+      return hit.point.y + 0.04;
+    }
+    return targetY;
+  };
+
+  if (count <= 2) {
+    const spot = twoPlayerSpots[idx % 2];
+    const other = twoPlayerSpots[(idx + 1) % 2];
+    const yaw = Math.atan2(-(other.x - spot.x), -(other.z - spot.z));
+    return {
+      x: spot.x,
+      y: snapFloorNear(spot.x, spot.z, spot.y),
+      z: spot.z,
+      yaw,
+    };
+  }
+
+  // 3+ players: perimeter around the dining table centered between the two calibrated ends
+  const cx = (twoPlayerSpots[0].x + twoPlayerSpots[1].x) * 0.5;
+  const cz = (twoPlayerSpots[0].z + twoPlayerSpots[1].z) * 0.5;
+  const refFloorY = -3.0;
+  const angle = (idx / count) * Math.PI * 2;
+
+  const baseRx = 5.65;
   const baseRz = 3.25;
   const radialScaleOffsets = [1.0, 1.08, 0.92, 1.15];
   const angleOffsets = [0, 0.14, -0.14, 0.28, -0.28];
@@ -186,19 +207,16 @@ export function computeTableSpawnSpot(
       return null;
     }
 
-    // Raycast from just below tabletop level downward to guarantee floor placement (not on table)
-    const probeY = sp.y + 1.6;
+    const probeY = refFloorY + 1.35;
     _ray.set(new THREE.Vector3(px, probeY, pz), _down);
     const hit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
     if (!hit) return null;
-    if (Math.abs(hit.point.y - sp.y) > 0.65) return null;
+    if (Math.abs(hit.point.y - refFloorY) > 0.65) return null;
 
-    // Require standing headroom
     _ray.set(new THREE.Vector3(px, hit.point.y + 0.15, pz), _up);
     const ceilHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
     if (ceilHit && ceilHit.distance < 1.85) return null;
 
-    // Check 4-point capsule clearance around player feet/torso
     const checkOffsets = [
       [0.36, 0],
       [-0.36, 0],
@@ -213,7 +231,7 @@ export function computeTableSpawnSpot(
       }
     }
 
-    return hit.point.y + 0.08;
+    return hit.point.y + 0.06;
   };
 
   for (const dA of angleOffsets) {
@@ -229,16 +247,12 @@ export function computeTableSpawnSpot(
     }
   }
 
-  // Fallback relative to map.spawnPoint if a different map is loaded
-  const fallbackDist = 2.6;
-  const fx = sp.x + Math.cos(angle) * fallbackDist;
-  const fz = sp.z + Math.sin(angle) * fallbackDist;
-  const fy = isClearFloorSpot(fx, fz) ?? sp.y;
+  const fallback = twoPlayerSpots[idx % 2];
   return {
-    x: fx,
-    y: fy,
-    z: fz,
-    yaw: Math.atan2(-(sp.x - fx), -(sp.z - fz)),
+    x: fallback.x,
+    y: snapFloorNear(fallback.x, fallback.z, fallback.y),
+    z: fallback.z,
+    yaw: Math.atan2(-(cx - fallback.x), -(cz - fallback.z)),
   };
 }
 

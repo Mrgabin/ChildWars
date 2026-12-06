@@ -137,6 +137,13 @@ export default function App() {
   const [hudState, setHudState] = useState<HudState>({
     pointerLocked: false,
     loaded: false,
+    loadingProgress: {
+      currentLabel: 'Initialisation du moteur 3D...',
+      completedCount: 0,
+      totalCount: 0,
+      percent: 0,
+      items: [],
+    },
     loadError: null,
     noclip: false,
     crouching: false,
@@ -665,18 +672,101 @@ export default function App() {
       <div ref={mountRef} className="absolute inset-0 cursor-crosshair" />
 
       {!hudState.loaded && (
-        <div
-          className="absolute inset-0 flex items-center justify-center p-6 pointer-events-auto"
-          style={{ background: 'rgba(10, 14, 20, 0.72)' }}
-        >
+        <div className="absolute inset-0 flex items-center justify-center p-4 sm:p-6 pointer-events-auto bg-[#0a0e14]/92 backdrop-blur-md">
           {hudState.loadError ? (
-            <p className="px-4 py-2 rounded bg-red-950/90 border border-red-600/60 text-sm text-red-200">
-              {hudState.loadError}
-            </p>
+            <div className="w-full max-w-md rounded-xl bg-red-950/90 border border-red-600/60 p-5 text-center shadow-2xl">
+              <p className="text-sm font-semibold text-red-100 mb-1">
+                Erreur de chargement
+              </p>
+              <p className="text-xs text-red-200/90">{hudState.loadError}</p>
+            </div>
           ) : (
-            <p className="px-4 py-2 rounded bg-slate-950/85 border border-slate-700/70 text-sm text-slate-200">
-              Chargement de DiningRoom...
-            </p>
+            <div className="w-full max-w-2xl rounded-xl bg-slate-950/90 border border-slate-700/70 shadow-2xl p-5 sm:p-6 flex flex-col gap-4">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <h1 className="text-lg sm:text-xl font-bold tracking-tight text-slate-100">
+                    DiningRoom
+                  </h1>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Chargement des ressources en temps réel
+                  </p>
+                </div>
+                <div className="text-right shrink-0">
+                  <div className="text-xl font-mono font-bold tabular-nums text-amber-300">
+                    {hudState.loadingProgress.percent}%
+                  </div>
+                  <div className="text-[11px] font-mono tabular-nums text-slate-400">
+                    {hudState.loadingProgress.completedCount} / {hudState.loadingProgress.totalCount} éléments
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="w-full h-2.5 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
+                  <motion.div
+                    className="h-full bg-gradient-to-r from-amber-500 via-amber-400 to-emerald-400"
+                    initial={{ width: '0%' }}
+                    animate={{ width: `${hudState.loadingProgress.percent}%` }}
+                    transition={{ duration: 0.2, ease: 'easeOut' }}
+                  />
+                </div>
+                <div className="flex items-center gap-2 text-xs text-amber-200 min-h-[18px]">
+                  <span className="inline-block w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0" />
+                  <span className="truncate font-medium">
+                    {hudState.loadingProgress.currentLabel}
+                  </span>
+                </div>
+              </div>
+
+              <div className="max-h-[48vh] overflow-y-auto pr-1 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {hudState.loadingProgress.items.map((item) => {
+                  const isDone = item.status === 'done';
+                  const isLoading = item.status === 'loading';
+                  return (
+                    <div
+                      key={item.id}
+                      className={`px-3 py-2 rounded-lg border text-xs flex items-center justify-between gap-2 transition-colors ${
+                        isDone
+                          ? 'bg-emerald-950/35 border-emerald-500/35 text-emerald-100'
+                          : isLoading
+                            ? 'bg-amber-950/45 border-amber-400/60 text-amber-100'
+                            : 'bg-slate-900/60 border-slate-800/80 text-slate-400'
+                      }`}
+                    >
+                      <div className="min-w-0 flex items-center gap-2">
+                        <span
+                          className={`inline-block w-2 h-2 rounded-full shrink-0 ${
+                            isDone
+                              ? 'bg-emerald-400'
+                              : isLoading
+                                ? 'bg-amber-400 animate-pulse'
+                                : 'bg-slate-600'
+                          }`}
+                        />
+                        <div className="min-w-0">
+                          <div className="truncate font-medium">{item.label}</div>
+                          <div className="text-[10px] opacity-75 truncate">
+                            {item.category}
+                            {item.detail ? ` · ${item.detail}` : ''}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        className={`text-[10px] font-mono shrink-0 ${
+                          isDone
+                            ? 'text-emerald-300'
+                            : isLoading
+                              ? 'text-amber-300'
+                              : 'text-slate-500'
+                        }`}
+                      >
+                        {isDone ? 'Prêt' : isLoading ? 'En cours' : 'Attente'}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           )}
         </div>
       )}

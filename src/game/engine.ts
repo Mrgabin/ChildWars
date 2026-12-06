@@ -13,12 +13,13 @@ import {
 import { NerfDartSystem } from './nerfDarts';
 import { FirstPersonController, type StepEvent } from './physics';
 import {
+  AVAILABLE_SKINS,
   DEFAULT_CHARACTER_POSE,
   DEFAULT_SKIN_ID,
   normalizeSkinId,
   type PlayerRigInstance,
 } from './playerModel';
-import { RandomProp, RandomPropManager } from './props';
+import { getRandomPropDescriptors, RandomProp, RandomPropManager } from './props';
 import { RemotePlayerManager, type RemotePlayerHit } from './remotePlayers';
 import {
   ReplayRecorder,
@@ -41,6 +42,8 @@ import {
   type KeyAction,
   type KeyBindings,
   type KillFeedEntry,
+  type LoadingAssetItem,
+  type LoadingProgress,
   type MultiplayerRoomState,
   type RemotePlayerSnapshot,
   type ReplayHudInfo,
@@ -131,6 +134,7 @@ export class GameEngine {
   private settings: GameSettings = { ...DEFAULT_GAME_SETTINGS };
   private keyBindings: KeyBindings = { ...DEFAULT_KEY_BINDINGS };
   private loaded = false;
+  private loadingProgress: LoadingProgress;
   private loadError: string | null = null;
 
   private playerPain = 0;
@@ -148,6 +152,7 @@ export class GameEngine {
   constructor(container: HTMLElement, callbacks: EngineCallbacks) {
     this.container = container;
     this.callbacks = callbacks;
+    this.loadingProgress = this.createInitialLoadingProgress();
 
     this.isSoftwareGl = this.detectSoftwareWebGL();
 
@@ -307,14 +312,100 @@ export class GameEngine {
     this.tick();
   }
 
+  private createInitialLoadingProgress(): LoadingProgress {
+    const items: LoadingAssetItem[] = [
+      { id: 'map', label: 'Carte DiningRoom', category: 'Carte', status: 'pending' },
+      { id: 'watergun', label: 'Pistolet à eau', category: 'Arme', status: 'pending' },
+      { id: 'woodgun', label: 'Pistolet cure-dents', category: 'Arme', status: 'pending' },
+      { id: 'nerfgun', label: 'Pistolet Nerf', category: 'Arme', status: 'pending' },
+      { id: 'bomb_0', label: 'Grenade 1 / 4', category: 'Arme', status: 'pending' },
+      { id: 'bomb_1', label: 'Grenade 2 / 4', category: 'Arme', status: 'pending' },
+      { id: 'bomb_2', label: 'Grenade 3 / 4', category: 'Arme', status: 'pending' },
+      { id: 'bomb_3', label: 'Grenade 4 / 4', category: 'Arme', status: 'pending' },
+      { id: 'dart', label: 'Fléchette', category: 'Arme', status: 'pending' },
+      { id: 'knife', label: 'Couteau', category: 'Arme', status: 'pending' },
+      { id: 'toothpicks', label: 'Projectiles cure-dents', category: 'Système', status: 'pending' },
+      { id: 'nerf_darts', label: 'Projectiles fléchettes Nerf', category: 'Système', status: 'pending' },
+      ...getRandomPropDescriptors().map((d) => ({
+        id: d.id,
+        label: d.label,
+        category: 'Objet' as const,
+        status: 'pending' as const,
+      })),
+      ...AVAILABLE_SKINS.map((skin) => ({
+        id: `skin_${skin.id}`,
+        label: `Personnage · ${skin.label}`,
+        category: 'Personnage' as const,
+        status: 'pending' as const,
+      })),
+      { id: 'shaders', label: 'Compilation des shaders & ombres', category: 'Système', status: 'pending' },
+    ];
+    return {
+      currentLabel: 'Initialisation du moteur 3D...',
+      completedCount: 0,
+      totalCount: items.length,
+      percent: 0,
+      items,
+    };
+  }
+
+  private updateLoadingAsset(
+    id: string,
+    status: 'loading' | 'done',
+    detail?: string,
+    emitNow = true,
+  ): void {
+    const items = this.loadingProgress.items.map((item) =>
+      item.id === id ? { ...item, status, detail: detail ?? item.detail } : item,
+    );
+    const active = items.find((i) => i.status === 'loading') ?? items.find((i) => i.id === id);
+    const completedCount = items.filter((i) => i.status === 'done').length;
+    const totalCount = Math.max(1, items.length);
+    const percent = Math.round((completedCount / totalCount) * 100);
+    this.loadingProgress = {
+      currentLabel: active
+        ? active.detail
+          ? `${active.label} (${active.detail})`
+          : active.label
+        : this.loadingProgress.currentLabel,
+      completedCount,
+      totalCount,
+      percent,
+      items,
+    };
+    if (emitNow) {
+      this.emitState(true);
+    }
+  }
+
   private async initMap(): Promise<void> {
     try {
       const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
-      const loadedMap = await loadGameMap(this.scene, maxAniso, this.isSoftwareGl);
+
+      this.updateLoadingAsset('map', 'loading', 'Téléchargement...');
+      let lastMapEmit = 0;
+      const loadedMap = await loadGameMap(
+        this.scene,
+        maxAniso,
+        this.isSoftwareGl,
+        (loadedBytes, totalBytes) => {
+          if (this.disposed) return;
+          const now = performance.now();
+          if (now - lastMapEmit < 85) return;
+          lastMapEmit = now;
+          const loadedMb = (loadedBytes / (1024 * 1024)).toFixed(1);
+          const detail =
+            totalBytes > 0
+              ? `${loadedMb} / ${(totalBytes / (1024 * 1024)).toFixed(1)} Mo (${Math.min(100, Math.round((loadedBytes / totalBytes) * 100))}%)`
+              : `${loadedMb} Mo`;
+          this.updateLoadingAsset('map', 'loading', detail, true);
+        },
+      );
       if (this.disposed) {
         loadedMap.dispose();
         return;
       }
+      this.updateLoadingAsset('map', 'done', 'Prêt');
       this.map = loadedMap;
       this.controller.setSpawnPoint(loadedMap.spawnPoint);
       this.currentEyeHeight = this.controller.getTargetEyeHeight();
@@ -322,6 +413,8 @@ export class GameEngine {
 
       const pools = scanRoomSpawnPools(loadedMap);
       const avoidSpots: THREE.Vector3[] = [loadedMap.spawnPoint.clone()];
+
+      this.updateLoadingAsset('watergun', 'loading');
       const waterGun = await WaterGunProp.load(
         'watergun',
         this.scene,
@@ -337,7 +430,9 @@ export class GameEngine {
       }
       this.weapons.push(waterGun);
       avoidSpots.push(new THREE.Vector3(waterGun.x, waterGun.y, waterGun.z));
+      this.updateLoadingAsset('watergun', 'done');
 
+      this.updateLoadingAsset('woodgun', 'loading');
       const woodGun = await WaterGunProp.load(
         'woodgun',
         this.scene,
@@ -353,7 +448,9 @@ export class GameEngine {
       }
       this.weapons.push(woodGun);
       avoidSpots.push(new THREE.Vector3(woodGun.x, woodGun.y, woodGun.z));
+      this.updateLoadingAsset('woodgun', 'done');
 
+      this.updateLoadingAsset('nerfgun', 'loading');
       const nerfGun = await WaterGunProp.load(
         'nerfgun',
         this.scene,
@@ -369,9 +466,11 @@ export class GameEngine {
       }
       this.weapons.push(nerfGun);
       avoidSpots.push(new THREE.Vector3(nerfGun.x, nerfGun.y, nerfGun.z));
+      this.updateLoadingAsset('nerfgun', 'done');
 
       const BOMB_COUNT = 4;
       for (let i = 0; i < BOMB_COUNT; i++) {
+        this.updateLoadingAsset(`bomb_${i}`, 'loading');
         const bomb = await BombProp.load(
           this.scene,
           loadedMap,
@@ -387,8 +486,10 @@ export class GameEngine {
         }
         this.bombs.push(bomb);
         avoidSpots.push(new THREE.Vector3(bomb.x, bomb.y, bomb.z));
+        this.updateLoadingAsset(`bomb_${i}`, 'done');
       }
 
+      this.updateLoadingAsset('dart', 'loading');
       const dart = await DartProp.load(
         this.scene,
         loadedMap,
@@ -403,7 +504,9 @@ export class GameEngine {
       }
       this.dart = dart;
       avoidSpots.push(new THREE.Vector3(dart.x, dart.y, dart.z));
+      this.updateLoadingAsset('dart', 'done');
 
+      this.updateLoadingAsset('knife', 'loading');
       const knife = await KnifeProp.load(maxAniso, this.isSoftwareGl);
       if (this.disposed) {
         knife.dispose();
@@ -412,20 +515,25 @@ export class GameEngine {
       this.knife = knife;
       this.activeSlot = 1;
       this.knife.equip(this.camera);
+      this.updateLoadingAsset('knife', 'done');
 
+      this.updateLoadingAsset('toothpicks', 'loading');
       this.toothpicks = await ToothpickSystem.load(this.scene, maxAniso, this.isSoftwareGl);
       if (this.disposed) {
         this.toothpicks.dispose();
         this.toothpicks = null;
         return;
       }
+      this.updateLoadingAsset('toothpicks', 'done');
 
+      this.updateLoadingAsset('nerf_darts', 'loading');
       this.nerfDarts = await NerfDartSystem.load(this.scene, maxAniso, this.isSoftwareGl);
       if (this.disposed) {
         this.nerfDarts.dispose();
         this.nerfDarts = null;
         return;
       }
+      this.updateLoadingAsset('nerf_darts', 'done');
 
       this.randomProps = await RandomPropManager.loadAll(
         this.scene,
@@ -434,6 +542,10 @@ export class GameEngine {
         maxAniso,
         this.isSoftwareGl,
         pools,
+        (id, _label, phase) => {
+          if (this.disposed) return;
+          this.updateLoadingAsset(id, phase === 'start' ? 'loading' : 'done');
+        },
       );
       if (this.disposed) {
         this.randomProps.dispose();
@@ -445,6 +557,10 @@ export class GameEngine {
         this.scene,
         maxAniso,
         this.isSoftwareGl,
+        (skinId, _label, phase) => {
+          if (this.disposed) return;
+          this.updateLoadingAsset(`skin_${skinId}`, phase === 'start' ? 'loading' : 'done');
+        },
       );
       if (this.disposed) {
         remoteMgr.dispose();
@@ -455,10 +571,17 @@ export class GameEngine {
       this.remotePlayers.syncRoster(this.mpState.players, this.mpState.selfId);
       this.localPreviewRig = remoteMgr.createLocalRig(this.playerSkin);
 
+      this.updateLoadingAsset('shaders', 'loading');
       if (!this.isSoftwareGl) {
         this.renderer.shadowMap.needsUpdate = true;
         this.renderer.compile(this.scene, this.camera);
       }
+      this.updateLoadingAsset('shaders', 'done', undefined, false);
+
+      if (this.mpState.roomCode && this.mpState.selfId && this.mpState.players.length >= 2) {
+        this.positionLocalPlayerAtTable(this.mpState.players, this.mpState.selfId);
+      }
+
       this.loaded = true;
       if (this.phase === 'playing') {
         this.sound.setAmbientPlaying(true);
@@ -584,6 +707,7 @@ export class GameEngine {
     this.callbacks.onStateChange({
       pointerLocked: this.pointerLocked,
       loaded: this.loaded,
+      loadingProgress: this.loadingProgress,
       loadError: this.loadError,
       noclip: this.controller.noclip,
       crouching: this.controller.crouching,
@@ -779,6 +903,7 @@ export class GameEngine {
     this.yaw = spot.yaw;
     this.pitch = -0.04;
     this.currentEyeHeight = this.controller.getTargetEyeHeight();
+    this.updateCameraTransform(0.016, false);
   }
 
   private resetRoundArena(): void {

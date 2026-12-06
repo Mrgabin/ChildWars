@@ -108,6 +108,7 @@ export async function loadGameMap(
   scene: THREE.Scene,
   maxAnisotropy: number,
   isSoftwareGl: boolean,
+  onProgress?: (loadedBytes: number, totalBytes: number) => void,
 ): Promise<LoadedMap> {
   const skyColor = new THREE.Color(0xc7d9e8);
   scene.background = skyColor;
@@ -127,7 +128,9 @@ export async function loadGameMap(
   scene.add(fillLight);
 
   const loader = new GLTFLoader();
-  const gltf = await loader.loadAsync(mapUrl);
+  const gltf = await loader.loadAsync(mapUrl, (xhr) => {
+    onProgress?.(xhr.loaded, xhr.total);
+  });
   const model = gltf.scene;
 
   const collisionRoots: THREE.Object3D[] = [];

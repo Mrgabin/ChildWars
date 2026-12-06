@@ -169,9 +169,26 @@ export interface ReplayHudInfo {
   progress: number;
 }
 
+export interface LoadingAssetItem {
+  id: string;
+  label: string;
+  category: 'Carte' | 'Arme' | 'Objet' | 'Personnage' | 'Système';
+  status: 'pending' | 'loading' | 'done';
+  detail?: string;
+}
+
+export interface LoadingProgress {
+  currentLabel: string;
+  completedCount: number;
+  totalCount: number;
+  percent: number;
+  items: LoadingAssetItem[];
+}
+
 export interface HudState {
   pointerLocked: boolean;
   loaded: boolean;
+  loadingProgress: LoadingProgress;
   loadError: string | null;
   noclip: boolean;
   crouching: boolean;
