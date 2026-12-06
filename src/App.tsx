@@ -35,6 +35,7 @@ import {
 } from './game/types';
 
 const KEYBIND_STORAGE_KEY = 'childwars_keybinds_v1';
+const GAME_SETTINGS_STORAGE_KEY = 'childwars_settings_v1';
 const PLAYER_NAME_STORAGE_KEY = 'childwars_player_name_v1';
 const PLAYER_SKIN_STORAGE_KEY = 'childwars_player_skin_v1';
 
@@ -95,6 +96,55 @@ function loadSavedKeyBindings(): KeyBindings {
     return merged;
   } catch {
     return { ...DEFAULT_KEY_BINDINGS };
+  }
+}
+
+function loadSavedGameSettings(): GameSettings {
+  try {
+    const raw = localStorage.getItem(GAME_SETTINGS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_GAME_SETTINGS };
+    const parsed = JSON.parse(raw) as Partial<GameSettings>;
+    return {
+      maxDecals:
+        typeof parsed.maxDecals === 'number' && Number.isFinite(parsed.maxDecals)
+          ? Math.max(10, Math.min(400, Math.round(parsed.maxDecals)))
+          : DEFAULT_GAME_SETTINGS.maxDecals,
+      splatScale:
+        typeof parsed.splatScale === 'number' && Number.isFinite(parsed.splatScale)
+          ? Math.max(0.5, Math.min(2.0, parsed.splatScale))
+          : DEFAULT_GAME_SETTINGS.splatScale,
+      mouseSensitivity:
+        typeof parsed.mouseSensitivity === 'number' && Number.isFinite(parsed.mouseSensitivity)
+          ? Math.max(0.3, Math.min(2.5, parsed.mouseSensitivity))
+          : DEFAULT_GAME_SETTINGS.mouseSensitivity,
+      fov:
+        typeof parsed.fov === 'number' && Number.isFinite(parsed.fov)
+          ? Math.max(60, Math.min(105, Math.round(parsed.fov)))
+          : DEFAULT_GAME_SETTINGS.fov,
+      aimMode: parsed.aimMode === 'toggle' ? 'toggle' : 'hold',
+      graphicsQuality:
+        parsed.graphicsQuality === 'low' ||
+        parsed.graphicsQuality === 'medium' ||
+        parsed.graphicsQuality === 'high'
+          ? parsed.graphicsQuality
+          : DEFAULT_GAME_SETTINGS.graphicsQuality,
+      grenadeQuality:
+        parsed.grenadeQuality === 'low' ||
+        parsed.grenadeQuality === 'medium' ||
+        parsed.grenadeQuality === 'high'
+          ? parsed.grenadeQuality
+          : DEFAULT_GAME_SETTINGS.grenadeQuality,
+      grenadeFlashLight:
+        typeof parsed.grenadeFlashLight === 'boolean'
+          ? parsed.grenadeFlashLight
+          : DEFAULT_GAME_SETTINGS.grenadeFlashLight,
+      grenadeDecals:
+        typeof parsed.grenadeDecals === 'boolean'
+          ? parsed.grenadeDecals
+          : DEFAULT_GAME_SETTINGS.grenadeDecals,
+    };
+  } catch {
+    return { ...DEFAULT_GAME_SETTINGS };
   }
 }
 
@@ -209,9 +259,7 @@ export default function App() {
   const [audioVolumes, setAudioVolumes] = useState<AudioVolumes>(() => ({
     ...DEFAULT_AUDIO_VOLUMES,
   }));
-  const [gameSettings, setGameSettings] = useState<GameSettings>(() => ({
-    ...DEFAULT_GAME_SETTINGS,
-  }));
+  const [gameSettings, setGameSettings] = useState<GameSettings>(() => loadSavedGameSettings());
   const [keyBindings, setKeyBindings] = useState<KeyBindings>(() => loadSavedKeyBindings());
   const [rebindingAction, setRebindingAction] = useState<KeyAction | null>(null);
   const [playerName, setPlayerName] = useState<string>(() => loadSavedPlayerName());
@@ -233,6 +281,8 @@ export default function App() {
   const [copiedSettings, setCopiedSettings] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState<'code' | 'link' | null>(null);
 
+  const gameSettingsRef = useRef(gameSettings);
+  gameSettingsRef.current = gameSettings;
   const keyBindingsRef = useRef(keyBindings);
   keyBindingsRef.current = keyBindings;
   const playerNameRef = useRef(playerName);
@@ -475,6 +525,11 @@ export default function App() {
       setGameSettings((prev) => {
         const next = { ...prev, [key]: value };
         engineRef.current?.setGameSettings(next);
+        try {
+          localStorage.setItem(GAME_SETTINGS_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // Ignore storage failures
+        }
         return next;
       });
     },
@@ -485,12 +540,21 @@ export default function App() {
     const next = { ...DEFAULT_GAME_SETTINGS };
     setGameSettings(next);
     engineRef.current?.setGameSettings(next);
+    try {
+      localStorage.setItem(GAME_SETTINGS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage failures
+    }
   }, []);
 
   const settingsCode = useMemo(
     () =>
       JSON.stringify({
         settings: {
+          graphicsQuality: gameSettings.graphicsQuality,
+          grenadeQuality: gameSettings.grenadeQuality,
+          grenadeFlashLight: gameSettings.grenadeFlashLight,
+          grenadeDecals: gameSettings.grenadeDecals,
           maxDecals: gameSettings.maxDecals,
           splatScale: Number(gameSettings.splatScale.toFixed(2)),
           mouseSensitivity: Number(gameSettings.mouseSensitivity.toFixed(2)),
@@ -584,6 +648,7 @@ export default function App() {
       },
     });
 
+    engine.setGameSettings(gameSettingsRef.current);
     engine.setKeyBindings(keyBindingsRef.current);
     engine.setPlayerName(playerNameRef.current);
     engine.setPlayerSkin(playerSkinRef.current);
@@ -1428,9 +1493,11 @@ export default function App() {
                     className={`px-6 py-4 border-b border-slate-800 ${
                       mpMatch.roundPhase === 'match_end'
                         ? 'bg-gradient-to-r from-amber-500/25 via-yellow-500/15 to-emerald-500/20'
-                        : mpMatch.lastRoundSummary?.reason === 'timeout'
-                          ? 'bg-gradient-to-r from-sky-500/20 via-slate-900 to-amber-500/15'
-                          : 'bg-gradient-to-r from-red-500/20 via-slate-900 to-amber-500/20'
+                        : mpMatch.lastRoundSummary?.reason === 'draw'
+                          ? 'bg-gradient-to-r from-amber-500/25 via-slate-900 to-sky-500/25'
+                          : mpMatch.lastRoundSummary?.reason === 'timeout'
+                            ? 'bg-gradient-to-r from-sky-500/20 via-slate-900 to-amber-500/15'
+                            : 'bg-gradient-to-r from-red-500/20 via-slate-900 to-amber-500/20'
                     }`}
                   >
                     <motion.div
@@ -1442,7 +1509,9 @@ export default function App() {
                       <span className="text-[11px] font-mono uppercase tracking-[0.22em] text-amber-300 font-bold">
                         {mpMatch.roundPhase === 'match_end'
                           ? 'FIN DE LA PARTIE · VICTOIRE EN 5'
-                          : `MANCHE ${mpMatch.roundNumber} TERMINÉE`}
+                          : mpMatch.lastRoundSummary?.reason === 'draw'
+                            ? `MANCHE ${mpMatch.roundNumber} · ÉGALITÉ`
+                            : `MANCHE ${mpMatch.roundNumber} TERMINÉE`}
                       </span>
                       <span className="px-2.5 py-0.5 rounded bg-slate-900/90 border border-slate-700 text-[11px] font-mono text-slate-300">
                         Objectif : {mpMatch.targetScore} pts
@@ -1453,19 +1522,25 @@ export default function App() {
                       initial={{ opacity: 0, x: -14 }}
                       animate={{ opacity: 1, x: 0 }}
                       transition={{ type: 'spring', stiffness: 320, damping: 25, delay: 0.14 }}
-                      className="mt-1.5 text-2xl sm:text-3xl font-black tracking-tight text-white"
+                      className={`mt-1.5 font-black tracking-tight text-white ${
+                        mpMatch.lastRoundSummary?.reason === 'draw'
+                          ? 'text-3xl sm:text-4xl tracking-wider text-amber-300'
+                          : 'text-2xl sm:text-3xl'
+                      }`}
                     >
                       {mpMatch.roundPhase === 'match_end' &&
                       mpMatch.lastRoundSummary?.matchWinnerName
                         ? `${mpMatch.lastRoundSummary.matchWinnerName} remporte la partie !`
-                        : mpMatch.lastRoundSummary?.reason === 'timeout'
-                          ? 'Coup de sifflet — Temps écoulé !'
-                          : mpMatch.lastRoundSummary?.killerName
-                            ? mpMatch.lastRoundSummary.killerId ===
-                              mpMatch.lastRoundSummary.victimId
-                              ? `${mpMatch.lastRoundSummary.victimName} s’est fait exploser !`
-                              : `${mpMatch.lastRoundSummary.killerName} remporte la manche !`
-                            : 'Fin de manche'}
+                        : mpMatch.lastRoundSummary?.reason === 'draw'
+                          ? 'ÉGALITÉ !'
+                          : mpMatch.lastRoundSummary?.reason === 'timeout'
+                            ? 'Coup de sifflet — Temps écoulé !'
+                            : mpMatch.lastRoundSummary?.killerName
+                              ? mpMatch.lastRoundSummary.killerId ===
+                                mpMatch.lastRoundSummary.victimId
+                                ? `${mpMatch.lastRoundSummary.victimName} s’est fait exploser !`
+                                : `${mpMatch.lastRoundSummary.killerName} remporte la manche !`
+                              : 'Fin de manche'}
                     </motion.h2>
 
                     <motion.p
@@ -1474,7 +1549,11 @@ export default function App() {
                       transition={{ delay: 0.22 }}
                       className="mt-1 text-xs text-slate-300 flex flex-wrap items-center gap-2"
                     >
-                      {mpMatch.lastRoundSummary?.reason === 'timeout' ? (
+                      {mpMatch.lastRoundSummary?.reason === 'draw' ? (
+                        <span>
+                          Double élimination simultanée — aucun point attribué.
+                        </span>
+                      ) : mpMatch.lastRoundSummary?.reason === 'timeout' ? (
                         <span>
                           Les 5 minutes sont écoulées sans élimination — aucun point attribué.
                         </span>
@@ -2075,6 +2154,105 @@ export default function App() {
                         className="w-full accent-sky-400 cursor-pointer"
                       />
                     </label>
+
+                    <div className="space-y-1 pt-0.5">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-slate-300">Qualité graphique</span>
+                        <span className="font-mono text-sky-200">
+                          {gameSettings.graphicsQuality === 'low'
+                            ? 'Basse (Fluide)'
+                            : gameSettings.graphicsQuality === 'medium'
+                              ? 'Normale'
+                              : 'Haute'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            ['low', 'Basse'],
+                            ['medium', 'Normale'],
+                            ['high', 'Haute'],
+                          ] as const
+                        ).map(([tier, label]) => (
+                          <button
+                            key={tier}
+                            type="button"
+                            onClick={() => updateGameSetting('graphicsQuality', tier)}
+                            className={`py-1 rounded border text-[11px] font-semibold cursor-pointer transition-colors ${
+                              gameSettings.graphicsQuality === tier
+                                ? 'bg-sky-500 text-slate-950 border-sky-400'
+                                : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1 pt-0.5">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-slate-300">Effets des grenades</span>
+                        <span className="font-mono text-sky-200">
+                          {gameSettings.grenadeQuality === 'low'
+                            ? 'Léger (Anti-freeze)'
+                            : gameSettings.grenadeQuality === 'medium'
+                              ? 'Équilibré'
+                              : 'Complet'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            ['low', 'Léger'],
+                            ['medium', 'Équilibré'],
+                            ['high', 'Complet'],
+                          ] as const
+                        ).map(([tier, label]) => (
+                          <button
+                            key={tier}
+                            type="button"
+                            onClick={() => updateGameSetting('grenadeQuality', tier)}
+                            className={`py-1 rounded border text-[11px] font-semibold cursor-pointer transition-colors ${
+                              gameSettings.grenadeQuality === tier
+                                ? 'bg-amber-500 text-slate-950 border-amber-400'
+                                : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateGameSetting('grenadeFlashLight', !gameSettings.grenadeFlashLight)
+                        }
+                        className={`py-1 px-2 rounded border text-[11px] font-semibold cursor-pointer transition-colors ${
+                          gameSettings.grenadeFlashLight
+                            ? 'bg-emerald-500/20 text-emerald-200 border-emerald-500/60'
+                            : 'bg-slate-800 text-slate-400 border-slate-700 hover:bg-slate-700'
+                        }`}
+                      >
+                        Flash explosion : {gameSettings.grenadeFlashLight ? 'OUI' : 'NON'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateGameSetting('grenadeDecals', !gameSettings.grenadeDecals)
+                        }
+                        className={`py-1 px-2 rounded border text-[11px] font-semibold cursor-pointer transition-colors ${
+                          gameSettings.grenadeDecals
+                            ? 'bg-emerald-500/20 text-emerald-200 border-emerald-500/60'
+                            : 'bg-slate-800 text-slate-400 border-slate-700 hover:bg-slate-700'
+                        }`}
+                      >
+                        Traces au sol : {gameSettings.grenadeDecals ? 'OUI' : 'NON'}
+                      </button>
+                    </div>
 
                     <div className="space-y-1 pt-0.5">
                       <div className="flex justify-between text-[11px]">

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { loadCachedGltf } from './assetCache';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
 import type { HeldPose } from './types';
@@ -47,6 +47,7 @@ export class KnifeProp {
   private angVel = 0;
   private grounded = false;
   public cursorTargeted = false;
+  public loadedFromCache = false;
 
   private heldPose: HeldPose = { ...DEFAULT_KNIFE_HELD_POSE };
   private currentPose: HeldPose = { ...DEFAULT_KNIFE_HELD_POSE };
@@ -67,8 +68,8 @@ export class KnifeProp {
 
   public static async load(maxAnisotropy: number, isSoftwareGl: boolean): Promise<KnifeProp> {
     const knife = new KnifeProp();
-    const loader = new GLTFLoader();
-    const gltf = await loader.loadAsync(cutUrl);
+    const { gltf, fromCache } = await loadCachedGltf(cutUrl);
+    knife.loadedFromCache = fromCache;
     const raw = gltf.scene;
 
     const sourceMeshes: THREE.Mesh[] = [];
@@ -209,6 +210,7 @@ export class KnifeProp {
     };
     this.root.removeFromParent();
     camera.add(this.root);
+    this.root.visible = true;
     this.applyHeldTransform(0, 0);
   }
 
@@ -239,6 +241,7 @@ export class KnifeProp {
     player: FirstPersonController,
     yaw: number,
     pitch: number,
+    map?: LoadedMap,
   ): void {
     if (this.state !== 'held' && this.state !== 'stashed') return;
     this.state = 'ground';
@@ -249,8 +252,15 @@ export class KnifeProp {
     const forward = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ'));
     const spawnPos = new THREE.Vector3();
     camera.getWorldPosition(spawnPos);
-    spawnPos.addScaledVector(forward, 0.55);
-    spawnPos.y -= 0.18;
+    let dropDist = 0.55;
+    if (map) {
+      const wallHit = map.bvh.raycastFirst(new THREE.Ray(spawnPos, forward), THREE.DoubleSide);
+      if (wallHit && wallHit.distance < dropDist + 0.18) {
+        dropDist = Math.max(0.05, wallHit.distance - 0.18);
+      }
+    }
+    spawnPos.addScaledVector(forward, dropDist);
+    spawnPos.y = Math.max(player.y + 0.12, spawnPos.y - 0.18);
 
     this.x = spawnPos.x;
     this.y = spawnPos.y;
@@ -264,6 +274,7 @@ export class KnifeProp {
 
     this.root.removeFromParent();
     scene.add(this.root);
+    this.root.visible = true;
     this.applyGroundTransform();
   }
 

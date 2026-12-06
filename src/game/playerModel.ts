@@ -1,6 +1,6 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { loadCachedGltf } from './assetCache';
 import type { HeldPose } from './types';
 
 const characterGlob = import.meta.glob('./Objet/personnage/**/*.{glb,GLB}', {
@@ -137,6 +137,7 @@ export interface CharacterPrototype {
   material: THREE.Material | THREE.Material[];
   height: number;
   layout: RigBoneLayout;
+  fromCache: boolean;
 }
 
 export interface PlayerRigInstance {
@@ -235,8 +236,7 @@ export async function loadCharacterPrototype(
       throw new Error(`Aucun modèle 3D trouvé pour le skin "${skin.label}".`);
     }
 
-    const loader = new GLTFLoader();
-    const gltf = await loader.loadAsync(skin.modelUrl);
+    const { gltf, fromCache } = await loadCachedGltf(skin.modelUrl);
     const raw = gltf.scene;
     raw.updateMatrixWorld(true);
 
@@ -672,6 +672,7 @@ export async function loadCharacterPrototype(
       material: materialResult,
       height: STAND_HEIGHT,
       layout,
+      fromCache,
     };
   })();
 

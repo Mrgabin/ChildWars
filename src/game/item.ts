@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { fetchCachedAssetBytes, loadCachedGltf } from './assetCache';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
 import { pickSeparatedSpot, scanRoomSpawnPools, type RoomSpawnPools } from './spawn';
@@ -8,6 +9,14 @@ import type { LoadedMap } from './world';
 import watergunUrl from './Objet/utiliter/watergun.glb?url';
 import woodgunUrl from './Objet/utiliter/woodgun.glb?url';
 import nerfgunUrl from './Objet/utiliter/nerf_jolt_pistol.glb?url';
+
+export function prefetchWeaponAssets(): Promise<unknown>[] {
+  return [
+    fetchCachedAssetBytes(watergunUrl),
+    fetchCachedAssetBytes(woodgunUrl),
+    fetchCachedAssetBytes(nerfgunUrl),
+  ];
+}
 
 export const DEFAULT_HELD_POSE: HeldPose = {
   posX: 0.28,
@@ -175,6 +184,7 @@ export class WaterGunProp {
   private currentPose: HeldPose;
   public aiming = false;
   public cursorTargeted = false;
+  public loadedFromCache = false;
   public ammo: number;
   public reloadTimer = 0;
   private fireCooldownTimer = 0;
@@ -263,7 +273,8 @@ export class WaterGunProp {
         },
       }));
     }
-    const gltf = await loader.loadAsync(spec.url);
+    const { gltf, fromCache } = await loadCachedGltf(spec.url, { loader });
+    prop.loadedFromCache = fromCache;
     const raw = gltf.scene;
 
     const sourceMeshes: THREE.Mesh[] = [];
@@ -420,6 +431,8 @@ export class WaterGunProp {
 
     this.root.removeFromParent();
     scene.add(this.root);
+    this.root.visible = true;
+    this.meshPivot.scale.setScalar(1);
     this.applyGroundTransform();
   }
 
@@ -555,6 +568,7 @@ export class WaterGunProp {
 
     this.root.removeFromParent();
     camera.add(this.root);
+    this.root.visible = true;
     this.applyHeldTransform(0, 0);
   }
 
@@ -578,6 +592,7 @@ export class WaterGunProp {
     };
     this.root.removeFromParent();
     camera.add(this.root);
+    this.root.visible = true;
     this.applyHeldTransform(0, 0);
   }
 
@@ -596,6 +611,7 @@ export class WaterGunProp {
     player: FirstPersonController,
     yaw: number,
     pitch: number,
+    map?: LoadedMap,
   ): void {
     if (this.state !== 'held' && this.state !== 'stashed') return;
     this.state = 'ground';
@@ -608,8 +624,15 @@ export class WaterGunProp {
     const forward = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ'));
     const spawnPos = new THREE.Vector3();
     camera.getWorldPosition(spawnPos);
-    spawnPos.addScaledVector(forward, 0.55);
-    spawnPos.y -= 0.18;
+    let dropDist = 0.55;
+    if (map) {
+      const wallHit = map.bvh.raycastFirst(new THREE.Ray(spawnPos, forward), THREE.DoubleSide);
+      if (wallHit && wallHit.distance < dropDist + 0.18) {
+        dropDist = Math.max(0.05, wallHit.distance - 0.18);
+      }
+    }
+    spawnPos.addScaledVector(forward, dropDist);
+    spawnPos.y = Math.max(player.y + 0.12, spawnPos.y - 0.18);
 
     this.x = spawnPos.x;
     this.y = spawnPos.y;
@@ -623,6 +646,7 @@ export class WaterGunProp {
 
     this.root.removeFromParent();
     scene.add(this.root);
+    this.root.visible = true;
     this.applyGroundTransform();
   }
 

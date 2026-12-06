@@ -1,11 +1,11 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { loadCachedGltf } from './assetCache';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
 import type { BombProp } from './bomb';
 import type { RandomPropManager } from './props';
 import { pickSeparatedSpot, scanRoomSpawnPools, type RoomSpawnPools } from './spawn';
-import type { HeldPose } from './types';
+import type { GraphicsQuality, GrenadeQuality, HeldPose } from './types';
 import type { LoadedMap } from './world';
 import miniCarUrl from './Objet/utiliter/minivoiture.glb?url';
 
@@ -115,7 +115,7 @@ interface DebrisPiece {
 
 interface FlamePiece {
   mesh: THREE.Mesh;
-  material: THREE.MeshStandardMaterial;
+  material: THREE.MeshBasicMaterial;
   vel: THREE.Vector3;
   age: number;
   maxAge: number;
@@ -126,7 +126,7 @@ interface FlamePiece {
 
 interface SmokePiece {
   mesh: THREE.Mesh;
-  material: THREE.MeshStandardMaterial;
+  material: THREE.MeshBasicMaterial;
   vel: THREE.Vector3;
   age: number;
   maxAge: number;
@@ -152,8 +152,9 @@ interface ShockRing {
   endScale: number;
 }
 
-interface BlastLight {
+interface BlastLightSlot {
   light: THREE.PointLight;
+  active: boolean;
   age: number;
   maxAge: number;
   peakIntensity: number;
@@ -185,7 +186,10 @@ export class MiniCarExplosionSystem {
   private smoke: SmokePiece[] = [];
   private sparks: EmberSpark[] = [];
   private rings: ShockRing[] = [];
-  private lights: BlastLight[] = [];
+  private lightPool: BlastLightSlot[] = [];
+  private graphicsQuality: GraphicsQuality = 'high';
+  private grenadeQuality: GrenadeQuality = 'medium';
+  private flashLightEnabled = true;
 
   constructor(scene: THREE.Scene, isSoftwareGl: boolean) {
     this.scene = scene;
@@ -204,14 +208,59 @@ export class MiniCarExplosionSystem {
     this.sparkGeo.scale(1, 1, 4.4);
     this.ringGeo = new THREE.RingGeometry(0.65, 1.0, 28);
     this.ringGeo.rotateX(-Math.PI / 2);
+
+    // Pre-attach persistent PointLights to avoid mid-round WebGL shader recompilations
+    for (let i = 0; i < 2; i++) {
+      const light = new THREE.PointLight(0xff6b1a, 0, 15, 1.5);
+      light.position.set(0, -100, 0);
+      this.scene.add(light);
+      this.lightPool.push({
+        light,
+        active: false,
+        age: 0,
+        maxAge: 0.65,
+        peakIntensity: 20,
+      });
+    }
+  }
+
+  public setExplosionSettings(
+    graphicsQuality: GraphicsQuality,
+    grenadeQuality: GrenadeQuality,
+    flashLightEnabled: boolean,
+  ): void {
+    this.graphicsQuality = graphicsQuality;
+    this.grenadeQuality = grenadeQuality;
+    this.flashLightEnabled = flashLightEnabled;
+    if (!flashLightEnabled) {
+      for (const slot of this.lightPool) {
+        slot.active = false;
+        slot.light.intensity = 0;
+      }
+    }
+  }
+
+  private getQualityTier(): 'low' | 'medium' | 'high' {
+    if (this.graphicsQuality === 'low' || this.grenadeQuality === 'low') return 'low';
+    if (this.graphicsQuality === 'medium' || this.grenadeQuality === 'medium') return 'medium';
+    return 'high';
   }
 
   public spawnExplosion(origin: THREE.Vector3): void {
-    // 1. Dynamic warm orange-yellow blast light
-    const blastLight = new THREE.PointLight(0xff6b1a, 20, 15, 1.5);
-    blastLight.position.set(origin.x, origin.y + 0.35, origin.z);
-    this.scene.add(blastLight);
-    this.lights.push({ light: blastLight, age: 0, maxAge: 0.65, peakIntensity: 20 });
+    const tier = this.getQualityTier();
+
+    // 1. Pooled warm orange-yellow blast light (never added/removed mid-round)
+    if (this.flashLightEnabled && !this.isSoftwareGl) {
+      const slot =
+        this.lightPool.find((s) => !s.active) ??
+        this.lightPool.reduce((oldest, cur) => (cur.age > oldest.age ? cur : oldest));
+      slot.light.position.set(origin.x, origin.y + 0.35, origin.z);
+      slot.light.intensity = 20;
+      slot.active = true;
+      slot.age = 0;
+      slot.maxAge = 0.65;
+      slot.peakIntensity = 20;
+    }
 
     // 2. Ground shockwave ring
     const ringMat = new THREE.MeshBasicMaterial({
@@ -228,16 +277,13 @@ export class MiniCarExplosionSystem {
     this.scene.add(ring);
     this.rings.push({ mesh: ring, material: ringMat, age: 0, maxAge: 0.42, endScale: 6.2 });
 
-    // 3. Hot core flash + licking little flames
+    // 3. Hot core flash + licking little flames (lightweight unlit materials to prevent shader hitches)
     const flameColors = [0xff4500, 0xff7700, 0xffaa00, 0xffd166, 0xef4444];
-    const flameCount = 24;
+    const flameCount = tier === 'low' ? 10 : tier === 'medium' ? 16 : 22;
     for (let i = 0; i < flameCount; i++) {
       const fColor = flameColors[i % flameColors.length];
-      const mat = new THREE.MeshStandardMaterial({
+      const mat = new THREE.MeshBasicMaterial({
         color: fColor,
-        emissive: fColor,
-        emissiveIntensity: 3.1,
-        roughness: 0.3,
         transparent: true,
         opacity: 0.94,
         depthWrite: false,
@@ -273,7 +319,7 @@ export class MiniCarExplosionSystem {
 
     // 4. Spinning toothed gears flying out ("petits engrenages") — stay on floor
     const gearColors = [0xcbd5e1, 0x94a3b8, 0xd97706, 0x475569];
-    const gearCount = 16;
+    const gearCount = tier === 'low' ? 8 : tier === 'medium' ? 12 : 16;
     for (let i = 0; i < gearCount; i++) {
       const mat = new THREE.MeshStandardMaterial({
         color: gearColors[i % gearColors.length],
@@ -323,7 +369,7 @@ export class MiniCarExplosionSystem {
     }
 
     // 5. Car debris chunks ("petits bouts de voiture": body panels, tires, bumper bars, glass shards) — stay on floor
-    const partCount = 20;
+    const partCount = tier === 'low' ? 12 : tier === 'medium' ? 16 : 20;
     for (let i = 0; i < partCount; i++) {
       let geo: THREE.BufferGeometry;
       let color: number;
@@ -426,7 +472,8 @@ export class MiniCarExplosionSystem {
 
     // 6. Hot fiery sparks / embers
     const sparkDir = new THREE.Vector3();
-    for (let i = 0; i < 34; i++) {
+    const sparkCount = tier === 'low' ? 12 : tier === 'medium' ? 20 : 30;
+    for (let i = 0; i < sparkCount; i++) {
       const theta = Math.random() * Math.PI * 2;
       const phi = Math.acos(THREE.MathUtils.lerp(-0.2, 0.96, Math.random()));
       sparkDir.set(
@@ -457,11 +504,10 @@ export class MiniCarExplosionSystem {
     }
 
     // 7. Dark oily smoke puffs rising above the wreckage
-    for (let i = 0; i < 18; i++) {
-      const mat = new THREE.MeshStandardMaterial({
+    const smokeCount = tier === 'low' ? 7 : tier === 'medium' ? 12 : 18;
+    for (let i = 0; i < smokeCount; i++) {
+      const mat = new THREE.MeshBasicMaterial({
         color: Math.random() < 0.65 ? 0x18181b : 0x33302e,
-        roughness: 0.96,
-        metalness: 0,
         transparent: true,
         opacity: 0.62,
         depthWrite: false,
@@ -687,18 +733,18 @@ export class MiniCarExplosionSystem {
       r.material.opacity = 0.9 * Math.pow(1 - t, 1.5);
     }
 
-    // 6. Lights
-    for (let i = this.lights.length - 1; i >= 0; i--) {
-      const l = this.lights[i];
-      l.age += dt;
-      if (l.age >= l.maxAge) {
-        l.light.removeFromParent();
-        l.light.dispose();
-        this.lights.splice(i, 1);
+    // 6. Pooled Lights
+    for (const slot of this.lightPool) {
+      if (!slot.active) continue;
+      slot.age += dt;
+      if (slot.age >= slot.maxAge) {
+        slot.active = false;
+        slot.light.intensity = 0;
+        slot.light.position.set(0, -100, 0);
         continue;
       }
-      const t = l.age / l.maxAge;
-      l.light.intensity = l.peakIntensity * Math.pow(1 - t, 2);
+      const t = slot.age / slot.maxAge;
+      slot.light.intensity = slot.peakIntensity * Math.pow(1 - t, 2);
     }
   }
 
@@ -733,15 +779,20 @@ export class MiniCarExplosionSystem {
     }
     this.rings = [];
 
-    for (const l of this.lights) {
-      l.light.removeFromParent();
-      l.light.dispose();
+    for (const slot of this.lightPool) {
+      slot.active = false;
+      slot.light.intensity = 0;
+      slot.light.position.set(0, -100, 0);
     }
-    this.lights = [];
   }
 
   public dispose(): void {
     this.clear();
+    for (const slot of this.lightPool) {
+      slot.light.removeFromParent();
+      slot.light.dispose();
+    }
+    this.lightPool = [];
     this.gearGeo8.dispose();
     this.gearGeo10.dispose();
     this.panelGeo.dispose();
@@ -794,6 +845,7 @@ export class MiniCarProp {
   public tiltRoll = 0;
   private coyoteTimer = 0;
   public cursorTargeted = false;
+  public loadedFromCache = false;
 
   private modelHeight = 0.285;
   private heldPose: HeldPose = { ...DEFAULT_MINICAR_HELD_POSE };
@@ -841,8 +893,8 @@ export class MiniCarProp {
     isSoftwareGl: boolean,
   ): Promise<MiniCarProp> {
     const car = new MiniCarProp();
-    const loader = new GLTFLoader();
-    const gltf = await loader.loadAsync(miniCarUrl);
+    const { gltf, fromCache } = await loadCachedGltf(miniCarUrl);
+    car.loadedFromCache = fromCache;
     const raw = gltf.scene;
 
     const sourceMeshes: THREE.Mesh[] = [];
@@ -996,6 +1048,7 @@ export class MiniCarProp {
 
     this.root.removeFromParent();
     scene.add(this.root);
+    this.root.visible = true;
     this.root.position.set(this.x, this.y, this.z);
     this.root.rotation.set(0, this.yaw, 0);
     this.meshPivot.rotation.set(0, 0, 0);
@@ -1086,6 +1139,7 @@ export class MiniCarProp {
 
     this.root.removeFromParent();
     camera.add(this.root);
+    this.root.visible = true;
     this.applyHeldTransform(0, 0);
   }
 
@@ -1114,6 +1168,7 @@ export class MiniCarProp {
     };
     this.root.removeFromParent();
     camera.add(this.root);
+    this.root.visible = true;
     this.applyHeldTransform(0, 0);
   }
 
@@ -1123,6 +1178,7 @@ export class MiniCarProp {
     player: FirstPersonController,
     yaw: number,
     pitch: number,
+    map?: LoadedMap,
   ): void {
     if (this.state !== 'held' && this.state !== 'stashed') return;
     this.state = 'ground';
@@ -1132,8 +1188,16 @@ export class MiniCarProp {
     const forward = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ'));
     const spawnPos = new THREE.Vector3();
     camera.getWorldPosition(spawnPos);
-    spawnPos.addScaledVector(forward, 0.65);
-    spawnPos.y -= 0.16;
+    let dropDist = 0.65;
+    if (map) {
+      _ray.set(spawnPos, forward);
+      const wallHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
+      if (wallHit && wallHit.distance < dropDist + 0.22) {
+        dropDist = Math.max(0.05, wallHit.distance - 0.22);
+      }
+    }
+    spawnPos.addScaledVector(forward, dropDist);
+    spawnPos.y = Math.max(player.y + 0.14, spawnPos.y - 0.16);
 
     this.x = spawnPos.x;
     this.y = spawnPos.y;
@@ -1146,6 +1210,7 @@ export class MiniCarProp {
 
     this.root.removeFromParent();
     scene.add(this.root);
+    this.root.visible = true;
     this.root.position.set(this.x, this.y, this.z);
     this.root.rotation.set(0, this.yaw, 0);
     this.meshPivot.rotation.set(0, 0, 0);
@@ -1199,6 +1264,7 @@ export class MiniCarProp {
 
     this.root.removeFromParent();
     scene.add(this.root);
+    this.root.visible = true;
     this.root.position.set(this.x, this.y, this.z);
     this.root.rotation.set(0, this.yaw, 0);
     this.meshPivot.rotation.set(0, 0, 0);

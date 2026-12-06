@@ -1,3 +1,8 @@
+import {
+  fetchCachedAssetBytes,
+  getCachedMediaUrl,
+  warmWebCacheUrls,
+} from './assetCache';
 import type { AudioVolumes } from './types';
 import accroupieUrl from './song/DiningRoom/AccroupieDiningRoom.wav?url';
 import courirUrl from './song/DiningRoom/CourirDiningRoom.wav?url';
@@ -98,8 +103,9 @@ export class SoundEngine {
   private noiseBuffer: AudioBuffer | null = null;
   private rawBuffers = new Map<string, ArrayBuffer>();
   private decodedBuffers = new Map<string, AudioBuffer>();
-  private fetchingUrls = new Set<string>();
+  private fetchingUrls = new Map<string, Promise<boolean>>();
   private decodingUrls = new Set<string>();
+  private musicCached = false;
 
   private activeMoveSource: AudioBufferSourceNode | null = null;
   private activeMoveGain: GainNode | null = null;
@@ -134,25 +140,48 @@ export class SoundEngine {
     }
   }
 
-  private async prefetchRawBytes(url: string): Promise<void> {
-    if (this.disposed || this.rawBuffers.has(url) || this.decodedBuffers.has(url) || this.fetchingUrls.has(url)) {
-      return;
+  public async preloadAllSfx(): Promise<{ fromCacheCount: number; totalCount: number }> {
+    const results = await Promise.all(ALL_SFX_URLS.map((url) => this.prefetchRawBytes(url)));
+    let fromCacheCount = 0;
+    for (const hit of results) {
+      if (hit) fromCacheCount++;
     }
-    this.fetchingUrls.add(url);
-    try {
-      const resp = await fetch(url);
-      if (!resp.ok || this.disposed) return;
-      const bytes = await resp.arrayBuffer();
-      if (this.disposed) return;
-      this.rawBuffers.set(url, bytes);
-      if (this.sfxCtx) {
-        void this.decodeCachedUrl(url);
+    return { fromCacheCount, totalCount: ALL_SFX_URLS.length };
+  }
+
+  public warmMusicCacheInBackground(): void {
+    if (this.disposed || this.musicCached) return;
+    this.musicCached = true;
+    const urls = [familyDinnerUrl, ...Object.values(musicModules)];
+    void warmWebCacheUrls(urls, 2);
+  }
+
+  private prefetchRawBytes(url: string): Promise<boolean> {
+    if (this.disposed || this.rawBuffers.has(url) || this.decodedBuffers.has(url)) {
+      return Promise.resolve(true);
+    }
+    const existing = this.fetchingUrls.get(url);
+    if (existing) return existing;
+
+    const job = (async (): Promise<boolean> => {
+      try {
+        const { buffer, fromCache } = await fetchCachedAssetBytes(url);
+        if (this.disposed) return fromCache;
+        this.rawBuffers.set(url, buffer);
+        if (this.sfxCtx) {
+          void this.decodeCachedUrl(url);
+        }
+        return fromCache;
+      } catch {
+        // Fallback HTMLAudio remains available
+        return false;
+      } finally {
+        this.fetchingUrls.delete(url);
       }
-    } catch {
-      // Fallback HTMLAudio remains available
-    } finally {
-      this.fetchingUrls.delete(url);
-    }
+    })();
+
+    this.fetchingUrls.set(url, job);
+    return job;
   }
 
   private async decodeCachedUrl(url: string): Promise<void> {
@@ -187,6 +216,10 @@ export class SoundEngine {
     el.preload = 'auto';
     el.volume = volume;
     this.baseVolumes.set(el, volume);
+    void getCachedMediaUrl(url).then((cachedUrl) => {
+      if (this.disposed || cachedUrl === url || !el.paused) return;
+      el.src = cachedUrl;
+    });
     return el;
   }
 

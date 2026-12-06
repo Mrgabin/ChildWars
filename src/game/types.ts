@@ -50,12 +50,20 @@ export interface AudioVolumes {
   mouvements: number;
 }
 
+export type GraphicsQuality = 'low' | 'medium' | 'high';
+
+export type GrenadeQuality = 'low' | 'medium' | 'high';
+
 export interface GameSettings {
   maxDecals: number;
   splatScale: number;
   mouseSensitivity: number;
   fov: number;
   aimMode: AimMode;
+  graphicsQuality: GraphicsQuality;
+  grenadeQuality: GrenadeQuality;
+  grenadeFlashLight: boolean;
+  grenadeDecals: boolean;
 }
 
 export const DEFAULT_GAME_SETTINGS: GameSettings = {
@@ -64,6 +72,10 @@ export const DEFAULT_GAME_SETTINGS: GameSettings = {
   mouseSensitivity: 1,
   fov: 75,
   aimMode: 'hold',
+  graphicsQuality: 'high',
+  grenadeQuality: 'medium',
+  grenadeFlashLight: true,
+  grenadeDecals: true,
 };
 
 export interface HeldPose {
@@ -82,7 +94,7 @@ export type RoundPhase = 'playing' | 'replay' | 'scoreboard' | 'match_end';
 
 export interface RoundEndSummary {
   roundNumber: number;
-  reason: 'elimination' | 'timeout';
+  reason: 'elimination' | 'timeout' | 'draw';
   killerId: string | null;
   killerName: string | null;
   victimId: string | null;
@@ -173,7 +185,7 @@ export interface ReplayHudInfo {
 export interface LoadingAssetItem {
   id: string;
   label: string;
-  category: 'Carte' | 'Arme' | 'Objet' | 'Personnage' | 'Système';
+  category: 'Carte' | 'Arme' | 'Objet' | 'Personnage' | 'Audio' | 'Système';
   status: 'pending' | 'loading' | 'done';
   detail?: string;
 }

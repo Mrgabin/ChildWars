@@ -1,6 +1,6 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { MeshBVH, StaticGeometryGenerator } from 'three-mesh-bvh';
+import { loadCachedGltf } from './assetCache';
 import mapUrl from './map/DiningRoom.glb?url';
 
 export interface LoadedMap {
@@ -10,6 +10,7 @@ export interface LoadedMap {
   bounds: THREE.Box3;
   spawnPoint: THREE.Vector3;
   isIndoor: boolean;
+  fromCache: boolean;
   dispose: () => void;
 }
 
@@ -108,7 +109,7 @@ export async function loadGameMap(
   scene: THREE.Scene,
   maxAnisotropy: number,
   isSoftwareGl: boolean,
-  onProgress?: (loadedBytes: number, totalBytes: number) => void,
+  onProgress?: (loadedBytes: number, totalBytes: number, fromCache: boolean) => void,
 ): Promise<LoadedMap> {
   const skyColor = new THREE.Color(0xc7d9e8);
   scene.background = skyColor;
@@ -127,10 +128,7 @@ export async function loadGameMap(
   fillLight.position.set(-40, 28, -42);
   scene.add(fillLight);
 
-  const loader = new GLTFLoader();
-  const gltf = await loader.loadAsync(mapUrl, (xhr) => {
-    onProgress?.(xhr.loaded, xhr.total);
-  });
+  const { gltf, fromCache } = await loadCachedGltf(mapUrl, { onProgress });
   const model = gltf.scene;
 
   const collisionRoots: THREE.Object3D[] = [];
@@ -230,6 +228,7 @@ export async function loadGameMap(
     bounds,
     spawnPoint,
     isIndoor,
+    fromCache,
     dispose,
   };
 }

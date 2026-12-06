@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { fetchCachedAssetBytes, loadCachedGltf } from './assetCache';
 import type { BombProp } from './bomb';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
@@ -9,6 +9,10 @@ import { pickSeparatedSpot, scanRoomSpawnPools, type RoomSpawnPools } from './sp
 import type { HeldPose } from './types';
 import type { LoadedMap } from './world';
 import dartUrl from './Objet/utiliter/dart.glb?url';
+
+export function prefetchDartAsset(): Promise<unknown> {
+  return fetchCachedAssetBytes(dartUrl);
+}
 
 export const DEFAULT_DART_HELD_POSE: HeldPose = {
   posX: 0.26,
@@ -81,6 +85,8 @@ export class DartProp {
     return relY >= entityHeight * 0.74 ? maxPain : Math.round(maxPain * 0.5);
   }
 
+  public loadedFromCache = false;
+
   public static async load(
     scene: THREE.Scene,
     map: LoadedMap,
@@ -90,8 +96,8 @@ export class DartProp {
     pools?: RoomSpawnPools,
   ): Promise<DartProp> {
     const dart = new DartProp();
-    const loader = new GLTFLoader();
-    const gltf = await loader.loadAsync(dartUrl);
+    const { gltf, fromCache } = await loadCachedGltf(dartUrl);
+    dart.loadedFromCache = fromCache;
     const raw = gltf.scene;
 
     const sourceMeshes: THREE.Mesh[] = [];
@@ -303,6 +309,7 @@ export class DartProp {
 
     this.root.removeFromParent();
     scene.add(this.root);
+    this.root.visible = true;
     this.root.position.set(this.x, this.y, this.z);
     this.root.rotation.set(0, Math.random() * Math.PI * 2, 0);
     this.meshPivot.rotation.set(0, 0, 0);
@@ -358,6 +365,7 @@ export class DartProp {
 
     this.root.removeFromParent();
     camera.add(this.root);
+    this.root.visible = true;
     this.applyHeldTransform(0, 0);
   }
 
@@ -377,6 +385,7 @@ export class DartProp {
     };
     this.root.removeFromParent();
     camera.add(this.root);
+    this.root.visible = true;
     this.applyHeldTransform(0, 0);
   }
 
@@ -394,7 +403,10 @@ export class DartProp {
     const forward = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ'));
     const dropOrigin = new THREE.Vector3();
     camera.getWorldPosition(dropOrigin);
-    dropOrigin.addScaledVector(forward, 0.55);
+    _ray.set(dropOrigin, forward);
+    const wallHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
+    const dropDist = wallHit && wallHit.distance < 0.72 ? Math.max(0.05, wallHit.distance - 0.16) : 0.55;
+    dropOrigin.addScaledVector(forward, dropDist);
 
     _ray.set(dropOrigin, _down);
     const floorHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
@@ -405,6 +417,7 @@ export class DartProp {
 
     this.root.removeFromParent();
     scene.add(this.root);
+    this.root.visible = true;
     this.root.position.set(this.x, this.y, this.z);
     this.root.rotation.set(0, yaw, 0);
     this.meshPivot.rotation.set(0, 0, 0);
@@ -434,6 +447,7 @@ export class DartProp {
 
     this.root.removeFromParent();
     scene.add(this.root);
+    this.root.visible = true;
     this.meshPivot.rotation.set(0, 0, 0);
     this.meshPivot.scale.setScalar(1);
     this.root.position.copy(this.flyPos);

@@ -19,11 +19,14 @@ const REPLAY_DURATION_MS = 4000;
 const SCOREBOARD_DURATION_MS = 4600;
 const MATCH_END_DURATION_MS = 6500;
 
+const ELIM_RESOLUTION_WINDOW_MS = 280;
+const SIMULTANEOUS_ATTACK_GRACE_MS = 350;
+
 type RoundPhase = 'playing' | 'replay' | 'scoreboard' | 'match_end';
 
 interface RoundEndSummary {
   roundNumber: number;
-  reason: 'elimination' | 'timeout';
+  reason: 'elimination' | 'timeout' | 'draw';
   killerId: string | null;
   killerName: string | null;
   victimId: string | null;
@@ -59,6 +62,7 @@ interface ServerPlayer {
   pain: number;
   maxPain: number;
   eliminated: boolean;
+  eliminatedAt: number;
   score: number;
   kills: number;
   deaths: number;
@@ -94,6 +98,13 @@ function createDefaultCarState(): RoomCarState {
   };
 }
 
+interface PendingElimInfo {
+  killerId: string;
+  victimId: string;
+  weaponKind: string;
+  isHeadshot: boolean;
+}
+
 interface Room {
   code: string;
   hostId: string;
@@ -107,6 +118,8 @@ interface Room {
   carState: RoomCarState;
   timerInterval: ReturnType<typeof setInterval> | null;
   phaseTimeout: ReturnType<typeof setTimeout> | null;
+  pendingElimTimer: ReturnType<typeof setTimeout> | null;
+  pendingElimInfo: PendingElimInfo | null;
 }
 
 const rooms = new Map<string, Room>();
@@ -204,6 +217,11 @@ function clearRoomTimers(room: Room): void {
     clearTimeout(room.phaseTimeout);
     room.phaseTimeout = null;
   }
+  if (room.pendingElimTimer) {
+    clearTimeout(room.pendingElimTimer);
+    room.pendingElimTimer = null;
+  }
+  room.pendingElimInfo = null;
 }
 
 function assignSpawnSlots(room: Room): void {
@@ -243,6 +261,7 @@ function startRoundTimer(room: Room): void {
       clearRoomTimers(room);
       return;
     }
+    if (room.pendingElimTimer) return;
     room.remainingSec = Math.max(0, room.remainingSec - 1);
     broadcastRoom(room, {
       type: 'match:timer',
@@ -264,6 +283,7 @@ function startRound(room: Room, resetScores: boolean, playWhistle: boolean): voi
     }
     p.pain = 0;
     p.eliminated = false;
+    p.eliminatedAt = 0;
     p.drivingCar = false;
     if (resetScores) {
       p.score = 0;
@@ -287,6 +307,84 @@ function startRound(room: Room, resetScores: boolean, playWhistle: boolean): voi
   startRoundTimer(room);
 }
 
+function scheduleRoundElimination(
+  room: Room,
+  killer: ServerPlayer,
+  victim: ServerPlayer,
+  weaponKind: string,
+  isHeadshot: boolean,
+): void {
+  if (room.pendingElimTimer) return;
+  room.pendingElimInfo = {
+    killerId: killer.id,
+    victimId: victim.id,
+    weaponKind,
+    isHeadshot,
+  };
+  room.pendingElimTimer = setTimeout(() => {
+    const info = room.pendingElimInfo;
+    room.pendingElimTimer = null;
+    room.pendingElimInfo = null;
+    if (!rooms.has(room.code) || room.roundPhase !== 'playing' || !info) return;
+
+    const allPlayers = Array.from(room.players.values());
+    const eliminatedPlayers = allPlayers.filter((p) => p.eliminated);
+    const alivePlayers = allPlayers.filter((p) => !p.eliminated);
+
+    if (eliminatedPlayers.length >= 2 || alivePlayers.length === 0) {
+      endRoundByDraw(room, info.weaponKind);
+      return;
+    }
+
+    const resolvedVictim = room.players.get(info.victimId) ?? eliminatedPlayers[0];
+    const resolvedKiller = room.players.get(info.killerId) ?? resolvedVictim;
+    if (!resolvedVictim) return;
+    endRoundByElimination(room, resolvedKiller, resolvedVictim, info.weaponKind, info.isHeadshot);
+  }, ELIM_RESOLUTION_WINDOW_MS);
+}
+
+function endRoundByDraw(room: Room, weaponKind: string | null): void {
+  clearRoomTimers(room);
+  for (const p of room.players.values()) {
+    if (p.respawnTimer) {
+      clearTimeout(p.respawnTimer);
+      p.respawnTimer = null;
+    }
+  }
+
+  const summary: RoundEndSummary = {
+    roundNumber: room.roundNumber,
+    reason: 'draw',
+    killerId: null,
+    killerName: null,
+    victimId: null,
+    victimName: null,
+    weaponKind,
+    isHeadshot: false,
+    matchWinnerId: null,
+    matchWinnerName: null,
+    replayDurationMs: 0,
+    scoreboardDurationMs: SCOREBOARD_DURATION_MS,
+  };
+
+  room.roundPhase = 'scoreboard';
+  room.lastRoundSummary = summary;
+
+  broadcastRoom(room, {
+    type: 'round:ended',
+    summary,
+    match: serializeMatchState(room),
+    players: Array.from(room.players.values()).map(serializePlayer),
+  });
+
+  room.phaseTimeout = setTimeout(() => {
+    room.phaseTimeout = null;
+    if (!rooms.has(room.code) || room.players.size === 0) return;
+    room.roundNumber += 1;
+    startRound(room, false, true);
+  }, SCOREBOARD_DURATION_MS);
+}
+
 function endRoundByElimination(
   room: Room,
   killer: ServerPlayer,
@@ -302,7 +400,7 @@ function endRoundByElimination(
     }
   }
 
-  const scoredKiller = killer.id !== victim.id;
+  const scoredKiller = killer.id !== victim.id && !killer.eliminated;
   if (scoredKiller) {
     killer.score += 1;
   }
@@ -450,6 +548,7 @@ function leaveCurrentRoom(ws: WebSocket): void {
     for (const p of room.players.values()) {
       p.pain = 0;
       p.eliminated = false;
+      p.eliminatedAt = 0;
       p.drivingCar = false;
     }
   }
@@ -492,6 +591,7 @@ function createInitialPlayer(
     pain: 0,
     maxPain: MAX_PLAYER_PAIN,
     eliminated: false,
+    eliminatedAt: 0,
     score: 0,
     kills: 0,
     deaths: 0,
@@ -641,6 +741,8 @@ async function startServer(): Promise<void> {
           carState: createDefaultCarState(),
           timerInterval: null,
           phaseTimeout: null,
+          pendingElimTimer: null,
+          pendingElimInfo: null,
         };
         assignSpawnSlots(room);
         rooms.set(code, room);
@@ -854,7 +956,11 @@ async function startServer(): Promise<void> {
         if (room.roundPhase !== 'playing') return;
         const victimId = typeof msg.victimId === 'string' ? msg.victimId : '';
         const victim = room.players.get(victimId);
-        if (!victim || victim.eliminated || victim.drivingCar || sender.eliminated) return;
+        const senderCanStillTrade =
+          !sender.eliminated ||
+          (room.pendingElimTimer !== null &&
+            Date.now() - sender.eliminatedAt <= SIMULTANEOUS_ATTACK_GRACE_MS);
+        if (!victim || victim.eliminated || victim.drivingCar || !senderCanStillTrade) return;
 
         const damage = Math.round(clampFinite(msg.damage, 1, MAX_PLAYER_PAIN, 15));
         const isHeadshot = Boolean(msg.isHeadshot);
@@ -865,6 +971,7 @@ async function startServer(): Promise<void> {
 
         if (eliminatedNow) {
           victim.eliminated = true;
+          victim.eliminatedAt = Date.now();
           victim.drivingCar = false;
           victim.deaths += 1;
           if (sender.id !== victim.id) {
@@ -892,7 +999,7 @@ async function startServer(): Promise<void> {
 
         if (eliminatedNow) {
           if (room.players.size >= 2) {
-            endRoundByElimination(room, sender, victim, weaponKind, isHeadshot);
+            scheduleRoundElimination(room, sender, victim, weaponKind, isHeadshot);
           } else {
             if (victim.respawnTimer) clearTimeout(victim.respawnTimer);
             const roomRef = room;
@@ -902,6 +1009,7 @@ async function startServer(): Promise<void> {
               if (!rooms.has(roomRef.code) || !roomRef.players.has(victimRef.id)) return;
               victimRef.pain = 0;
               victimRef.eliminated = false;
+              victimRef.eliminatedAt = 0;
               victimRef.drivingCar = false;
               broadcastRoom(roomRef, {
                 type: 'player:respawned',
@@ -926,6 +1034,7 @@ async function startServer(): Promise<void> {
         const eliminatedNow = sender.pain >= MAX_PLAYER_PAIN;
         if (eliminatedNow) {
           sender.eliminated = true;
+          sender.eliminatedAt = Date.now();
           sender.drivingCar = false;
           sender.deaths += 1;
         }
@@ -947,7 +1056,7 @@ async function startServer(): Promise<void> {
         });
         if (eliminatedNow) {
           if (room.players.size >= 2) {
-            endRoundByElimination(room, sender, sender, weaponKind, false);
+            scheduleRoundElimination(room, sender, sender, weaponKind, false);
           } else {
             if (sender.respawnTimer) clearTimeout(sender.respawnTimer);
             const roomRef = room;
@@ -957,6 +1066,7 @@ async function startServer(): Promise<void> {
               if (!rooms.has(roomRef.code) || !roomRef.players.has(selfRef.id)) return;
               selfRef.pain = 0;
               selfRef.eliminated = false;
+              selfRef.eliminatedAt = 0;
               selfRef.drivingCar = false;
               broadcastRoom(roomRef, {
                 type: 'player:respawned',

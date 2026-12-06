@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { loadCachedGltf } from './assetCache';
 import type { BombProp } from './bomb';
 import type { RandomProp, RandomPropManager } from './props';
 import type { RemotePlayerHit, RemotePlayerManager } from './remotePlayers';
@@ -48,13 +48,14 @@ export class NerfDartSystem {
     this.disposables = disposables;
   }
 
+  public loadedFromCache = false;
+
   public static async load(
     scene: THREE.Scene,
     maxAnisotropy: number,
     isSoftwareGl: boolean,
   ): Promise<NerfDartSystem> {
-    const loader = new GLTFLoader();
-    const gltf = await loader.loadAsync(nerfDartUrl);
+    const { gltf, fromCache } = await loadCachedGltf(nerfDartUrl);
     const raw = gltf.scene;
     const disposables: { dispose: () => void }[] = [];
 
@@ -192,7 +193,9 @@ export class NerfDartSystem {
       },
     });
 
-    return new NerfDartSystem(scene, prototype, disposables);
+    const sys = new NerfDartSystem(scene, prototype, disposables);
+    sys.loadedFromCache = fromCache;
+    return sys;
   }
 
   public spawnShot(origin: THREE.Vector3, direction: THREE.Vector3, fromRemote = false): void {

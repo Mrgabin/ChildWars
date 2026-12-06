@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { fetchCachedAssetBytes, loadCachedGltf } from './assetCache';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
 import { pickSeparatedSpot, scanRoomSpawnPools, type RoomSpawnPools } from './spawn';
@@ -93,6 +94,8 @@ export class RandomProp {
   private thrownStunTimer = 0;
   private thrownAge = 0;
 
+  public heldScale = 1;
+  public loadedFromCache = false;
   private outlineMat: THREE.ShaderMaterial | null = null;
   private modelScale = 1;
   private outlineMeshes: THREE.Mesh[] = [];
@@ -175,7 +178,7 @@ export class RandomProp {
       },
     }));
 
-    const gltf = await loader.loadAsync(url);
+    const { gltf, fromCache } = await loadCachedGltf(url, { loader });
     const raw = gltf.scene;
 
     const sourceMeshes: THREE.Mesh[] = [];
@@ -234,6 +237,7 @@ export class RandomProp {
     const radius = Math.max(0.05, meta.targetSize * 0.5);
     const prop = new RandomProp(id, meta.label, meta.targetSize, radius, meta.restitution);
     prop.modelScale = scale;
+    prop.loadedFromCache = fromCache;
     prop.meshPivot.add(raw);
 
     const outlineMat = new THREE.ShaderMaterial({
@@ -319,6 +323,7 @@ export class RandomProp {
 
     this.root.removeFromParent();
     scene.add(this.root);
+    this.root.visible = true;
     this.applyWorldTransform();
   }
 
@@ -375,6 +380,7 @@ export class RandomProp {
 
     this.root.removeFromParent();
     camera.add(this.root);
+    this.root.visible = true;
     const extra = Math.max(0, this.radius - 0.14);
     this.root.position.set(0.26 + extra * 0.65, -0.2 - extra * 0.35, -0.48 - extra * 1.4);
     this.root.rotation.set(0, 0, 0);
@@ -393,6 +399,7 @@ export class RandomProp {
     this.state = 'held';
     this.root.removeFromParent();
     camera.add(this.root);
+    this.root.visible = true;
     const extra = Math.max(0, this.radius - 0.14);
     this.root.position.set(0.26 + extra * 0.65, -0.2 - extra * 0.35, -0.48 - extra * 1.4);
     this.root.rotation.set(0, 0, 0);
@@ -406,8 +413,9 @@ export class RandomProp {
     player: FirstPersonController,
     yaw: number,
     pitch: number,
+    map?: LoadedMap,
   ): void {
-    this.releaseFromHand(scene, camera, player, yaw, pitch, false);
+    this.releaseFromHand(scene, camera, player, yaw, pitch, false, map);
   }
 
   public throwProp(
@@ -416,8 +424,9 @@ export class RandomProp {
     player: FirstPersonController,
     yaw: number,
     pitch: number,
+    map?: LoadedMap,
   ): void {
-    this.releaseFromHand(scene, camera, player, yaw, pitch, true);
+    this.releaseFromHand(scene, camera, player, yaw, pitch, true, map);
   }
 
   private releaseFromHand(
@@ -427,6 +436,7 @@ export class RandomProp {
     yaw: number,
     pitch: number,
     isThrow: boolean,
+    map?: LoadedMap,
   ): void {
     if (this.state !== 'held' && this.state !== 'stashed') return;
     this.state = 'ground';
@@ -434,12 +444,17 @@ export class RandomProp {
     const forward = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ'));
     const spawnPos = new THREE.Vector3();
     camera.getWorldPosition(spawnPos);
-    spawnPos.addScaledVector(
-      forward,
-      (isThrow ? 0.65 : 0.55) + Math.max(0, this.radius - 0.12),
-    );
+    let releaseDist = (isThrow ? 0.65 : 0.55) + Math.max(0, this.radius - 0.12);
+    if (map) {
+      _ray.set(spawnPos, forward);
+      const wallHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
+      if (wallHit && wallHit.distance < releaseDist + this.radius + 0.1) {
+        releaseDist = Math.max(0.05, wallHit.distance - this.radius - 0.1);
+      }
+    }
+    spawnPos.addScaledVector(forward, releaseDist);
     if (!isThrow) {
-      spawnPos.y -= 0.14;
+      spawnPos.y = Math.max(player.y + 0.12, spawnPos.y - 0.14);
     }
 
     this.x = spawnPos.x;
@@ -463,6 +478,7 @@ export class RandomProp {
     this.grounded = false;
     this.root.removeFromParent();
     scene.add(this.root);
+    this.root.visible = true;
     this.applyWorldTransform();
   }
 
@@ -738,6 +754,10 @@ export function getRandomPropDescriptors(): { id: string; label: string }[] {
   }));
 }
 
+export function prefetchRandomPropAssets(): Promise<unknown>[] {
+  return Object.values(rdmGlbModules).map((url) => fetchCachedAssetBytes(url));
+}
+
 export class RandomPropManager {
   public props: RandomProp[] = [];
   public targetedProp: RandomProp | null = null;
@@ -752,7 +772,7 @@ export class RandomPropManager {
     maxAnisotropy: number,
     isSoftwareGl: boolean,
     pools?: RoomSpawnPools,
-    onPropProgress?: (id: string, label: string, phase: 'start' | 'done') => void,
+    onPropProgress?: (id: string, label: string, phase: 'start' | 'done', fromCache?: boolean) => void,
   ): Promise<RandomPropManager> {
     const mgr = new RandomPropManager();
     const entries = Object.entries(rdmGlbModules).sort(([a], [b]) => a.localeCompare(b));
@@ -762,25 +782,27 @@ export class RandomPropManager {
     const activePools = pools ?? scanRoomSpawnPools(map);
     const spots = RandomPropManager.pickSpotsForMetas(map, activePools, avoidSpots, metas);
 
-    for (let i = 0; i < entries.length; i++) {
-      const [, url] = entries[i];
-      const meta = metas[i];
-      const id = `rdm_${i}`;
-      onPropProgress?.(id, meta.label, 'start');
-      const spot = spots[i] ?? map.spawnPoint.clone();
-      const prop = await RandomProp.load(
-        id,
-        url,
-        meta,
-        scene,
-        spot,
-        maxAnisotropy,
-        isSoftwareGl,
-      );
-      mgr.props.push(prop);
-      onPropProgress?.(id, meta.label, 'done');
-    }
+    const loadedProps = await Promise.all(
+      entries.map(async ([, url], i) => {
+        const meta = metas[i];
+        const id = `rdm_${i}`;
+        onPropProgress?.(id, meta.label, 'start');
+        const spot = spots[i] ?? map.spawnPoint.clone();
+        const prop = await RandomProp.load(
+          id,
+          url,
+          meta,
+          scene,
+          spot,
+          maxAnisotropy,
+          isSoftwareGl,
+        );
+        onPropProgress?.(id, meta.label, 'done', prop.loadedFromCache);
+        return prop;
+      }),
+    );
 
+    mgr.props.push(...loadedProps);
     return mgr;
   }
 
@@ -861,9 +883,10 @@ export class RandomPropManager {
     player: FirstPersonController,
     yaw: number,
     pitch: number,
+    map?: LoadedMap,
   ): boolean {
     if (!this.heldProp) return false;
-    this.heldProp.drop(scene, camera, player, yaw, pitch);
+    this.heldProp.drop(scene, camera, player, yaw, pitch, map);
     this.heldProp = null;
     return true;
   }
@@ -874,9 +897,10 @@ export class RandomPropManager {
     player: FirstPersonController,
     yaw: number,
     pitch: number,
+    map?: LoadedMap,
   ): boolean {
     if (!this.heldProp) return false;
-    this.heldProp.throwProp(scene, camera, player, yaw, pitch);
+    this.heldProp.throwProp(scene, camera, player, yaw, pitch, map);
     this.heldProp = null;
     return true;
   }

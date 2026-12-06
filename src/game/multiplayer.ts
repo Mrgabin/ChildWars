@@ -88,6 +88,8 @@ const ROUND_DURATION_SEC = 300;
 const REPLAY_DURATION_MS = 4000;
 const SCOREBOARD_DURATION_MS = 4600;
 const MATCH_END_DURATION_MS = 6500;
+const ELIM_RESOLUTION_WINDOW_MS = 280;
+const SIMULTANEOUS_ATTACK_GRACE_MS = 350;
 const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const PEER_PREFIX = 'childwars-room-';
 
@@ -238,11 +240,19 @@ export class MultiplayerClient {
   private hostPlayers = new Map<string, RemotePlayerSnapshot>();
   private hostConnections = new Map<string, DataConnection>();
   private hostRespawnTimers = new Map<string, number>();
+  private hostEliminatedAt = new Map<string, number>();
   private hostMatch: MultiplayerMatchState = createDefaultMatchState();
   private hostCarState: HostCarState = createDefaultHostCarState();
   private hostHadMultiplayerMatch = false;
   private hostTimerInterval: number | null = null;
   private hostPhaseTimeout: number | null = null;
+  private hostPendingElimTimer: number | null = null;
+  private hostPendingElimInfo: {
+    killerId: string;
+    victimId: string;
+    weaponKind: string;
+    isHeadshot: boolean;
+  } | null = null;
   private peerConnectTimeout: number | null = null;
   private transportMode: TransportMode = 'unknown';
   private transportProbePromise: Promise<TransportMode> | null = null;
@@ -501,6 +511,11 @@ export class MultiplayerClient {
       clearTimeout(this.hostPhaseTimeout);
       this.hostPhaseTimeout = null;
     }
+    if (this.hostPendingElimTimer !== null) {
+      clearTimeout(this.hostPendingElimTimer);
+      this.hostPendingElimTimer = null;
+    }
+    this.hostPendingElimInfo = null;
   }
 
   private cleanupPeer(): void {
@@ -513,6 +528,7 @@ export class MultiplayerClient {
       clearTimeout(timer);
     }
     this.hostRespawnTimers.clear();
+    this.hostEliminatedAt.clear();
 
     if (this.guestConn) {
       try {
@@ -733,6 +749,7 @@ export class MultiplayerClient {
         this.clearHostMatchTimers();
         return;
       }
+      if (this.hostPendingElimTimer !== null) return;
       this.hostMatch.remainingSec = Math.max(0, this.hostMatch.remainingSec - 1);
       this.broadcastHost({
         type: 'match:timer',
@@ -751,6 +768,7 @@ export class MultiplayerClient {
       clearTimeout(timer);
     }
     this.hostRespawnTimers.clear();
+    this.hostEliminatedAt.clear();
 
     for (const p of this.hostPlayers.values()) {
       p.pain = 0;
@@ -782,6 +800,96 @@ export class MultiplayerClient {
     this.startHostTimer();
   }
 
+  private scheduleHostRoundElimination(
+    killer: RemotePlayerSnapshot,
+    victim: RemotePlayerSnapshot,
+    weaponKind: string,
+    isHeadshot: boolean,
+  ): void {
+    if (this.hostPendingElimTimer !== null) return;
+    this.hostPendingElimInfo = {
+      killerId: killer.id,
+      victimId: victim.id,
+      weaponKind,
+      isHeadshot,
+    };
+    this.hostPendingElimTimer = window.setTimeout(() => {
+      const info = this.hostPendingElimInfo;
+      this.hostPendingElimTimer = null;
+      this.hostPendingElimInfo = null;
+      if (
+        this.disposed ||
+        this.peerMode !== 'host' ||
+        this.hostMatch.roundPhase !== 'playing' ||
+        !info
+      ) {
+        return;
+      }
+
+      const allPlayers = Array.from(this.hostPlayers.values());
+      const eliminatedPlayers = allPlayers.filter((p) => p.eliminated);
+      const alivePlayers = allPlayers.filter((p) => !p.eliminated);
+
+      if (eliminatedPlayers.length >= 2 || alivePlayers.length === 0) {
+        this.endHostRoundByDraw(info.weaponKind);
+        return;
+      }
+
+      const resolvedVictim = this.hostPlayers.get(info.victimId) ?? eliminatedPlayers[0];
+      const resolvedKiller = this.hostPlayers.get(info.killerId) ?? resolvedVictim;
+      if (!resolvedVictim) return;
+      this.endHostRoundByElimination(
+        resolvedKiller,
+        resolvedVictim,
+        info.weaponKind,
+        info.isHeadshot,
+      );
+    }, ELIM_RESOLUTION_WINDOW_MS);
+  }
+
+  private endHostRoundByDraw(weaponKind: string | null): void {
+    this.clearHostMatchTimers();
+    for (const timer of this.hostRespawnTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.hostRespawnTimers.clear();
+
+    const summary: RoundEndSummary = {
+      roundNumber: this.hostMatch.roundNumber,
+      reason: 'draw',
+      killerId: null,
+      killerName: null,
+      victimId: null,
+      victimName: null,
+      weaponKind,
+      isHeadshot: false,
+      matchWinnerId: null,
+      matchWinnerName: null,
+      replayDurationMs: 0,
+      scoreboardDurationMs: SCOREBOARD_DURATION_MS,
+    };
+
+    this.hostMatch = {
+      ...this.hostMatch,
+      roundPhase: 'scoreboard',
+      lastRoundSummary: summary,
+    };
+
+    this.broadcastHost({
+      type: 'round:ended',
+      summary,
+      match: { ...this.hostMatch },
+      players: Array.from(this.hostPlayers.values()).map((p) => ({ ...p })),
+    });
+
+    this.hostPhaseTimeout = window.setTimeout(() => {
+      this.hostPhaseTimeout = null;
+      if (this.disposed || this.peerMode !== 'host' || this.hostPlayers.size === 0) return;
+      this.hostMatch.roundNumber += 1;
+      this.startHostRound(false, true);
+    }, SCOREBOARD_DURATION_MS);
+  }
+
   private endHostRoundByElimination(
     killer: RemotePlayerSnapshot,
     victim: RemotePlayerSnapshot,
@@ -794,7 +902,7 @@ export class MultiplayerClient {
     }
     this.hostRespawnTimers.clear();
 
-    const scoredKiller = killer.id !== victim.id;
+    const scoredKiller = killer.id !== victim.id && !killer.eliminated;
     if (scoredKiller) {
       killer.score += 1;
     }
@@ -923,6 +1031,7 @@ export class MultiplayerClient {
     }
     if (this.hostPlayers.size < 2) {
       this.clearHostMatchTimers();
+      this.hostEliminatedAt.clear();
       this.hostHadMultiplayerMatch = false;
       this.hostMatch = {
         ...this.hostMatch,
@@ -1177,7 +1286,12 @@ export class MultiplayerClient {
       if (this.hostMatch.roundPhase !== 'playing') return;
       const victimId = typeof msg.victimId === 'string' ? msg.victimId : '';
       const victim = this.hostPlayers.get(victimId);
-      if (!victim || victim.eliminated || victim.drivingCar || sender.eliminated) return;
+      const senderElimAt = this.hostEliminatedAt.get(sender.id) ?? 0;
+      const senderCanStillTrade =
+        !sender.eliminated ||
+        (this.hostPendingElimTimer !== null &&
+          Date.now() - senderElimAt <= SIMULTANEOUS_ATTACK_GRACE_MS);
+      if (!victim || victim.eliminated || victim.drivingCar || !senderCanStillTrade) return;
 
       const damage = Math.round(clampFinite(msg.damage, 1, MAX_PLAYER_PAIN, 15));
       const isHeadshot = Boolean(msg.isHeadshot);
@@ -1188,6 +1302,7 @@ export class MultiplayerClient {
 
       if (eliminatedNow) {
         victim.eliminated = true;
+        this.hostEliminatedAt.set(victim.id, Date.now());
         victim.drivingCar = false;
         victim.deaths += 1;
         if (sender.id !== victim.id) {
@@ -1215,7 +1330,7 @@ export class MultiplayerClient {
 
       if (eliminatedNow) {
         if (this.hostPlayers.size >= 2) {
-          this.endHostRoundByElimination(sender, victim, weaponKind, isHeadshot);
+          this.scheduleHostRoundElimination(sender, victim, weaponKind, isHeadshot);
         } else {
           this.scheduleHostRespawn(victim);
         }
@@ -1236,6 +1351,7 @@ export class MultiplayerClient {
 
       if (eliminatedNow) {
         sender.eliminated = true;
+        this.hostEliminatedAt.set(sender.id, Date.now());
         sender.drivingCar = false;
         sender.deaths += 1;
       }
@@ -1259,7 +1375,7 @@ export class MultiplayerClient {
 
       if (eliminatedNow) {
         if (this.hostPlayers.size >= 2) {
-          this.endHostRoundByElimination(sender, sender, weaponKind, false);
+          this.scheduleHostRoundElimination(sender, sender, weaponKind, false);
         } else {
           this.scheduleHostRespawn(sender);
         }
@@ -1278,6 +1394,7 @@ export class MultiplayerClient {
       if (!current) return;
       current.pain = 0;
       current.eliminated = false;
+      this.hostEliminatedAt.delete(current.id);
       current.drivingCar = false;
       this.broadcastHost({
         type: 'player:respawned',

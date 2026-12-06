@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { loadCachedGltf } from './assetCache';
 import type { BombProp } from './bomb';
 import type { RandomProp, RandomPropManager } from './props';
 import type { RemotePlayerHit, RemotePlayerManager } from './remotePlayers';
@@ -45,13 +45,14 @@ export class ToothpickSystem {
     this.disposables = disposables;
   }
 
+  public loadedFromCache = false;
+
   public static async load(
     scene: THREE.Scene,
     maxAnisotropy: number,
     isSoftwareGl: boolean,
   ): Promise<ToothpickSystem> {
-    const loader = new GLTFLoader();
-    const gltf = await loader.loadAsync(toothpickUrl);
+    const { gltf, fromCache } = await loadCachedGltf(toothpickUrl);
     const raw = gltf.scene;
     const disposables: { dispose: () => void }[] = [];
 
@@ -171,7 +172,9 @@ export class ToothpickSystem {
       },
     });
 
-    return new ToothpickSystem(scene, prototype, disposables);
+    const sys = new ToothpickSystem(scene, prototype, disposables);
+    sys.loadedFromCache = fromCache;
+    return sys;
   }
 
   public spawnShot(origin: THREE.Vector3, direction: THREE.Vector3, fromRemote = false): void {

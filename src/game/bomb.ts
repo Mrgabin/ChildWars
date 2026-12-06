@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { loadCachedGltf } from './assetCache';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
 import { pickSeparatedSpot, scanRoomSpawnPools, type RoomSpawnPools } from './spawn';
@@ -106,6 +106,109 @@ export class BombProp {
     this.disposables.push(glowGeo, this.fuseGlowMat);
   }
 
+  public loadedFromCache = false;
+  private static prototypeCache = new Map<
+    string,
+    Promise<{
+      templateScene: THREE.Group;
+      outlineMat: THREE.ShaderMaterial;
+      fromCache: boolean;
+    }>
+  >();
+
+  private static getOrLoadPrototype(
+    maxAnisotropy: number,
+    isSoftwareGl: boolean,
+  ): Promise<{
+    templateScene: THREE.Group;
+    outlineMat: THREE.ShaderMaterial;
+    fromCache: boolean;
+  }> {
+    const key = `${Math.min(4, maxAnisotropy)}:${isSoftwareGl ? 1 : 0}`;
+    const existing = BombProp.prototypeCache.get(key);
+    if (existing) return existing;
+
+    const promise = (async () => {
+      const { gltf, fromCache } = await loadCachedGltf(bombUrl);
+      const raw = gltf.scene;
+
+      raw.traverse((child) => {
+        if ((child as THREE.Mesh).isMesh) {
+          const mesh = child as THREE.Mesh;
+          mesh.castShadow = !isSoftwareGl;
+          mesh.receiveShadow = true;
+
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          let isToonOutline = false;
+          for (const m of mats) {
+            if (!m) continue;
+            if (/outline/i.test(m.name)) {
+              isToonOutline = true;
+            }
+            const std = m as THREE.MeshStandardMaterial;
+            if (std.map) {
+              std.map.anisotropy = Math.min(4, maxAnisotropy);
+              std.map.needsUpdate = true;
+            }
+            std.needsUpdate = true;
+          }
+          mesh.userData.__isToonOutline = isToonOutline;
+          if (!isToonOutline && !mesh.geometry.attributes.normal) {
+            mesh.geometry.computeVertexNormals();
+          }
+        }
+      });
+
+      raw.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(raw);
+      const size = box.getSize(new THREE.Vector3());
+      const center = box.getCenter(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z, 0.001);
+      const scale = 0.22 / maxDim;
+
+      raw.scale.setScalar(scale);
+      raw.position.set(-center.x * scale, -center.y * scale, -center.z * scale);
+
+      const outlineMat = new THREE.ShaderMaterial({
+        uniforms: {
+          uOffset: { value: 0.009 / scale },
+          uColor: { value: new THREE.Color(0x38bdf8) },
+        },
+        vertexShader: `
+          uniform float uOffset;
+          void main() {
+            vec3 pos = position + normal * uOffset;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 uColor;
+          void main() {
+            gl_FragColor = vec4(uColor, 1.0);
+          }
+        `,
+        side: THREE.BackSide,
+        depthWrite: false,
+      });
+
+      return { templateScene: raw, outlineMat, fromCache };
+    })().catch((err) => {
+      BombProp.prototypeCache.delete(key);
+      throw err;
+    });
+
+    BombProp.prototypeCache.set(key, promise);
+    return promise;
+  }
+
+  public static async preload(
+    maxAnisotropy: number,
+    isSoftwareGl: boolean,
+  ): Promise<{ fromCache: boolean }> {
+    const proto = await BombProp.getOrLoadPrototype(maxAnisotropy, isSoftwareGl);
+    return { fromCache: proto.fromCache };
+  }
+
   public static async load(
     scene: THREE.Scene,
     map: LoadedMap,
@@ -116,78 +219,26 @@ export class BombProp {
     preferTable = false,
   ): Promise<BombProp> {
     const bomb = new BombProp();
-    const loader = new GLTFLoader();
-    const gltf = await loader.loadAsync(bombUrl);
-    const raw = gltf.scene;
+    const proto = await BombProp.getOrLoadPrototype(maxAnisotropy, isSoftwareGl);
+    bomb.loadedFromCache = proto.fromCache;
 
-    const sourceMeshes: THREE.Mesh[] = [];
+    const raw = proto.templateScene.clone(true);
     const outlineCandidates: THREE.Mesh[] = [];
-
     raw.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
-        sourceMeshes.push(mesh);
         mesh.castShadow = !isSoftwareGl;
         mesh.receiveShadow = true;
-
-        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-        let isToonOutline = false;
-        for (const m of mats) {
-          if (!m) continue;
-          if (/outline/i.test(m.name)) {
-            isToonOutline = true;
-          }
-          const std = m as THREE.MeshStandardMaterial;
-          if (std.map) {
-            std.map.anisotropy = Math.min(4, maxAnisotropy);
-            std.map.needsUpdate = true;
-          }
-          std.needsUpdate = true;
-        }
-        if (!isToonOutline) {
+        if (!mesh.userData.__isToonOutline) {
           outlineCandidates.push(mesh);
         }
       }
     });
 
-    raw.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(raw);
-    const size = box.getSize(new THREE.Vector3());
-    const center = box.getCenter(new THREE.Vector3());
-    const maxDim = Math.max(size.x, size.y, size.z, 0.001);
-    const scale = 0.22 / maxDim;
-
-    raw.scale.setScalar(scale);
-    raw.position.set(-center.x * scale, -center.y * scale, -center.z * scale);
     bomb.meshPivot.add(raw);
 
-    const outlineMat = new THREE.ShaderMaterial({
-      uniforms: {
-        uOffset: { value: 0.009 / scale },
-        uColor: { value: new THREE.Color(0x38bdf8) },
-      },
-      vertexShader: `
-        uniform float uOffset;
-        void main() {
-          vec3 pos = position + normal * uOffset;
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
-        }
-      `,
-      fragmentShader: `
-        uniform vec3 uColor;
-        void main() {
-          gl_FragColor = vec4(uColor, 1.0);
-        }
-      `,
-      side: THREE.BackSide,
-      depthWrite: false,
-    });
-
     for (const mesh of outlineCandidates) {
-      if (!mesh.geometry.attributes.normal) {
-        mesh.geometry.computeVertexNormals();
-      }
-      const outlineMesh = new THREE.Mesh(mesh.geometry, outlineMat);
+      const outlineMesh = new THREE.Mesh(mesh.geometry, proto.outlineMat);
       outlineMesh.visible = false;
       outlineMesh.castShadow = false;
       outlineMesh.receiveShadow = false;
@@ -199,22 +250,6 @@ export class BombProp {
     const activePools = pools ?? scanRoomSpawnPools(map);
     bomb.randomizeSpawn(activePools, map, avoidSpots, preferTable);
     bomb.resetToGround(scene);
-
-    bomb.disposables.push({
-      dispose: () => {
-        outlineMat.dispose();
-        for (const mesh of sourceMeshes) {
-          mesh.geometry.dispose();
-          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-          for (const mat of mats) {
-            if (!mat) continue;
-            const std = mat as THREE.MeshStandardMaterial;
-            std.map?.dispose();
-            mat.dispose();
-          }
-        }
-      },
-    });
 
     return bomb;
   }
@@ -264,6 +299,7 @@ export class BombProp {
 
     this.root.removeFromParent();
     scene.add(this.root);
+    this.root.visible = true;
     this.root.position.set(this.x, this.y, this.z);
     this.root.rotation.set(0, Math.random() * Math.PI * 2, 0);
     this.meshPivot.rotation.set(0, 0, 0);
@@ -328,6 +364,7 @@ export class BombProp {
 
     this.root.removeFromParent();
     camera.add(this.root);
+    this.root.visible = true;
     this.applyHeldTransform(0, 0);
   }
 
@@ -347,6 +384,7 @@ export class BombProp {
     };
     this.root.removeFromParent();
     camera.add(this.root);
+    this.root.visible = true;
     this.applyHeldTransform(0, 0);
   }
 
@@ -364,8 +402,9 @@ export class BombProp {
     player: FirstPersonController,
     yaw: number,
     pitch: number,
+    map?: LoadedMap,
   ): void {
-    this.releaseFromHand(scene, camera, player, yaw, pitch, true);
+    this.releaseFromHand(scene, camera, player, yaw, pitch, true, map);
   }
 
   public drop(
@@ -374,8 +413,9 @@ export class BombProp {
     player: FirstPersonController,
     yaw: number,
     pitch: number,
+    map?: LoadedMap,
   ): void {
-    this.releaseFromHand(scene, camera, player, yaw, pitch, false);
+    this.releaseFromHand(scene, camera, player, yaw, pitch, false, map);
   }
 
   private releaseFromHand(
@@ -385,6 +425,7 @@ export class BombProp {
     yaw: number,
     pitch: number,
     isThrow: boolean,
+    map?: LoadedMap,
   ): void {
     if (this.state !== 'held' && this.state !== 'stashed') return;
     this.state = this.armed ? 'thrown' : 'ground';
@@ -392,9 +433,17 @@ export class BombProp {
     const forward = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ'));
     const spawnPos = new THREE.Vector3();
     camera.getWorldPosition(spawnPos);
-    spawnPos.addScaledVector(forward, isThrow ? 0.55 : 0.45);
+    let releaseDist = isThrow ? 0.55 : 0.45;
+    if (map) {
+      _ray.set(spawnPos, forward);
+      const wallHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
+      if (wallHit && wallHit.distance < releaseDist + 0.16) {
+        releaseDist = Math.max(0.05, wallHit.distance - 0.16);
+      }
+    }
+    spawnPos.addScaledVector(forward, releaseDist);
     if (!isThrow) {
-      spawnPos.y -= 0.15;
+      spawnPos.y = Math.max(player.y + 0.12, spawnPos.y - 0.15);
     }
 
     this.x = spawnPos.x;
@@ -420,6 +469,7 @@ export class BombProp {
     this.grounded = false;
     this.root.removeFromParent();
     scene.add(this.root);
+    this.root.visible = true;
     this.root.position.set(this.x, this.y, this.z);
     this.root.rotation.set(0, yaw, 0);
     this.meshPivot.scale.setScalar(1);

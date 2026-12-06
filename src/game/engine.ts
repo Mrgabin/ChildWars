@@ -2,8 +2,8 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { SoundEngine, type MovementAudioMode } from './audio';
 import { BombProp } from './bomb';
-import { DartProp } from './dart';
-import { WaterGunProp } from './item';
+import { DartProp, prefetchDartAsset } from './dart';
+import { prefetchWeaponAssets, WaterGunProp } from './item';
 import { KnifeProp } from './knife';
 import {
   MiniCarExplosionSystem,
@@ -24,7 +24,12 @@ import {
   normalizeSkinId,
   type PlayerRigInstance,
 } from './playerModel';
-import { getRandomPropDescriptors, RandomProp, RandomPropManager } from './props';
+import {
+  getRandomPropDescriptors,
+  prefetchRandomPropAssets,
+  RandomProp,
+  RandomPropManager,
+} from './props';
 import { RemotePlayerManager, type RemotePlayerHit } from './remotePlayers';
 import {
   ReplayRecorder,
@@ -172,10 +177,9 @@ export class GameEngine {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.05;
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5),
-    );
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.setPixelRatio(this.getTargetPixelRatio());
+    this.renderer.shadowMap.enabled =
+      !this.isSoftwareGl && this.settings.graphicsQuality !== 'low';
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.setSize(
@@ -199,7 +203,18 @@ export class GameEngine {
     this.camera.rotation.order = 'YXZ';
     this.scene.add(this.camera);
     this.splats = new WaterSplatSystem(this.scene);
+    this.splats.setExplosionSettings(
+      this.settings.graphicsQuality,
+      this.settings.grenadeQuality,
+      this.settings.grenadeFlashLight,
+      this.settings.grenadeDecals,
+    );
     this.carExplosions = new MiniCarExplosionSystem(this.scene, this.isSoftwareGl);
+    this.carExplosions.setExplosionSettings(
+      this.settings.graphicsQuality,
+      this.settings.grenadeQuality,
+      this.settings.grenadeFlashLight,
+    );
 
     this.multiplayer = new MultiplayerClient({
       onStateChange: (state) => {
@@ -336,10 +351,7 @@ export class GameEngine {
       { id: 'watergun', label: 'Pistolet à eau', category: 'Arme', status: 'pending' },
       { id: 'woodgun', label: 'Pistolet cure-dents', category: 'Arme', status: 'pending' },
       { id: 'nerfgun', label: 'Pistolet Nerf', category: 'Arme', status: 'pending' },
-      { id: 'bomb_0', label: 'Grenade 1 / 4', category: 'Arme', status: 'pending' },
-      { id: 'bomb_1', label: 'Grenade 2 / 4', category: 'Arme', status: 'pending' },
-      { id: 'bomb_2', label: 'Grenade 3 / 4', category: 'Arme', status: 'pending' },
-      { id: 'bomb_3', label: 'Grenade 4 / 4', category: 'Arme', status: 'pending' },
+      { id: 'bomb', label: 'Grenades (×4)', category: 'Arme', status: 'pending' },
       { id: 'dart', label: 'Fléchette', category: 'Arme', status: 'pending' },
       { id: 'minicar', label: 'Mini voiture RC', category: 'Objet', status: 'pending' },
       { id: 'knife', label: 'Couteau', category: 'Arme', status: 'pending' },
@@ -357,6 +369,7 @@ export class GameEngine {
         category: 'Personnage' as const,
         status: 'pending' as const,
       })),
+      { id: 'audio', label: 'Effets sonores (cache web)', category: 'Audio', status: 'pending' },
       { id: 'shaders', label: 'Compilation des shaders & ombres', category: 'Système', status: 'pending' },
     ];
     return {
@@ -401,14 +414,30 @@ export class GameEngine {
     try {
       const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
 
-      this.updateLoadingAsset('map', 'loading', 'Téléchargement...');
+      // Start independent downloads + browser Web Cache lookups IN PARALLEL alongside the map
+      this.updateLoadingAsset('map', 'loading', 'Vérification du cache...');
+      this.updateLoadingAsset('audio', 'loading');
+      this.updateLoadingAsset('bomb', 'loading');
+      this.updateLoadingAsset('minicar', 'loading');
+      this.updateLoadingAsset('knife', 'loading');
+      this.updateLoadingAsset('toothpicks', 'loading');
+      this.updateLoadingAsset('nerf_darts', 'loading');
+      this.updateLoadingAsset('watergun', 'loading');
+      this.updateLoadingAsset('woodgun', 'loading');
+      this.updateLoadingAsset('nerfgun', 'loading');
+      this.updateLoadingAsset('dart', 'loading');
+
       let lastMapEmit = 0;
-      const loadedMap = await loadGameMap(
+      const mapPromise = loadGameMap(
         this.scene,
         maxAniso,
         this.isSoftwareGl,
-        (loadedBytes, totalBytes) => {
+        (loadedBytes, totalBytes, fromCache) => {
           if (this.disposed) return;
+          if (fromCache) {
+            this.updateLoadingAsset('map', 'loading', 'Cache web', true);
+            return;
+          }
           const now = performance.now();
           if (now - lastMapEmit < 85) return;
           lastMapEmit = now;
@@ -420,11 +449,101 @@ export class GameEngine {
           this.updateLoadingAsset('map', 'loading', detail, true);
         },
       );
+
+      // Prefetch weapon, dart, and prop bytes concurrently into Web Cache while map + prototypes parse
+      const weaponBytesPromise = Promise.all(prefetchWeaponAssets());
+      const dartBytesPromise = prefetchDartAsset();
+      const propBytesPromise = Promise.all(prefetchRandomPropAssets());
+
+      // Load grenade model strictly ONCE (cloned across all 4 grenades later in <1ms)
+      const bombProtoPromise = BombProp.preload(maxAniso, this.isSoftwareGl).then((res) => {
+        if (!this.disposed) {
+          this.updateLoadingAsset('bomb', 'done', res.fromCache ? 'Cache web' : 'Prêt');
+        }
+        return res;
+      });
+
+      const miniCarPromise = MiniCarProp.load(maxAniso, this.isSoftwareGl).then((car) => {
+        if (this.disposed) {
+          car.dispose();
+          return car;
+        }
+        car.scheduleOccasionalSpawn(1, 0, 0);
+        this.miniCar = car;
+        this.updateLoadingAsset('minicar', 'done', car.loadedFromCache ? 'Cache web' : 'Prêt');
+        return car;
+      });
+
+      const knifePromise = KnifeProp.load(maxAniso, this.isSoftwareGl).then((knife) => {
+        if (this.disposed) {
+          knife.dispose();
+          return knife;
+        }
+        this.knife = knife;
+        this.activeSlot = 1;
+        this.knife.equip(this.camera);
+        this.updateLoadingAsset('knife', 'done', knife.loadedFromCache ? 'Cache web' : 'Prêt');
+        return knife;
+      });
+
+      const toothpicksPromise = ToothpickSystem.load(
+        this.scene,
+        maxAniso,
+        this.isSoftwareGl,
+      ).then((sys) => {
+        if (this.disposed) {
+          sys.dispose();
+          return sys;
+        }
+        this.toothpicks = sys;
+        this.updateLoadingAsset('toothpicks', 'done', sys.loadedFromCache ? 'Cache web' : 'Prêt');
+        return sys;
+      });
+
+      const nerfDartsPromise = NerfDartSystem.load(
+        this.scene,
+        maxAniso,
+        this.isSoftwareGl,
+      ).then((sys) => {
+        if (this.disposed) {
+          sys.dispose();
+          return sys;
+        }
+        this.nerfDarts = sys;
+        this.updateLoadingAsset('nerf_darts', 'done', sys.loadedFromCache ? 'Cache web' : 'Prêt');
+        return sys;
+      });
+
+      const remoteMgrPromise = RemotePlayerManager.create(
+        this.scene,
+        maxAniso,
+        this.isSoftwareGl,
+        (skinId, _label, phase, fromCache) => {
+          if (this.disposed) return;
+          this.updateLoadingAsset(
+            `skin_${skinId}`,
+            phase === 'start' ? 'loading' : 'done',
+            phase === 'done' ? (fromCache ? 'Cache web' : 'Prêt') : undefined,
+          );
+        },
+      );
+
+      const sfxPromise = this.sound.preloadAllSfx().then(({ fromCacheCount, totalCount }) => {
+        if (!this.disposed) {
+          this.updateLoadingAsset(
+            'audio',
+            'done',
+            fromCacheCount === totalCount && totalCount > 0 ? 'Cache web' : 'En cache',
+          );
+        }
+      });
+
+      const loadedMap = await mapPromise;
       if (this.disposed) {
         loadedMap.dispose();
         return;
       }
-      this.updateLoadingAsset('map', 'done', 'Prêt');
+      this.updateLoadingAsset('map', 'done', loadedMap.fromCache ? 'Cache web' : 'Prêt');
       this.map = loadedMap;
       this.controller.setSpawnPoint(loadedMap.spawnPoint);
       this.currentEyeHeight = this.controller.getTargetEyeHeight();
@@ -433,63 +552,65 @@ export class GameEngine {
       const pools = scanRoomSpawnPools(loadedMap);
       const avoidSpots: THREE.Vector3[] = [loadedMap.spawnPoint.clone()];
 
-      this.updateLoadingAsset('watergun', 'loading');
-      const waterGun = await WaterGunProp.load(
-        'watergun',
-        this.scene,
-        loadedMap,
-        maxAniso,
-        this.isSoftwareGl,
-        avoidSpots,
-        pools,
-      );
+      // Ensure prefetched bytes are ready in RAM + Web Cache before placing weapons, bombs, dart & props
+      await Promise.all([weaponBytesPromise, bombProtoPromise, dartBytesPromise, propBytesPromise]);
+      if (this.disposed) return;
+
+      const [waterGun, woodGun, nerfGun, dart, randomProps] = await Promise.all([
+        WaterGunProp.load('watergun', this.scene, loadedMap, maxAniso, this.isSoftwareGl, [], pools).then((g) => {
+          if (!this.disposed) this.updateLoadingAsset('watergun', 'done', g.loadedFromCache ? 'Cache web' : 'Prêt');
+          return g;
+        }),
+        WaterGunProp.load('woodgun', this.scene, loadedMap, maxAniso, this.isSoftwareGl, [], pools).then((g) => {
+          if (!this.disposed) this.updateLoadingAsset('woodgun', 'done', g.loadedFromCache ? 'Cache web' : 'Prêt');
+          return g;
+        }),
+        WaterGunProp.load('nerfgun', this.scene, loadedMap, maxAniso, this.isSoftwareGl, [], pools).then((g) => {
+          if (!this.disposed) this.updateLoadingAsset('nerfgun', 'done', g.loadedFromCache ? 'Cache web' : 'Prêt');
+          return g;
+        }),
+        DartProp.load(this.scene, loadedMap, maxAniso, this.isSoftwareGl, [], pools).then((d) => {
+          if (!this.disposed) this.updateLoadingAsset('dart', 'done', d.loadedFromCache ? 'Cache web' : 'Prêt');
+          return d;
+        }),
+        RandomPropManager.loadAll(
+          this.scene,
+          loadedMap,
+          avoidSpots,
+          maxAniso,
+          this.isSoftwareGl,
+          pools,
+          (id, _label, phase, fromCache) => {
+            if (this.disposed) return;
+            this.updateLoadingAsset(
+              id,
+              phase === 'start' ? 'loading' : 'done',
+              phase === 'done' ? (fromCache ? 'Cache web' : 'Prêt') : undefined,
+            );
+          },
+        ),
+      ]);
+
       if (this.disposed) {
         waterGun.dispose();
-        return;
-      }
-      this.weapons.push(waterGun);
-      avoidSpots.push(new THREE.Vector3(waterGun.x, waterGun.y, waterGun.z));
-      this.updateLoadingAsset('watergun', 'done');
-
-      this.updateLoadingAsset('woodgun', 'loading');
-      const woodGun = await WaterGunProp.load(
-        'woodgun',
-        this.scene,
-        loadedMap,
-        maxAniso,
-        this.isSoftwareGl,
-        avoidSpots,
-        pools,
-      );
-      if (this.disposed) {
         woodGun.dispose();
-        return;
-      }
-      this.weapons.push(woodGun);
-      avoidSpots.push(new THREE.Vector3(woodGun.x, woodGun.y, woodGun.z));
-      this.updateLoadingAsset('woodgun', 'done');
-
-      this.updateLoadingAsset('nerfgun', 'loading');
-      const nerfGun = await WaterGunProp.load(
-        'nerfgun',
-        this.scene,
-        loadedMap,
-        maxAniso,
-        this.isSoftwareGl,
-        avoidSpots,
-        pools,
-      );
-      if (this.disposed) {
         nerfGun.dispose();
+        dart.dispose();
+        randomProps.dispose();
         return;
       }
-      this.weapons.push(nerfGun);
-      avoidSpots.push(new THREE.Vector3(nerfGun.x, nerfGun.y, nerfGun.z));
-      this.updateLoadingAsset('nerfgun', 'done');
 
+      // Separate gun + dart spawn spots quickly now that meshes are already built
+      for (const w of [waterGun, woodGun, nerfGun]) {
+        w.randomizeSpawn(pools, loadedMap, avoidSpots);
+        w.resetToGround(this.scene);
+        this.weapons.push(w);
+        avoidSpots.push(new THREE.Vector3(w.x, w.y, w.z));
+      }
+
+      // Clone 4 grenades near-instantaneously from the single cached grenade prototype
       const BOMB_COUNT = 4;
       for (let i = 0; i < BOMB_COUNT; i++) {
-        this.updateLoadingAsset(`bomb_${i}`, 'loading');
         const bomb = await BombProp.load(
           this.scene,
           loadedMap,
@@ -505,92 +626,23 @@ export class GameEngine {
         }
         this.bombs.push(bomb);
         avoidSpots.push(new THREE.Vector3(bomb.x, bomb.y, bomb.z));
-        this.updateLoadingAsset(`bomb_${i}`, 'done');
       }
 
-      this.updateLoadingAsset('dart', 'loading');
-      const dart = await DartProp.load(
-        this.scene,
-        loadedMap,
-        maxAniso,
-        this.isSoftwareGl,
-        avoidSpots,
-        pools,
-      );
-      if (this.disposed) {
-        dart.dispose();
-        return;
-      }
+      dart.randomizeSpawn(pools, loadedMap, avoidSpots);
+      dart.resetToGround(this.scene);
       this.dart = dart;
       avoidSpots.push(new THREE.Vector3(dart.x, dart.y, dart.z));
-      this.updateLoadingAsset('dart', 'done');
+      this.randomProps = randomProps;
 
-      this.updateLoadingAsset('minicar', 'loading');
-      const miniCar = await MiniCarProp.load(maxAniso, this.isSoftwareGl);
-      if (this.disposed) {
-        miniCar.dispose();
-        return;
-      }
-      miniCar.scheduleOccasionalSpawn(1, 0, 0);
-      this.miniCar = miniCar;
-      this.updateLoadingAsset('minicar', 'done');
+      const [, , , , remoteMgr] = await Promise.all([
+        miniCarPromise,
+        knifePromise,
+        toothpicksPromise,
+        nerfDartsPromise,
+        remoteMgrPromise,
+        sfxPromise,
+      ]);
 
-      this.updateLoadingAsset('knife', 'loading');
-      const knife = await KnifeProp.load(maxAniso, this.isSoftwareGl);
-      if (this.disposed) {
-        knife.dispose();
-        return;
-      }
-      this.knife = knife;
-      this.activeSlot = 1;
-      this.knife.equip(this.camera);
-      this.updateLoadingAsset('knife', 'done');
-
-      this.updateLoadingAsset('toothpicks', 'loading');
-      this.toothpicks = await ToothpickSystem.load(this.scene, maxAniso, this.isSoftwareGl);
-      if (this.disposed) {
-        this.toothpicks.dispose();
-        this.toothpicks = null;
-        return;
-      }
-      this.updateLoadingAsset('toothpicks', 'done');
-
-      this.updateLoadingAsset('nerf_darts', 'loading');
-      this.nerfDarts = await NerfDartSystem.load(this.scene, maxAniso, this.isSoftwareGl);
-      if (this.disposed) {
-        this.nerfDarts.dispose();
-        this.nerfDarts = null;
-        return;
-      }
-      this.updateLoadingAsset('nerf_darts', 'done');
-
-      this.randomProps = await RandomPropManager.loadAll(
-        this.scene,
-        loadedMap,
-        avoidSpots,
-        maxAniso,
-        this.isSoftwareGl,
-        pools,
-        (id, _label, phase) => {
-          if (this.disposed) return;
-          this.updateLoadingAsset(id, phase === 'start' ? 'loading' : 'done');
-        },
-      );
-      if (this.disposed) {
-        this.randomProps.dispose();
-        this.randomProps = null;
-        return;
-      }
-
-      const remoteMgr = await RemotePlayerManager.create(
-        this.scene,
-        maxAniso,
-        this.isSoftwareGl,
-        (skinId, _label, phase) => {
-          if (this.disposed) return;
-          this.updateLoadingAsset(`skin_${skinId}`, phase === 'start' ? 'loading' : 'done');
-        },
-      );
       if (this.disposed) {
         remoteMgr.dispose();
         return;
@@ -601,17 +653,22 @@ export class GameEngine {
       this.localPreviewRig = remoteMgr.createLocalRig(this.playerSkin);
 
       this.updateLoadingAsset('shaders', 'loading');
-      if (!this.isSoftwareGl) {
+      this.applyGraphicsQuality();
+      if (!this.isSoftwareGl && this.settings.graphicsQuality !== 'low') {
         this.renderer.shadowMap.needsUpdate = true;
         this.renderer.compile(this.scene, this.camera);
+      } else {
+        this.renderer.compile(this.scene, this.camera);
       }
-      this.updateLoadingAsset('shaders', 'done', undefined, false);
+      this.updateLoadingAsset('shaders', 'done', 'Prêt', false);
 
       if (this.mpState.roomCode && this.mpState.selfId && this.mpState.players.length >= 2) {
         this.positionLocalPlayerAtTable(this.mpState.players, this.mpState.selfId);
       }
 
       this.loaded = true;
+      // Silently cache large background music & ambient audio into the persistent Web Cache
+      this.sound.warmMusicCacheInBackground();
       if (this.phase === 'playing') {
         this.sound.setAmbientPlaying(true);
       }
@@ -826,6 +883,59 @@ export class GameEngine {
     });
   }
 
+  private getTargetPixelRatio(): number {
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    if (this.isSoftwareGl) {
+      if (this.settings.graphicsQuality === 'low') return 0.75;
+      if (this.settings.graphicsQuality === 'medium') return 0.9;
+      return 1;
+    }
+    if (this.settings.graphicsQuality === 'low') return Math.min(dpr, 0.75);
+    if (this.settings.graphicsQuality === 'medium') return Math.min(dpr, 1.1);
+    return Math.min(dpr, 1.5);
+  }
+
+  private applyGraphicsQuality(): void {
+    this.renderer.setPixelRatio(this.getTargetPixelRatio());
+    const allowShadows = !this.isSoftwareGl && this.settings.graphicsQuality !== 'low';
+    if (this.renderer.shadowMap.enabled !== allowShadows) {
+      this.renderer.shadowMap.enabled = allowShadows;
+      this.renderer.shadowMap.needsUpdate = allowShadows;
+    }
+    if (this.map) {
+      const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+      const targetAniso =
+        this.settings.graphicsQuality === 'low'
+          ? 1
+          : this.settings.graphicsQuality === 'medium'
+            ? Math.min(4, maxAniso)
+            : maxAniso;
+      this.map.model.traverse((obj: THREE.Object3D) => {
+        if (!(obj instanceof THREE.Mesh)) return;
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of mats) {
+          if (m && 'map' in m && m.map instanceof THREE.Texture) {
+            if (m.map.anisotropy !== targetAniso) {
+              m.map.anisotropy = targetAniso;
+              m.map.needsUpdate = true;
+            }
+          }
+        }
+      });
+    }
+    this.splats.setExplosionSettings(
+      this.settings.graphicsQuality,
+      this.settings.grenadeQuality,
+      this.settings.grenadeFlashLight,
+      this.settings.grenadeDecals,
+    );
+    this.carExplosions.setExplosionSettings(
+      this.settings.graphicsQuality,
+      this.settings.grenadeQuality,
+      this.settings.grenadeFlashLight,
+    );
+  }
+
   public setAudioVolumes(volumes: AudioVolumes): void {
     this.sound.setVolumes(volumes);
   }
@@ -834,6 +944,7 @@ export class GameEngine {
     this.settings = { ...next };
     this.splats.setMaxDecals(next.maxDecals);
     this.splats.setSplatScale(next.splatScale);
+    this.applyGraphicsQuality();
     if (next.aimMode === 'hold' && !this.rightMouseDown && !this.calibratingGun) {
       this.getHeldWeapon()?.setAiming(false);
     }
@@ -1036,6 +1147,11 @@ export class GameEngine {
       }
       this.dart?.resetToGround(this.scene);
       this.randomProps?.resetAll(this.scene);
+    }
+    this.rightMouseDown = false;
+    for (const w of this.weapons) {
+      w.setAiming(false);
+      w.root.visible = true;
     }
     this.slot2Item = null;
     this.activeSlot = 1;
@@ -1401,6 +1517,11 @@ export class GameEngine {
       this.dart?.resetToGround(this.scene);
       this.randomProps?.resetAll(this.scene);
     }
+    this.rightMouseDown = false;
+    for (const w of this.weapons) {
+      w.setAiming(false);
+      w.root.visible = true;
+    }
     this.slot2Item = null;
     this.activeSlot = 1;
     this.knife?.equip(this.camera);
@@ -1479,10 +1600,11 @@ export class GameEngine {
 
   private dropSlot2Item(): void {
     if (!this.slot2Item) return;
+    const mapRef = this.map ?? undefined;
     if (this.slot2Item.kind === 'weapon') {
-      this.slot2Item.weapon.drop(this.scene, this.camera, this.controller, this.yaw, this.pitch);
+      this.slot2Item.weapon.drop(this.scene, this.camera, this.controller, this.yaw, this.pitch, mapRef);
     } else if (this.slot2Item.kind === 'bomb') {
-      this.slot2Item.bomb.drop(this.scene, this.camera, this.controller, this.yaw, this.pitch);
+      this.slot2Item.bomb.drop(this.scene, this.camera, this.controller, this.yaw, this.pitch, mapRef);
     } else if (this.slot2Item.kind === 'dart') {
       if (this.map) {
         this.slot2Item.dart.drop(
@@ -1496,7 +1618,7 @@ export class GameEngine {
       }
     } else if (this.slot2Item.kind === 'minicar') {
       const car = this.slot2Item.car;
-      car.drop(this.scene, this.camera, this.controller, this.yaw, this.pitch);
+      car.drop(this.scene, this.camera, this.controller, this.yaw, this.pitch, mapRef);
       this.multiplayer.sendCarEvent({
         event: 'drop',
         x: car.x,
@@ -1505,7 +1627,7 @@ export class GameEngine {
         yaw: car.yaw,
       });
     } else {
-      this.randomProps?.dropHeld(this.scene, this.camera, this.controller, this.yaw, this.pitch);
+      this.randomProps?.dropHeld(this.scene, this.camera, this.controller, this.yaw, this.pitch, mapRef);
     }
     this.slot2Item = null;
   }
@@ -1741,7 +1863,7 @@ export class GameEngine {
     if (this.matchesAction(e, 'drop') && !e.repeat) {
       if (this.activeSlot === 1 && this.knife?.isEquipped()) {
         this.calibratingGun = false;
-        this.knife.drop(this.scene, this.camera, this.controller, this.yaw, this.pitch);
+        this.knife.drop(this.scene, this.camera, this.controller, this.yaw, this.pitch, this.map ?? undefined);
         this.sound.playDrop();
         if (this.slot2Item) {
           this.unstashSlot2Item();
@@ -1993,7 +2115,7 @@ export class GameEngine {
           this.emitState(true);
         }
       } else {
-        b.throwArmed(this.scene, this.camera, this.controller, this.yaw, this.pitch);
+        b.throwArmed(this.scene, this.camera, this.controller, this.yaw, this.pitch, this.map ?? undefined);
         this.slot2Item = null;
         this.activeSlot = 1;
         if (this.knife?.isOwned()) this.knife.equip(this.camera);
@@ -2103,7 +2225,7 @@ export class GameEngine {
 
     if (
       this.slot2Item.kind === 'prop' &&
-      this.randomProps?.throwHeld(this.scene, this.camera, this.controller, this.yaw, this.pitch)
+      this.randomProps?.throwHeld(this.scene, this.camera, this.controller, this.yaw, this.pitch, this.map ?? undefined)
     ) {
       this.slot2Item = null;
       this.activeSlot = 1;
@@ -2380,7 +2502,11 @@ export class GameEngine {
     }
 
     this.splats.spawnExplosion(origin, this.map, this.randomProps);
-    this.toothpicks?.spawnExplosionBurst(origin, 54, fromRemote);
+    const effectiveGrenadeTier =
+      this.settings.graphicsQuality === 'low' ? 'low' : this.settings.grenadeQuality;
+    const burstCount =
+      effectiveGrenadeTier === 'low' ? 14 : effectiveGrenadeTier === 'medium' ? 26 : 42;
+    this.toothpicks?.spawnExplosionBurst(origin, burstCount, fromRemote);
     this.enforceImpactLimit();
     this.sound.playBombExplosion();
 
@@ -2457,7 +2583,10 @@ export class GameEngine {
           }
         }
         const falloff = Math.max(0, 1 - distToRemote / blastRadius);
-        const dmg = Math.max(12, Math.round(130 * Math.pow(falloff, 1.25) * occ));
+        const dmg =
+          distToRemote <= 1.35 && occ > 0.8
+            ? 200
+            : Math.max(12, Math.round(195 * Math.pow(falloff, 1.3) * occ));
         this.remotePlayers.spawnImpactBurst(rpCenter, false);
         this.multiplayer.sendHit(rp.id, dmg, false, 'bomb');
       }
@@ -2492,10 +2621,10 @@ export class GameEngine {
         }
 
         const falloff = Math.max(0, 1 - distToPlayer / blastRadius);
-        const damage = Math.max(
-          10,
-          Math.round(115 * Math.pow(falloff, 1.25) * occlusionFactor),
-        );
+        const damage =
+          distToPlayer <= 1.35 && occlusionFactor > 0.8
+            ? 200
+            : Math.max(12, Math.round(195 * Math.pow(falloff, 1.3) * occlusionFactor));
         this.damageFlash = 1.0;
 
         if (distToPlayer > 1e-4) {
@@ -2667,9 +2796,7 @@ export class GameEngine {
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5),
-    );
+    this.renderer.setPixelRatio(this.getTargetPixelRatio());
   };
 
   private bindEvents(): void {
@@ -3334,8 +3461,7 @@ export class GameEngine {
       prevDartTargeted !== Boolean(this.dart?.cursorTargeted) ||
       prevMiniCarTargeted !== Boolean(this.miniCar?.cursorTargeted) ||
       prevKnifeTargeted !== Boolean(this.knife?.cursorTargeted) ||
-      prevPropTarget !== nowPropTarget ||
-      this.isDrivingMiniCar();
+      prevPropTarget !== nowPropTarget;
     this.emitState(targetChanged);
   }
 
