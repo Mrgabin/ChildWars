@@ -63,7 +63,7 @@ interface HomeScreenProps {
   onResetKeyBindings: () => void;
   onStartSolo: () => void;
   onStartGuest: () => void;
-  onStartMatchmaking: (mode: '1v1' | '2v2' | '3v3') => void;
+  onStartMatchmaking: (mode: '1v1' | '2v2' | '3v3' | '1v1_knife') => void;
   onCancelMatchmaking: () => void;
   onCreateWaitingRoom: () => void;
   onJoinRoom: (roomCode: string) => void;
@@ -80,6 +80,7 @@ const MODE_LABELS: Record<MatchMode, string> = {
   '1v1': '1v1 Duel',
   '2v2': '2v2 Équipes',
   '3v3': '3v3 Équipes',
+  '1v1_knife': '1v1 Couteau',
   ffa: 'Chacun pour soi',
 };
 
@@ -138,6 +139,7 @@ export function HomeScreen({
   const isMatchmakingModalOpen = Boolean(mpState.matchmaking.searching || mpState.matchmaking.error);
   const isLobbyHost = Boolean(mpState.selfId && mpState.hostId === mpState.selfId);
   const isTeamMatchMode = mpState.config.mode === '2v2' || mpState.config.mode === '3v3';
+  const isKnifeOnlyMode = mpState.config.mode === '1v1_knife';
 
   const copyLobbyValue = async (value: string, kind: 'code' | 'link') => {
     try {
@@ -268,7 +270,7 @@ export function HomeScreen({
                   ENTRER DANS L’ARÈNE
                 </div>
                 <div className="text-xs sm:text-sm font-bold text-[#4a2100] mt-1">
-                  Matchmaking 1v1 · 2v2 · 3v3 ou Solo · {playerName || 'Joueur'}
+                  Matchmaking 1v1 · 2v2 · 3v3 · 1v1 Couteau ou Solo · {playerName || 'Joueur'}
                 </div>
               </div>
             </div>
@@ -528,8 +530,8 @@ export function HomeScreen({
                     <Users className="w-3.5 h-3.5 text-[#38bdf8]" />
                     <span>Format & équipes</span>
                   </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-                    {(['1v1', '2v2', '3v3', 'ffa'] as MatchMode[]).map((mode) => {
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+                    {(['1v1', '2v2', '3v3', '1v1_knife', 'ffa'] as MatchMode[]).map((mode) => {
                       const active = mpState.config.mode === mode;
                       const maxP = getMaxPlayersForMode(mode);
                       return (
@@ -537,14 +539,34 @@ export function HomeScreen({
                           key={mode}
                           type="button"
                           disabled={!isLobbyHost}
-                          onClick={() => onUpdateRoomConfig({ mode, maxPlayers: maxP })}
-                          className={`px-2.5 py-2 rounded-xl border-2 text-xs font-bold transition-colors ${
+                          onClick={() => {
+                            if (mode === '1v1_knife') {
+                              onUpdateRoomConfig({
+                                mode: '1v1_knife',
+                                maxPlayers: 2,
+                                mapId: 'basketball',
+                                randomItemsMode: false,
+                                allowedItems: ['knife'],
+                              });
+                            } else {
+                              const restoreItems =
+                                isKnifeOnlyMode &&
+                                mpState.config.allowedItems.length === 1 &&
+                                mpState.config.allowedItems[0] === 'knife';
+                              onUpdateRoomConfig({
+                                mode,
+                                maxPlayers: maxP,
+                                ...(restoreItems ? { allowedItems: [...ALL_ROOM_ITEMS] } : {}),
+                              });
+                            }
+                          }}
+                          className={`px-2 py-2 rounded-xl border-2 text-xs font-bold transition-colors ${
                             active
                               ? 'bg-[#38bdf8] text-[#07162b] border-[#0a1326]'
                               : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
                           } disabled:opacity-70 disabled:cursor-not-allowed cursor-pointer`}
                         >
-                          <div>{MODE_LABELS[mode]}</div>
+                          <div className="truncate">{MODE_LABELS[mode]}</div>
                           <div className="text-[10px] opacity-80">Max {maxP}</div>
                         </button>
                       );
@@ -557,7 +579,7 @@ export function HomeScreen({
                   <div className="space-y-1.5">
                     <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
                       <MapPin className="w-3.5 h-3.5 text-[#34d399]" />
-                      <span>Carte</span>
+                      <span>Carte{isKnifeOnlyMode ? ' (verrouillée)' : ''}</span>
                     </div>
                     <div className="grid grid-cols-2 gap-1.5">
                       {MAP_OPTIONS.map((m) => {
@@ -566,7 +588,7 @@ export function HomeScreen({
                           <button
                             key={m.id}
                             type="button"
-                            disabled={!isLobbyHost}
+                            disabled={!isLobbyHost || isKnifeOnlyMode}
                             onClick={() => onUpdateRoomConfig({ mapId: m.id })}
                             className={`px-2.5 py-2 rounded-xl border-2 text-left text-xs font-bold transition-colors ${
                               active
@@ -644,7 +666,7 @@ export function HomeScreen({
                       <Swords className="w-3.5 h-3.5 text-[#a78bfa]" />
                       <span>Objets & armes autorisés</span>
                     </div>
-                    {isLobbyHost && (
+                    {isLobbyHost && !isKnifeOnlyMode && (
                       <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
@@ -690,7 +712,11 @@ export function HomeScreen({
                     )}
                   </div>
 
-                  {mpState.config.randomItemsMode ? (
+                  {isKnifeOnlyMode ? (
+                    <div className="px-3 py-2.5 rounded-xl bg-[#271645] border border-[#a78bfa] text-xs font-semibold text-violet-100">
+                      Mode 1v1 Couteau : carte Terrain Basketball et couteau uniquement pour les deux joueurs.
+                    </div>
+                  ) : mpState.config.randomItemsMode ? (
                     <div className="px-3 py-2.5 rounded-xl bg-[#1b163d] border border-[#7c3aed] text-xs font-semibold text-violet-100">
                       Mode aléatoire actif : une sélection surprise d’armes et d’objets sera tirée au sort au lancement de la partie.
                     </div>
@@ -879,6 +905,13 @@ export function HomeScreen({
                     colors:
                       'from-[#fb7185] to-[#e11d48] text-white shadow-[0_6px_0_#881337]',
                   },
+                  {
+                    mode: '1v1_knife' as const,
+                    title: 'Matchmaking 1v1 Couteau',
+                    desc: '2 joueurs · Terrain Basketball · Couteau uniquement',
+                    colors:
+                      'from-[#a78bfa] to-[#7c3aed] text-white shadow-[0_6px_0_#4c1d95]',
+                  },
                 ] as const
               ).map((opt) => (
                 <button
@@ -897,20 +930,6 @@ export function HomeScreen({
                   <ArrowRight className="w-5 h-5 shrink-0" />
                 </button>
               ))}
-
-              <div className="w-full px-4 py-3 rounded-2xl bg-[#0e1930] border-2 border-dashed border-[#2c4575] text-slate-300 flex items-center justify-between gap-3 opacity-80">
-                <div>
-                  <div className="font-display font-bold text-sm text-[#c4b5fd]">
-                    Nouveaux modes à venir
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    D’autres modes spéciaux seront bientôt ajoutés ici.
-                  </div>
-                </div>
-                <span className="px-2.5 py-1 rounded-lg bg-[#1c2f56] text-[10px] font-bold uppercase text-slate-300">
-                  Bientôt
-                </span>
-              </div>
             </div>
 
             <div className="pt-2 border-t-2 border-[#233a66]">
@@ -939,7 +958,7 @@ export function HomeScreen({
                   Salon Multijoueur
                 </h2>
                 <p className="text-xs text-slate-300 mt-0.5">
-                  Créez un salon personnalisable (1v1, 2v2, 3v3 ou chacun pour soi) ou rejoignez des amis.
+                  Créez un salon personnalisable (1v1, 2v2, 3v3, 1v1 Couteau ou chacun pour soi) ou rejoignez des amis.
                 </p>
               </div>
               <button

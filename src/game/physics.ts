@@ -41,6 +41,7 @@ export class FirstPersonController {
   public noclip = false;
   public crouching = false;
   public sprinting = false;
+  public ridingSheep = false;
   public landingImpulse = 0;
   public walkCycle = 0;
 
@@ -82,6 +83,7 @@ export class FirstPersonController {
     this.noclip = false;
     this.crouching = false;
     this.sprinting = false;
+    this.ridingSheep = false;
     this.coyoteTimer = 0;
     this.jumpBufferTimer = 0;
     this.jumpCutApplied = false;
@@ -96,6 +98,9 @@ export class FirstPersonController {
   }
 
   public getTargetEyeHeight(): number {
+    if (this.ridingSheep) {
+      return FirstPersonController.STAND_EYE_HEIGHT + 0.42;
+    }
     return this.crouching
       ? FirstPersonController.CROUCH_EYE_HEIGHT
       : FirstPersonController.STAND_EYE_HEIGHT;
@@ -151,8 +156,10 @@ export class FirstPersonController {
   }
 
   public step(dt: number, input: PlayerInput, map: LoadedMap, events: StepEvent[]): void {
-    // Handle crouch state with headroom check when standing back up
-    if (input.crouch) {
+    // Handle crouch state with headroom check when standing back up (cannot crouch while riding a sheep)
+    if (this.ridingSheep) {
+      this.crouching = false;
+    } else if (input.crouch) {
       this.crouching = true;
     } else if (this.crouching) {
       if (this.noclip || this.canStandUp(map)) {
@@ -191,7 +198,7 @@ export class FirstPersonController {
 
     const horizSpeed = Math.hypot(this.vx, this.vz);
     if (this.grounded && horizSpeed > 0.5) {
-      const rate = this.sprinting ? 2.55 : this.crouching ? 1.65 : 2.15;
+      const rate = this.ridingSheep ? 3.1 : this.sprinting ? 2.55 : this.crouching ? 1.65 : 2.15;
       this.walkCycle += dt * horizSpeed * rate;
     }
 
@@ -230,7 +237,7 @@ export class FirstPersonController {
     }
 
     if (this.jumpBufferTimer > 0 && this.coyoteTimer > 0) {
-      this.vy = FirstPersonController.JUMP_VELOCITY;
+      this.vy = FirstPersonController.JUMP_VELOCITY * (this.ridingSheep ? 1.42 : 1.0);
       this.grounded = false;
       this.coyoteTimer = 0;
       this.jumpBufferTimer = 0;
@@ -253,7 +260,8 @@ export class FirstPersonController {
       : this.sprinting
         ? FirstPersonController.SPRINT_SPEED
         : FirstPersonController.WALK_SPEED;
-    const moveSpeed = this.microStunTimer > 0 ? baseMoveSpeed * 0.35 : baseMoveSpeed;
+    const mountedSpeed = this.ridingSheep ? baseMoveSpeed * 1.58 : baseMoveSpeed;
+    const moveSpeed = this.microStunTimer > 0 ? mountedSpeed * 0.35 : mountedSpeed;
     const targetVx = wishLen > 0 ? wishX * moveSpeed : 0;
     const targetVz = wishLen > 0 ? wishZ * moveSpeed : 0;
 

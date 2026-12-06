@@ -3,7 +3,12 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { fetchCachedAssetBytes, loadCachedGltf } from './assetCache';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
-import { pickSeparatedSpot, scanRoomSpawnPools, type RoomSpawnPools } from './spawn';
+import {
+  pickRoomItemSpot,
+  scanRoomSpawnPools,
+  type DiningRoomTableBudget,
+  type RoomSpawnPools,
+} from './spawn';
 import type { HeldPose, WeaponKind } from './types';
 import type { LoadedMap } from './world';
 import watergunUrl from './Objet/utiliter/watergun.glb?url';
@@ -225,6 +230,7 @@ export class WaterGunProp {
     isSoftwareGl: boolean,
     avoidSpots: THREE.Vector3[] = [],
     pools?: RoomSpawnPools,
+    tableBudget?: DiningRoomTableBudget,
   ): Promise<WaterGunProp> {
     const spec = WEAPON_SPECS[kind];
     const prop = new WaterGunProp(kind, spec);
@@ -366,7 +372,7 @@ export class WaterGunProp {
 
     // Find a randomized open spot in the room
     const activePools = pools ?? scanRoomSpawnPools(map);
-    prop.randomizeSpawn(activePools, map, avoidSpots);
+    prop.randomizeSpawn(activePools, map, avoidSpots, tableBudget);
     prop.resetToGround(scene);
 
     prop.disposables.push({
@@ -393,6 +399,7 @@ export class WaterGunProp {
     pools: RoomSpawnPools,
     map: LoadedMap,
     avoidSpots: THREE.Vector3[],
+    tableBudget?: DiningRoomTableBudget,
   ): void {
     const sp = map.spawnPoint;
     const fallback = new THREE.Vector3(
@@ -400,12 +407,11 @@ export class WaterGunProp {
       sp.y,
       sp.z - 1.2 - Math.random() * 1.2,
     );
-    const spot = pickSeparatedSpot(
-      [pools.floorSpots, pools.tableSpots],
-      avoidSpots,
-      1.05,
+    const spot = pickRoomItemSpot(pools, map, avoidSpots, {
+      minSeparation: 0.85,
       fallback,
-    );
+      tableBudget,
+    });
     this.spawnX = spot.x;
     this.spawnY = spot.y + WaterGunProp.REST_HALF_HEIGHT;
     this.spawnZ = spot.z;

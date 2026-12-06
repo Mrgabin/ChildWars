@@ -1,5 +1,6 @@
 import Peer, { type DataConnection } from 'peerjs';
 import { DEFAULT_SKIN_ID, normalizeSkinId } from './playerModel';
+import type { SheepBatchEntry, SheepSlotState } from './sheep';
 import {
   ALL_ROOM_ITEMS,
   createDefaultRoomConfig,
@@ -61,6 +62,20 @@ export interface MultiplayerCarEvent {
   fuseRemaining: number;
 }
 
+export type SheepSyncEventType = 'batch_spawn' | 'mount' | 'dismount' | 'hide_all';
+
+export interface MultiplayerSheepEvent {
+  event: SheepSyncEventType;
+  playerId: string;
+  slot?: 0 | 1;
+  x?: number;
+  y?: number;
+  z?: number;
+  yaw?: number;
+  entries?: SheepBatchEntry[];
+  states?: SheepSlotState[];
+}
+
 export interface MultiplayerCallbacks {
   onStateChange: (state: MultiplayerRoomState) => void;
   onRemoteState: (player: RemotePlayerSnapshot) => void;
@@ -68,6 +83,7 @@ export interface MultiplayerCallbacks {
   onRemoteRemoved: (playerId: string) => void;
   onRemoteAction: (ev: MultiplayerActionEvent) => void;
   onCarEvent: (ev: MultiplayerCarEvent) => void;
+  onSheepEvent?: (ev: MultiplayerSheepEvent) => void;
   onPlayerHit: (ev: MultiplayerHitEvent) => void;
   onPlayerRespawned: (playerId: string, pain: number) => void;
   onRoundStart: (
@@ -147,12 +163,28 @@ function normalizeRoomConfig(raw: unknown, fallback?: RoomConfig): RoomConfig {
   }
   const r = raw as Partial<RoomConfig>;
   const mode: MatchMode =
-    r.mode === '1v1' || r.mode === '2v2' || r.mode === '3v3' || r.mode === 'ffa'
+    r.mode === '1v1' ||
+    r.mode === '2v2' ||
+    r.mode === '3v3' ||
+    r.mode === '1v1_knife' ||
+    r.mode === 'ffa'
       ? r.mode
       : base.mode;
   const maxPlayers = getMaxPlayersForMode(mode);
   const roundDurationSec = Math.round(clampFinite(r.roundDurationSec, 30, 900, base.roundDurationSec));
   const maxPain = Math.round(clampFinite(r.maxPain, 50, 500, base.maxPain));
+  if (mode === '1v1_knife') {
+    return {
+      mode,
+      maxPlayers: 2,
+      roundDurationSec,
+      maxPain,
+      mapId: 'basketball',
+      randomItemsMode: false,
+      allowedItems: ['knife'],
+      activeItems: ['knife'],
+    };
+  }
   const mapId: MapId =
     r.mapId === 'diningroom' || r.mapId === 'basketball' ? r.mapId : base.mapId;
   const randomItemsMode =
@@ -179,6 +211,7 @@ function normalizeRoomConfig(raw: unknown, fallback?: RoomConfig): RoomConfig {
 }
 
 function resolveHostActiveItems(config: RoomConfig): RoomItemId[] {
+  if (config.mode === '1v1_knife') return ['knife'];
   if (!config.randomItemsMode) return [...config.allowedItems];
   const pool = [...ALL_ROOM_ITEMS];
   for (let i = pool.length - 1; i > 0; i--) {
@@ -290,6 +323,7 @@ function createInitialSnapshot(
     heldKind: 'knife',
     aiming: false,
     drivingCar: false,
+    ridingSheep: false,
     pain: 0,
     maxPain,
     eliminated: false,
@@ -324,6 +358,13 @@ function createDefaultHostCarState(): HostCarState {
   };
 }
 
+function createDefaultHostSheepState(): [SheepSlotState, SheepSlotState] {
+  return [
+    { slot: 0, mode: 'hidden', ownerId: null, x: 0, y: 0, z: 0, yaw: 0 },
+    { slot: 1, mode: 'hidden', ownerId: null, x: 0, y: 0, z: 0, yaw: 0 },
+  ];
+}
+
 export class MultiplayerClient {
   private ws: WebSocket | null = null;
   private peer: Peer | null = null;
@@ -339,6 +380,7 @@ export class MultiplayerClient {
   private hostEliminatedAt = new Map<string, number>();
   private hostMatch: MultiplayerMatchState = createDefaultMatchState();
   private hostCarState: HostCarState = createDefaultHostCarState();
+  private hostSheepState: [SheepSlotState, SheepSlotState] = createDefaultHostSheepState();
   private hostHadMultiplayerMatch = false;
   private hostTimerInterval: number | null = null;
   private hostPhaseTimeout: number | null = null;
@@ -359,7 +401,12 @@ export class MultiplayerClient {
   private pendingAction:
     | { type: 'create'; name: string; skin: string; config?: RoomConfig }
     | { type: 'join'; code: string; name: string; skin: string }
-    | { type: 'matchmaking'; mode: '1v1' | '2v2' | '3v3'; name: string; skin: string }
+    | {
+        type: 'matchmaking';
+        mode: '1v1' | '2v2' | '3v3' | '1v1_knife';
+        name: string;
+        skin: string;
+      }
     | null = null;
 
   public state: MultiplayerRoomState = {
@@ -447,7 +494,11 @@ export class MultiplayerClient {
     void this.connectAndDispatch();
   }
 
-  public joinMatchmaking(mode: '1v1' | '2v2' | '3v3', name: string, skin?: string): void {
+  public joinMatchmaking(
+    mode: '1v1' | '2v2' | '3v3' | '1v1_knife',
+    name: string,
+    skin?: string,
+  ): void {
     this.playerName = sanitizeName(name);
     if (skin !== undefined) this.playerSkin = normalizeSkinId(skin);
     this.pendingAction = {
@@ -727,6 +778,7 @@ export class MultiplayerClient {
     this.hostSelfId = '';
     this.hostMatch = createDefaultMatchState();
     this.hostCarState = createDefaultHostCarState();
+    this.hostSheepState = createDefaultHostSheepState();
     this.hostHadMultiplayerMatch = false;
     this.peerMode = 'none';
 
@@ -830,6 +882,7 @@ export class MultiplayerClient {
         remainingSec: this.hostConfig.roundDurationSec,
       };
       this.hostCarState = createDefaultHostCarState();
+      this.hostSheepState = createDefaultHostSheepState();
       this.hostHadMultiplayerMatch = false;
       const selfPlayer = createInitialSnapshot(id, name, skin, this.hostConfig.maxPain, null);
       this.hostPlayers.set(id, selfPlayer);
@@ -847,6 +900,7 @@ export class MultiplayerClient {
         config: this.hostConfig,
         match: { ...this.hostMatch },
         carState: { ...this.hostCarState },
+        sheepState: this.hostSheepState.map((s) => ({ ...s })),
         players: Array.from(this.hostPlayers.values()).map((p) => ({ ...p })),
       });
     });
@@ -1016,6 +1070,7 @@ export class MultiplayerClient {
       p.maxPain = this.hostConfig.maxPain;
       p.eliminated = false;
       p.drivingCar = false;
+      p.ridingSheep = false;
       if (resetScores) {
         p.score = 0;
         p.kills = 0;
@@ -1025,6 +1080,7 @@ export class MultiplayerClient {
     }
 
     this.hostCarState = createDefaultHostCarState();
+    this.hostSheepState = createDefaultHostSheepState();
     this.hostMatch = {
       ...this.hostMatch,
       roundPhase: 'playing',
@@ -1324,7 +1380,7 @@ export class MultiplayerClient {
       this.hostRespawnTimers.delete(guestId);
     }
     this.hostConnections.delete(guestId);
-    if (!this.hostPlayers.has(guestId)) return;
+    const leavingPlayer = this.hostPlayers.get(guestId);
     this.hostPlayers.delete(guestId);
 
     this.assignHostSpawnSlots();
@@ -1343,6 +1399,26 @@ export class MultiplayerClient {
         fuseRemaining: 0,
       });
     }
+    for (const s of this.hostSheepState) {
+      if (s.ownerId === guestId) {
+        s.mode = 'ground';
+        s.ownerId = null;
+        s.x = leavingPlayer?.x ?? s.x;
+        s.y = leavingPlayer?.y ?? s.y;
+        s.z = leavingPlayer?.z ?? s.z;
+        s.yaw = leavingPlayer?.yaw ?? s.yaw;
+        this.broadcastHost({
+          type: 'sheep:event',
+          event: 'dismount',
+          playerId: guestId,
+          slot: s.slot,
+          x: s.x,
+          y: s.y,
+          z: s.z,
+          yaw: s.yaw,
+        });
+      }
+    }
     if (this.hostPlayers.size < 2) {
       this.clearHostMatchTimers();
       this.hostEliminatedAt.clear();
@@ -1358,6 +1434,7 @@ export class MultiplayerClient {
         p.pain = 0;
         p.eliminated = false;
         p.drivingCar = false;
+        p.ridingSheep = false;
       }
     }
 
@@ -1420,6 +1497,7 @@ export class MultiplayerClient {
         config: this.hostConfig,
         match: { ...this.hostMatch },
         carState: { ...this.hostCarState },
+        sheepState: this.hostSheepState.map((s) => ({ ...s })),
         players: Array.from(this.hostPlayers.values()).map((p) => ({ ...p })),
       });
 
@@ -1581,6 +1659,7 @@ export class MultiplayerClient {
       sender.heldKind = typeof msg.heldKind === 'string' ? msg.heldKind.slice(0, 24) : null;
       sender.aiming = Boolean(msg.aiming);
       sender.drivingCar = Boolean(msg.drivingCar);
+      sender.ridingSheep = Boolean(msg.ridingSheep);
 
       this.broadcastHost(
         {
@@ -1643,6 +1722,107 @@ export class MultiplayerClient {
         },
         sender.id,
       );
+      return;
+    }
+
+    if (msg.type === 'sheep:event') {
+      const event = typeof msg.event === 'string' ? msg.event.slice(0, 24) : '';
+      if (event === 'batch_spawn') {
+        if (sender.id !== this.hostSelfId) return;
+        const rawEntries = Array.isArray(msg.entries) ? msg.entries : [];
+        const cleanEntries: SheepBatchEntry[] = [];
+        this.hostSheepState = createDefaultHostSheepState();
+        for (const item of rawEntries.slice(0, 2)) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          const slotIdx: 0 | 1 = Number(rec.slot) === 1 ? 1 : 0;
+          const entry: SheepBatchEntry = {
+            slot: slotIdx,
+            x: clampFinite(rec.x, -80, 80, 0),
+            y: clampFinite(rec.y, -25, 40, 0),
+            z: clampFinite(rec.z, -80, 80, 0),
+            yaw: clampFinite(rec.yaw, -100, 100, 0),
+          };
+          this.hostSheepState[slotIdx] = {
+            mode: 'ground',
+            ownerId: null,
+            ...entry,
+          };
+          cleanEntries.push(entry);
+        }
+        this.broadcastHost(
+          {
+            type: 'sheep:event',
+            event: 'batch_spawn',
+            playerId: sender.id,
+            entries: cleanEntries,
+          },
+          sender.id,
+        );
+        return;
+      }
+      if (event === 'mount') {
+        const slotIdx: 0 | 1 = Number(msg.slot) === 1 ? 1 : 0;
+        const slot = this.hostSheepState[slotIdx];
+        if (slot.mode === 'ridden' && slot.ownerId && slot.ownerId !== sender.id) return;
+        slot.mode = 'ridden';
+        slot.ownerId = sender.id;
+        sender.ridingSheep = true;
+        this.broadcastHost(
+          {
+            type: 'sheep:event',
+            event: 'mount',
+            playerId: sender.id,
+            slot: slotIdx,
+          },
+          sender.id,
+        );
+        return;
+      }
+      if (event === 'dismount') {
+        const slotIdx: 0 | 1 = Number(msg.slot) === 1 ? 1 : 0;
+        const slot = this.hostSheepState[slotIdx];
+        if (slot.ownerId && slot.ownerId !== sender.id) return;
+        const x = clampFinite(msg.x, -80, 80, sender.x);
+        const y = clampFinite(msg.y, -25, 40, sender.y);
+        const z = clampFinite(msg.z, -80, 80, sender.z);
+        const yaw = clampFinite(msg.yaw, -100, 100, sender.yaw);
+        slot.mode = 'ground';
+        slot.ownerId = null;
+        slot.x = x;
+        slot.y = y;
+        slot.z = z;
+        slot.yaw = yaw;
+        sender.ridingSheep = false;
+        this.broadcastHost(
+          {
+            type: 'sheep:event',
+            event: 'dismount',
+            playerId: sender.id,
+            slot: slotIdx,
+            x,
+            y,
+            z,
+            yaw,
+          },
+          sender.id,
+        );
+        return;
+      }
+      if (event === 'hide_all') {
+        if (sender.id !== this.hostSelfId) return;
+        this.hostSheepState = createDefaultHostSheepState();
+        for (const p of this.hostPlayers.values()) p.ridingSheep = false;
+        this.broadcastHost(
+          {
+            type: 'sheep:event',
+            event: 'hide_all',
+            playerId: sender.id,
+          },
+          sender.id,
+        );
+        return;
+      }
       return;
     }
 
@@ -1712,6 +1892,27 @@ export class MultiplayerClient {
         victim.eliminated = true;
         this.hostEliminatedAt.set(victim.id, Date.now());
         victim.drivingCar = false;
+        victim.ridingSheep = false;
+        for (const s of this.hostSheepState) {
+          if (s.ownerId === victim.id) {
+            s.mode = 'ground';
+            s.ownerId = null;
+            s.x = victim.x;
+            s.y = victim.y;
+            s.z = victim.z;
+            s.yaw = victim.yaw;
+            this.broadcastHost({
+              type: 'sheep:event',
+              event: 'dismount',
+              playerId: victim.id,
+              slot: s.slot,
+              x: s.x,
+              y: s.y,
+              z: s.z,
+              yaw: s.yaw,
+            });
+          }
+        }
         victim.deaths += 1;
         if (sender.id !== victim.id) {
           sender.kills += 1;
@@ -1763,6 +1964,27 @@ export class MultiplayerClient {
         sender.eliminated = true;
         this.hostEliminatedAt.set(sender.id, Date.now());
         sender.drivingCar = false;
+        sender.ridingSheep = false;
+        for (const s of this.hostSheepState) {
+          if (s.ownerId === sender.id) {
+            s.mode = 'ground';
+            s.ownerId = null;
+            s.x = sender.x;
+            s.y = sender.y;
+            s.z = sender.z;
+            s.yaw = sender.yaw;
+            this.broadcastHost({
+              type: 'sheep:event',
+              event: 'dismount',
+              playerId: sender.id,
+              slot: s.slot,
+              x: s.x,
+              y: s.y,
+              z: s.z,
+              yaw: s.yaw,
+            });
+          }
+        }
         sender.deaths += 1;
       }
 
@@ -1945,7 +2167,11 @@ export class MultiplayerClient {
       const mm: MatchmakingState = {
         searching: Boolean(msg.searching),
         mode:
-          msg.mode === '1v1' || msg.mode === '2v2' || msg.mode === '3v3' || msg.mode === 'ffa'
+          msg.mode === '1v1' ||
+          msg.mode === '2v2' ||
+          msg.mode === '3v3' ||
+          msg.mode === '1v1_knife' ||
+          msg.mode === 'ffa'
             ? msg.mode
             : null,
         foundCount: Math.max(0, Math.round(Number(msg.foundCount ?? 0))),
@@ -2076,6 +2302,13 @@ export class MultiplayerClient {
             fuseRemaining: Number(cs.fuseRemaining ?? 5),
           });
         }
+      }
+      if (Array.isArray(msg.sheepState)) {
+        this.callbacks.onSheepEvent?.({
+          event: 'batch_spawn',
+          playerId: '',
+          states: msg.sheepState as SheepSlotState[],
+        });
       }
       this.callbacks.onStateChange({ ...this.state });
       return;
@@ -2242,6 +2475,21 @@ export class MultiplayerClient {
       return;
     }
 
+    if (msg.type === 'sheep:event') {
+      const event = String(msg.event ?? 'hide_all') as SheepSyncEventType;
+      this.callbacks.onSheepEvent?.({
+        event,
+        playerId: String(msg.playerId ?? ''),
+        slot: Number(msg.slot) === 1 ? 1 : 0,
+        x: typeof msg.x === 'number' ? msg.x : undefined,
+        y: typeof msg.y === 'number' ? msg.y : undefined,
+        z: typeof msg.z === 'number' ? msg.z : undefined,
+        yaw: typeof msg.yaw === 'number' ? msg.yaw : undefined,
+        entries: Array.isArray(msg.entries) ? (msg.entries as SheepBatchEntry[]) : undefined,
+      });
+      return;
+    }
+
     if (msg.type === 'player:hit') {
       const ev = msg as unknown as MultiplayerHitEvent;
       this.state = {
@@ -2379,6 +2627,7 @@ export class MultiplayerClient {
     heldKind: string | null;
     aiming: boolean;
     drivingCar: boolean;
+    ridingSheep: boolean;
   }): void {
     if (!this.state.roomCode) return;
     this.send({ type: 'player:state', ...payload });
@@ -2403,6 +2652,28 @@ export class MultiplayerClient {
       yaw: payload.yaw ?? 0,
       speed: payload.speed ?? 0,
       fuseRemaining: payload.fuseRemaining ?? 0,
+    });
+  }
+
+  public sendSheepEvent(payload: {
+    event: SheepSyncEventType;
+    slot?: 0 | 1;
+    x?: number;
+    y?: number;
+    z?: number;
+    yaw?: number;
+    entries?: SheepBatchEntry[];
+  }): void {
+    if (!this.state.roomCode) return;
+    this.send({
+      type: 'sheep:event',
+      event: payload.event,
+      slot: payload.slot ?? 0,
+      x: payload.x ?? 0,
+      y: payload.y ?? 0,
+      z: payload.z ?? 0,
+      yaw: payload.yaw ?? 0,
+      entries: payload.entries ?? [],
     });
   }
 

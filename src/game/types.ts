@@ -15,6 +15,7 @@ export type KeyAction =
   | 'reload'
   | 'slot1'
   | 'slot2'
+  | 'dismount'
   | 'calibrate'
   | 'noclip';
 
@@ -38,6 +39,7 @@ export const DEFAULT_KEY_BINDINGS: KeyBindings = {
   reload: { code: 'KeyR', label: 'R' },
   slot1: { code: 'Digit1', label: '1' },
   slot2: { code: 'Digit2', label: '2' },
+  dismount: { code: 'KeyX', label: 'X' },
   calibrate: { code: 'KeyG', label: 'G' },
   noclip: { code: 'KeyN', label: 'N' },
 };
@@ -90,7 +92,7 @@ export interface HeldPose {
 
 export type WeaponKind = 'watergun' | 'woodgun' | 'nerfgun' | 'knife' | 'bomb' | 'dart' | 'minicar';
 
-export type MatchMode = '1v1' | '2v2' | '3v3' | 'ffa';
+export type MatchMode = '1v1' | '2v2' | '3v3' | '1v1_knife' | 'ffa';
 
 export type TeamId = 'blue' | 'red';
 
@@ -142,6 +144,7 @@ export interface RoomConfig {
 export function getMaxPlayersForMode(mode: MatchMode): number {
   switch (mode) {
     case '1v1':
+    case '1v1_knife':
       return 2;
     case '2v2':
       return 4;
@@ -153,6 +156,18 @@ export function getMaxPlayersForMode(mode: MatchMode): number {
 }
 
 export function createDefaultRoomConfig(mode: MatchMode = 'ffa'): RoomConfig {
+  if (mode === '1v1_knife') {
+    return {
+      mode,
+      maxPlayers: 2,
+      roundDurationSec: 300,
+      maxPain: 200,
+      mapId: 'basketball',
+      randomItemsMode: false,
+      allowedItems: ['knife'],
+      activeItems: ['knife'],
+    };
+  }
   return {
     mode,
     maxPlayers: getMaxPlayersForMode(mode),
@@ -224,6 +239,7 @@ export interface RemotePlayerSnapshot {
   heldKind: string | null;
   aiming: boolean;
   drivingCar: boolean;
+  ridingSheep: boolean;
   pain: number;
   maxPain: number;
   eliminated: boolean;
@@ -317,6 +333,8 @@ export interface HudState {
   bombArmed: boolean;
   bombFuseRemaining: number;
   drivingCar: boolean;
+  ridingSheep: boolean;
+  sheepMountPrompt: boolean;
   carFuseRemaining: number;
   carSpeed: number;
   playerPain: number;

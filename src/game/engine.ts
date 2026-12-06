@@ -15,6 +15,7 @@ import {
   type MultiplayerCallbacks,
   type MultiplayerCarEvent,
   type MultiplayerHitEvent,
+  type MultiplayerSheepEvent,
 } from './multiplayer';
 import { NerfDartSystem } from './nerfDarts';
 import { FirstPersonController, type StepEvent } from './physics';
@@ -38,7 +39,19 @@ import {
   type ReplayActorPose,
   type ReplayClip,
 } from './replay';
-import { computeTableSpawnSpot, scanRoomSpawnPools } from './spawn';
+import {
+  createSheepVisualRig,
+  loadSheepPrototype,
+  SheepManager,
+  type SheepPrototype,
+  type SheepVisualRig,
+} from './sheep';
+import {
+  computeTableSpawnSpot,
+  scanRoomSpawnPools,
+  type DiningRoomTableBudget,
+  type RoomSpawnPools,
+} from './spawn';
 import { WaterSplatSystem } from './splats';
 import { ToothpickSystem } from './toothpicks';
 import {
@@ -94,6 +107,12 @@ export class GameEngine {
   private miniCar: MiniCarProp | null = null;
   private weapons: WaterGunProp[] = [];
   private randomProps: RandomPropManager | null = null;
+  private sheepMgr: SheepManager | null = null;
+  private sheepProto: SheepPrototype | null = null;
+  private localMountedSheepRig: SheepVisualRig | null = null;
+  private ridingSheepSlot: 0 | 1 | null = null;
+  private targetedSheepSlot: 0 | 1 | null = null;
+  private cachedRoomPools: RoomSpawnPools | null = null;
   private splats: WaterSplatSystem;
   private carExplosions: MiniCarExplosionSystem;
   private toothpicks: ToothpickSystem | null = null;
@@ -261,6 +280,8 @@ export class GameEngine {
           if (this.miniCar && this.miniCar.state === 'driving') {
             this.miniCar.hideToCooldown(8, 16);
           }
+          this.dismountLocalSheep(false);
+          this.sheepMgr?.resetAll();
         }
       },
       onRemoteRemoved: (playerId) => {
@@ -274,6 +295,9 @@ export class GameEngine {
       },
       onCarEvent: (ev) => {
         this.handleCarEvent(ev);
+      },
+      onSheepEvent: (ev) => {
+        this.handleSheepEvent(ev);
       },
       onPlayerHit: (ev) => {
         this.handleMultiplayerHit(ev);
@@ -418,10 +442,11 @@ export class GameEngine {
       { id: 'bomb', label: 'Grenades (×4)', category: 'Arme', status: 'pending' },
       { id: 'dart', label: 'Fléchette', category: 'Arme', status: 'pending' },
       { id: 'minicar', label: 'Mini voiture RC', category: 'Objet', status: 'pending' },
+      { id: 'sheep', label: 'Moutons montables', category: 'Objet', status: 'pending' },
       { id: 'knife', label: 'Couteau', category: 'Arme', status: 'pending' },
       { id: 'toothpicks', label: 'Projectiles cure-dents', category: 'Système', status: 'pending' },
       { id: 'nerf_darts', label: 'Projectiles fléchettes Nerf', category: 'Système', status: 'pending' },
-      ...getRandomPropDescriptors().map((d) => ({
+      ...getRandomPropDescriptors(this.roomConfig.mapId).map((d) => ({
         id: d.id,
         label: d.label,
         category: 'Objet' as const,
@@ -486,6 +511,8 @@ export class GameEngine {
       const allowMinicar = allowed.has('minicar');
       const allowKnife = allowed.has('knife');
       const allowRandomProps = allowed.has('randomProps');
+      const allowSheep =
+        this.roomConfig.mapId === 'diningroom' && this.roomConfig.mode !== '1v1_knife';
       const needToothpicks = allowWoodgun || allowBomb;
       const needNerfDarts = allowNerfgun;
 
@@ -496,6 +523,8 @@ export class GameEngine {
       else this.updateLoadingAsset('bomb', 'done', 'Désactivé', false);
       if (allowMinicar) this.updateLoadingAsset('minicar', 'loading');
       else this.updateLoadingAsset('minicar', 'done', 'Désactivé', false);
+      if (allowSheep) this.updateLoadingAsset('sheep', 'loading');
+      else this.updateLoadingAsset('sheep', 'done', 'Désactivé', false);
       if (allowKnife) this.updateLoadingAsset('knife', 'loading');
       else this.updateLoadingAsset('knife', 'done', 'Désactivé', false);
       if (needToothpicks) this.updateLoadingAsset('toothpicks', 'loading');
@@ -511,7 +540,7 @@ export class GameEngine {
       if (allowDart) this.updateLoadingAsset('dart', 'loading');
       else this.updateLoadingAsset('dart', 'done', 'Désactivé', false);
       if (!allowRandomProps) {
-        for (const d of getRandomPropDescriptors()) {
+        for (const d of getRandomPropDescriptors(this.roomConfig.mapId)) {
           this.updateLoadingAsset(d.id, 'done', 'Désactivé', false);
         }
       }
@@ -547,7 +576,7 @@ export class GameEngine {
           : Promise.resolve([]);
       const dartBytesPromise = allowDart ? prefetchDartAsset() : Promise.resolve(null);
       const propBytesPromise = allowRandomProps
-        ? Promise.all(prefetchRandomPropAssets())
+        ? Promise.all(prefetchRandomPropAssets(this.roomConfig.mapId))
         : Promise.resolve([]);
 
       // Load grenade model strictly ONCE (cloned across all 4 grenades later in <1ms)
@@ -572,6 +601,31 @@ export class GameEngine {
             return car;
           })
         : Promise.resolve(null);
+
+      const sheepMgrPromise = SheepManager.create(
+        this.scene,
+        maxAniso,
+        this.isSoftwareGl,
+        allowSheep,
+      ).then(async (mgr) => {
+        if (this.disposed) {
+          mgr.dispose();
+          return mgr;
+        }
+        this.sheepMgr = mgr;
+        if (allowSheep) {
+          this.sheepProto = await loadSheepPrototype(maxAniso, this.isSoftwareGl);
+          const rig = createSheepVisualRig(this.sheepProto, this.isSoftwareGl);
+          rig.root.visible = false;
+          rig.root.traverse((obj) => {
+            obj.raycast = () => {};
+          });
+          this.scene.add(rig.root);
+          this.localMountedSheepRig = rig;
+          this.updateLoadingAsset('sheep', 'done', mgr.loadedFromCache ? 'Cache web' : 'Prêt');
+        }
+        return mgr;
+      });
 
       const knifePromise = allowKnife
         ? KnifeProp.load(maxAniso, this.isSoftwareGl).then((knife) => {
@@ -647,6 +701,9 @@ export class GameEngine {
       this.updateCameraTransform(0.016, false);
 
       const pools = scanRoomSpawnPools(loadedMap);
+      this.cachedRoomPools = pools;
+      const tableBudget: DiningRoomTableBudget | undefined =
+        loadedMap.mapId === 'diningroom' ? { remaining: 3 } : undefined;
       const avoidSpots: THREE.Vector3[] = [loadedMap.spawnPoint.clone()];
 
       // Ensure prefetched bytes are ready in RAM + Web Cache before placing weapons, bombs, dart & props
@@ -694,6 +751,7 @@ export class GameEngine {
                   phase === 'done' ? (fromCache ? 'Cache web' : 'Prêt') : undefined,
                 );
               },
+              tableBudget,
             )
           : Promise.resolve(null),
       ]);
@@ -710,7 +768,7 @@ export class GameEngine {
       // Separate gun + dart spawn spots quickly now that meshes are already built
       for (const w of [waterGun, woodGun, nerfGun]) {
         if (!w) continue;
-        w.randomizeSpawn(pools, loadedMap, avoidSpots);
+        w.randomizeSpawn(pools, loadedMap, avoidSpots, tableBudget);
         w.resetToGround(this.scene);
         this.weapons.push(w);
         avoidSpots.push(new THREE.Vector3(w.x, w.y, w.z));
@@ -728,6 +786,7 @@ export class GameEngine {
             avoidSpots,
             pools,
             i < 2,
+            tableBudget,
           );
           if (this.disposed) {
             bomb.dispose();
@@ -739,15 +798,16 @@ export class GameEngine {
       }
 
       if (dart) {
-        dart.randomizeSpawn(pools, loadedMap, avoidSpots);
+        dart.randomizeSpawn(pools, loadedMap, avoidSpots, tableBudget);
         dart.resetToGround(this.scene);
         this.dart = dart;
         avoidSpots.push(new THREE.Vector3(dart.x, dart.y, dart.z));
       }
       this.randomProps = randomProps;
 
-      const [, , , , remoteMgr] = await Promise.all([
+      const [, , , , , remoteMgr] = await Promise.all([
         miniCarPromise,
+        sheepMgrPromise,
         knifePromise,
         toothpicksPromise,
         nerfDartsPromise,
@@ -979,6 +1039,10 @@ export class GameEngine {
       bombArmed: Boolean(armedBomb),
       bombFuseRemaining: armedBomb ? armedBomb.fuseTimer : 0,
       drivingCar,
+      ridingSheep: this.controller.ridingSheep,
+      sheepMountPrompt: Boolean(
+        !drivingCar && !this.controller.ridingSheep && this.targetedSheepSlot !== null,
+      ),
       carFuseRemaining: drivingCar && this.miniCar ? this.miniCar.fuseTimer : 0,
       carSpeed: drivingCar && this.miniCar ? Math.abs(this.miniCar.speed) : 0,
       playerPain: this.playerPain,
@@ -1139,6 +1203,7 @@ export class GameEngine {
         heldKind: this.getHeldKindForNet(),
         aiming: Boolean(this.getHeldWeapon()?.aiming),
         drivingCar: drivingSelf,
+        ridingSheep: this.controller.ridingSheep,
         pain: this.playerPain,
         maxPain: this.getPlayerMaxPain(),
         eliminated: this.eliminatedTimer > 0,
@@ -1164,6 +1229,7 @@ export class GameEngine {
           heldKind: rp.heldKind,
           aiming: rp.aiming,
           drivingCar: rp.drivingCar,
+          ridingSheep: rp.ridingSheep,
           pain: rp.pain,
           maxPain: rp.maxPain,
           eliminated: rp.eliminated,
@@ -1230,26 +1296,34 @@ export class GameEngine {
     this.toothpicks?.clear();
     this.nerfDarts?.clear();
     this.sound.updateCarMotorAudio(false, 0);
+    this.dismountLocalSheep(false);
+    this.sheepMgr?.resetAll();
     if (this.miniCar) {
       this.miniCar.hideToCooldown(0, 0);
       this.miniCar.scheduleOccasionalSpawn(1, 0, 0);
     }
     if (this.map) {
       const pools = scanRoomSpawnPools(this.map);
+      this.cachedRoomPools = pools;
+      const tableBudget: DiningRoomTableBudget | undefined =
+        this.map.mapId === 'diningroom' ? { remaining: 3 } : undefined;
       const avoidSpots: THREE.Vector3[] = [this.map.spawnPoint.clone()];
       for (const w of this.weapons) {
-        w.randomizeSpawn(pools, this.map, avoidSpots);
+        w.randomizeSpawn(pools, this.map, avoidSpots, tableBudget);
         w.resetToGround(this.scene);
+        avoidSpots.push(new THREE.Vector3(w.x, w.y, w.z));
       }
       for (let i = 0; i < this.bombs.length; i++) {
-        this.bombs[i].randomizeSpawn(pools, this.map, avoidSpots, i < 2);
+        this.bombs[i].randomizeSpawn(pools, this.map, avoidSpots, i < 2, tableBudget);
         this.bombs[i].resetToGround(this.scene);
+        avoidSpots.push(new THREE.Vector3(this.bombs[i].x, this.bombs[i].y, this.bombs[i].z));
       }
       if (this.dart) {
-        this.dart.randomizeSpawn(pools, this.map, avoidSpots);
+        this.dart.randomizeSpawn(pools, this.map, avoidSpots, tableBudget);
         this.dart.resetToGround(this.scene);
+        avoidSpots.push(new THREE.Vector3(this.dart.x, this.dart.y, this.dart.z));
       }
-      this.randomProps?.resetAll(this.scene, this.map, pools, avoidSpots);
+      this.randomProps?.resetAll(this.scene, this.map, pools, avoidSpots, tableBudget);
     } else {
       for (const w of this.weapons) {
         w.resetToGround(this.scene);
@@ -1270,6 +1344,96 @@ export class GameEngine {
     this.knife?.equip(this.camera);
     this.setFirstPersonHandVisible(true);
     this.sound.stopMovement();
+  }
+
+  private dismountLocalSheep(notifyNet = true): void {
+    const slot = this.ridingSheepSlot;
+    const wasRiding = this.controller.ridingSheep || slot !== null;
+    this.controller.ridingSheep = false;
+    this.ridingSheepSlot = null;
+    if (this.localMountedSheepRig) {
+      this.localMountedSheepRig.root.visible = false;
+    }
+    if (!wasRiding) return;
+
+    if (slot !== null && this.sheepMgr && this.sheepMgr.enabled) {
+      const dropped = this.sheepMgr.dismountSlot(
+        slot,
+        this.controller.x,
+        this.controller.y,
+        this.controller.z,
+        this.yaw,
+        this.map ?? undefined,
+      );
+      if (notifyNet && this.mpState.roomCode) {
+        this.multiplayer.sendSheepEvent({
+          event: 'dismount',
+          slot,
+          x: dropped.x,
+          y: dropped.y,
+          z: dropped.z,
+          yaw: dropped.yaw,
+        });
+      }
+    }
+    this.emitState(true);
+  }
+
+  private handleSheepEvent(ev: MultiplayerSheepEvent): void {
+    if (!this.sheepMgr) return;
+    if (ev.event === 'batch_spawn') {
+      if (ev.states) {
+        this.sheepMgr.syncFromServerStates(ev.states);
+        const selfId = this.mpState.selfId;
+        if (this.ridingSheepSlot !== null) {
+          const ownSlot = ev.states.find(
+            (s) => s.slot === this.ridingSheepSlot && s.mode === 'ridden' && s.ownerId === selfId,
+          );
+          if (!ownSlot) {
+            this.controller.ridingSheep = false;
+            this.ridingSheepSlot = null;
+            if (this.localMountedSheepRig) this.localMountedSheepRig.root.visible = false;
+          }
+        }
+      } else if (ev.entries) {
+        this.sheepMgr.applyBatchSpawn(ev.entries);
+      }
+      this.emitState(true);
+    } else if (ev.event === 'mount') {
+      if (ev.playerId === this.mpState.selfId) return;
+      if (ev.slot === 0 || ev.slot === 1) {
+        if (this.ridingSheepSlot === ev.slot) {
+          this.controller.ridingSheep = false;
+          this.ridingSheepSlot = null;
+          if (this.localMountedSheepRig) this.localMountedSheepRig.root.visible = false;
+        }
+        this.sheepMgr.mountSlot(ev.slot, ev.playerId);
+        this.emitState(true);
+      }
+    } else if (ev.event === 'dismount') {
+      if (ev.slot === 0 || ev.slot === 1) {
+        if (this.ridingSheepSlot === ev.slot && ev.playerId !== this.mpState.selfId) {
+          this.controller.ridingSheep = false;
+          this.ridingSheepSlot = null;
+          if (this.localMountedSheepRig) this.localMountedSheepRig.root.visible = false;
+        }
+        if (ev.playerId !== this.mpState.selfId) {
+          this.sheepMgr.dismountSlot(
+            ev.slot,
+            ev.x ?? 0,
+            ev.y ?? 0,
+            ev.z ?? 0,
+            ev.yaw ?? 0,
+            this.map ?? undefined,
+          );
+        }
+        this.emitState(true);
+      }
+    } else if (ev.event === 'hide_all') {
+      this.dismountLocalSheep(false);
+      this.sheepMgr.hideAllSlots();
+      this.emitState(true);
+    }
   }
 
   private handleCarEvent(ev: MultiplayerCarEvent): void {
@@ -1379,6 +1543,7 @@ export class GameEngine {
       this.cameraShake = Math.max(this.cameraShake, ev.isHeadshot ? 0.13 : 0.055);
       if (ev.eliminated) {
         this.eliminatedTimer = 2.0;
+        this.dismountLocalSheep(false);
         this.clearInputs();
         this.sound.stopMovement();
       }
@@ -1403,6 +1568,7 @@ export class GameEngine {
 
   private handleMultiplayerRespawned(playerId: string, pain: number): void {
     if (playerId !== this.mpState.selfId) return;
+    this.dismountLocalSheep(false);
     this.controller.reset();
     this.currentEyeHeight = this.controller.getTargetEyeHeight();
     this.yaw = 0;
@@ -1600,26 +1766,34 @@ export class GameEngine {
     this.toothpicks?.clear();
     this.nerfDarts?.clear();
     this.sound.updateCarMotorAudio(false, 0);
+    this.dismountLocalSheep(false);
+    this.sheepMgr?.resetAll();
     if (this.miniCar) {
       this.miniCar.hideToCooldown(0, 0);
       this.miniCar.scheduleOccasionalSpawn(1, 0, 0);
     }
     if (this.map) {
       const pools = scanRoomSpawnPools(this.map);
+      this.cachedRoomPools = pools;
+      const tableBudget: DiningRoomTableBudget | undefined =
+        this.map.mapId === 'diningroom' ? { remaining: 3 } : undefined;
       const avoidSpots: THREE.Vector3[] = [this.map.spawnPoint.clone()];
       for (const w of this.weapons) {
-        w.randomizeSpawn(pools, this.map, avoidSpots);
+        w.randomizeSpawn(pools, this.map, avoidSpots, tableBudget);
         w.resetToGround(this.scene);
+        avoidSpots.push(new THREE.Vector3(w.x, w.y, w.z));
       }
       for (let i = 0; i < this.bombs.length; i++) {
-        this.bombs[i].randomizeSpawn(pools, this.map, avoidSpots, i < 2);
+        this.bombs[i].randomizeSpawn(pools, this.map, avoidSpots, i < 2, tableBudget);
         this.bombs[i].resetToGround(this.scene);
+        avoidSpots.push(new THREE.Vector3(this.bombs[i].x, this.bombs[i].y, this.bombs[i].z));
       }
       if (this.dart) {
-        this.dart.randomizeSpawn(pools, this.map, avoidSpots);
+        this.dart.randomizeSpawn(pools, this.map, avoidSpots, tableBudget);
         this.dart.resetToGround(this.scene);
+        avoidSpots.push(new THREE.Vector3(this.dart.x, this.dart.y, this.dart.z));
       }
-      this.randomProps?.resetAll(this.scene, this.map, pools, avoidSpots);
+      this.randomProps?.resetAll(this.scene, this.map, pools, avoidSpots, tableBudget);
     } else {
       for (const w of this.weapons) {
         w.resetToGround(this.scene);
@@ -1880,7 +2054,16 @@ export class GameEngine {
       return;
     }
 
-    // Pickup utility item, knife (Slot 1), or prop (Slot 2)
+    // Dismount sheep
+    if (this.matchesAction(e, 'dismount') && !e.repeat) {
+      if (this.ridingSheepSlot !== null || this.controller.ridingSheep) {
+        this.dismountLocalSheep(true);
+        this.sound.playDrop();
+      }
+      return;
+    }
+
+    // Pickup utility item, knife (Slot 1), prop (Slot 2), or mount sheep
     if (this.matchesAction(e, 'pickup') && !e.repeat) {
       const targetedWeapon = this.getTargetedWeapon();
       const targetedBomb = this.getTargetedBomb();
@@ -1888,6 +2071,8 @@ export class GameEngine {
       const targetedMiniCar = this.miniCar && this.miniCar.canPickup() ? this.miniCar : null;
       const targetedKnife = this.knife && this.knife.canPickup() ? this.knife : null;
       const targetedProp = this.randomProps?.targetedProp ?? null;
+      const targetedSheep =
+        !this.controller.ridingSheep && this.targetedSheepSlot !== null ? this.targetedSheepSlot : null;
 
       if (targetedWeapon) {
         if (this.slot2Item) this.dropSlot2Item();
@@ -1968,13 +2153,32 @@ export class GameEngine {
           this.sound.playRecupe();
           this.emitState(true);
         }
+      } else if (targetedSheep !== null && this.sheepMgr) {
+        const actorId = this.getLocalCarActorId();
+        if (this.sheepMgr.mountSlot(targetedSheep, actorId)) {
+          this.ridingSheepSlot = targetedSheep;
+          this.controller.ridingSheep = true;
+          this.controller.crouching = false;
+          this.targetedSheepSlot = null;
+          this.sound.playRecupe();
+          if (this.mpState.roomCode) {
+            this.multiplayer.sendSheepEvent({
+              event: 'mount',
+              slot: targetedSheep,
+            });
+          }
+          this.emitState(true);
+        }
       }
       return;
     }
 
-    // Drop held Slot 1 Knife or Slot 2 item
+    // Drop held Slot 1 Knife (locked in 1v1_knife) or Slot 2 item
     if (this.matchesAction(e, 'drop') && !e.repeat) {
       if (this.activeSlot === 1 && this.knife?.isEquipped()) {
+        if (this.roomConfig.mode === '1v1_knife') {
+          return;
+        }
         this.calibratingGun = false;
         this.knife.drop(this.scene, this.camera, this.controller, this.yaw, this.pitch, this.map ?? undefined);
         this.sound.playDrop();
@@ -2275,6 +2479,7 @@ export class GameEngine {
     }
 
     if (this.slot2Item.kind === 'minicar') {
+      this.dismountLocalSheep(true);
       const car = this.slot2Item.car;
       const actorId = this.getLocalCarActorId();
       this.controller.noclip = false;
@@ -2330,6 +2535,7 @@ export class GameEngine {
           heldKind: null,
           aiming: false,
           drivingCar: true,
+          ridingSheep: false,
         });
       }
       this.emitState(true);
@@ -2571,6 +2777,7 @@ export class GameEngine {
         this.playerPain = Math.min(maxPain, this.playerPain + 1);
         if (this.playerPain >= maxPain) {
           this.eliminatedTimer = 1.8;
+          this.dismountLocalSheep(false);
           this.clearInputs();
           this.sound.stopMovement();
         }
@@ -2764,6 +2971,7 @@ export class GameEngine {
           this.playerPain = Math.min(maxPain, this.playerPain + damage);
           if (this.playerPain >= maxPain) {
             this.eliminatedTimer = 1.8;
+            this.dismountLocalSheep(false);
             this.clearInputs();
             this.sound.stopMovement();
           }
@@ -3133,6 +3341,18 @@ export class GameEngine {
       this.knife?.update(dt, this.controller, this.map, this.controller.walkCycle, false);
       this.knife?.setCursorTargeted(false);
       this.randomProps?.update(dt, this.controller, this.map, this.controller.walkCycle, false);
+      this.sheepMgr?.update(
+        dt,
+        this.map,
+        this.cachedRoomPools,
+        false,
+        false,
+        this.getAvoidSpots(),
+      );
+      this.sheepMgr?.setTargetedSlot(null);
+      if (this.localMountedSheepRig) {
+        this.localMountedSheepRig.root.visible = false;
+      }
       this.carExplosions.update(dt, this.map);
       this.splats.update(dt, this.map, this.randomProps, this.bombs, this.remotePlayers, (h) =>
         this.onRemoteProjectileHit('watergun', h),
@@ -3167,6 +3387,7 @@ export class GameEngine {
             heldKind,
             aiming: Boolean(this.getHeldWeapon()?.aiming),
             drivingCar: this.isDrivingMiniCar(),
+            ridingSheep: this.controller.ridingSheep,
           });
         }
       }
@@ -3262,6 +3483,7 @@ export class GameEngine {
     const prevMiniCarTargeted = Boolean(this.miniCar?.cursorTargeted);
     const prevKnifeTargeted = Boolean(this.knife?.cursorTargeted);
     const prevPropTarget = this.randomProps?.targetedProp ?? null;
+    const prevSheepTarget = this.targetedSheepSlot;
 
     for (const w of this.weapons) {
       w.update(dt, this.controller, this.map, this.controller.walkCycle, isMovingHoriz);
@@ -3385,6 +3607,49 @@ export class GameEngine {
       this.controller.walkCycle,
       isMovingHoriz,
     );
+    if (this.sheepMgr) {
+      const canSpawnSheepNow =
+        !isDead &&
+        (!this.mpState.roomCode || this.mpState.match.roundPhase === 'playing');
+      this.sheepMgr.update(
+        dt,
+        this.map,
+        this.cachedRoomPools,
+        this.isCarSpawnAuthority(),
+        canSpawnSheepNow,
+        this.getAvoidSpots(),
+        (entries) => {
+          if (this.mpState.roomCode) {
+            this.multiplayer.sendSheepEvent({
+              event: 'batch_spawn',
+              entries,
+            });
+          }
+        },
+      );
+    }
+    if (this.localMountedSheepRig) {
+      const showLocalSheep =
+        this.controller.ridingSheep &&
+        !this.calibratingCharacter &&
+        this.eliminatedTimer === 0 &&
+        !this.isDrivingMiniCar();
+      this.localMountedSheepRig.root.visible = showLocalSheep;
+      if (showLocalSheep) {
+        this.localMountedSheepRig.root.position.set(
+          this.controller.x,
+          this.controller.y,
+          this.controller.z,
+        );
+        this.localMountedSheepRig.root.rotation.y = this.yaw;
+        this.localMountedSheepRig.updateAnimation(
+          dt,
+          Math.hypot(this.controller.vx, this.controller.vz),
+          this.controller.grounded,
+          true,
+        );
+      }
+    }
     this.remotePlayers?.update(dt);
 
     if (this.localPreviewRig) {
@@ -3415,6 +3680,7 @@ export class GameEngine {
           null,
           false,
           false,
+          this.controller.ridingSheep,
         );
       } else {
         this.localPreviewRig.root.visible = false;
@@ -3450,13 +3716,14 @@ export class GameEngine {
       }
     }
 
-    // Raycast ground pickups with proximity cone across all weapons, bombs, dart, miniCar, knife, and props
+    // Raycast ground pickups with proximity cone across all weapons, bombs, dart, miniCar, knife, props, and sheep
     const canScanPickups =
       !this.calibratingGun && !this.calibratingCharacter && !isDead && !this.isDrivingMiniCar();
-    let bestKind: 'weapon' | 'bomb' | 'dart' | 'minicar' | 'knife' | 'prop' | null = null;
+    let bestKind: 'weapon' | 'bomb' | 'dart' | 'minicar' | 'knife' | 'prop' | 'sheep' | null = null;
     let bestWeapon: WaterGunProp | null = null;
     let bestBomb: BombProp | null = null;
     let bestProp: RandomProp | null = null;
+    let bestSheepSlot: 0 | 1 | null = null;
     let bestScore = Infinity;
 
     if (canScanPickups) {
@@ -3467,6 +3734,7 @@ export class GameEngine {
           bestWeapon = w;
           bestBomb = null;
           bestProp = null;
+          bestSheepSlot = null;
           bestKind = 'weapon';
         }
       }
@@ -3477,6 +3745,7 @@ export class GameEngine {
           bestWeapon = null;
           bestBomb = b;
           bestProp = null;
+          bestSheepSlot = null;
           bestKind = 'bomb';
         }
       }
@@ -3487,6 +3756,7 @@ export class GameEngine {
           bestWeapon = null;
           bestBomb = null;
           bestProp = null;
+          bestSheepSlot = null;
           bestKind = 'dart';
         }
       }
@@ -3497,6 +3767,7 @@ export class GameEngine {
           bestWeapon = null;
           bestBomb = null;
           bestProp = null;
+          bestSheepSlot = null;
           bestKind = 'minicar';
         }
       }
@@ -3507,6 +3778,7 @@ export class GameEngine {
           bestWeapon = null;
           bestBomb = null;
           bestProp = null;
+          bestSheepSlot = null;
           bestKind = 'knife';
         }
       }
@@ -3517,7 +3789,19 @@ export class GameEngine {
           bestWeapon = null;
           bestBomb = null;
           bestProp = propCandidate.prop;
+          bestSheepSlot = null;
           bestKind = 'prop';
+        }
+      }
+      if (this.sheepMgr && !this.controller.ridingSheep) {
+        const sheepCandidate = this.sheepMgr.findBestCursorTarget(this.camera, this.map);
+        if (sheepCandidate && sheepCandidate.score < bestScore) {
+          bestScore = sheepCandidate.score;
+          bestWeapon = null;
+          bestBomb = null;
+          bestProp = null;
+          bestSheepSlot = sheepCandidate.slot;
+          bestKind = 'sheep';
         }
       }
     }
@@ -3534,6 +3818,8 @@ export class GameEngine {
 
     const nowPropTarget =
       this.randomProps?.setTargetedProp(bestKind === 'prop' ? bestProp : null) ?? null;
+    this.targetedSheepSlot = bestKind === 'sheep' ? bestSheepSlot : null;
+    this.sheepMgr?.setTargetedSlot(this.targetedSheepSlot);
 
     this.carExplosions.update(dt, this.map);
     this.splats.update(dt, this.map, this.randomProps, this.bombs, this.remotePlayers, (h) =>
@@ -3572,6 +3858,7 @@ export class GameEngine {
           heldKind,
           aiming: Boolean(this.getHeldWeapon()?.aiming),
           drivingCar: this.isDrivingMiniCar(),
+          ridingSheep: this.controller.ridingSheep,
         });
       }
     }
@@ -3582,7 +3869,8 @@ export class GameEngine {
       prevDartTargeted !== Boolean(this.dart?.cursorTargeted) ||
       prevMiniCarTargeted !== Boolean(this.miniCar?.cursorTargeted) ||
       prevKnifeTargeted !== Boolean(this.knife?.cursorTargeted) ||
-      prevPropTarget !== nowPropTarget;
+      prevPropTarget !== nowPropTarget ||
+      prevSheepTarget !== this.targetedSheepSlot;
     this.emitState(targetChanged);
   }
 
@@ -3626,7 +3914,13 @@ export class GameEngine {
     this.currentEyeHeight = THREE.MathUtils.damp(this.currentEyeHeight, targetEye, 14, dt);
 
     const horizSpeed = Math.hypot(this.controller.vx, this.controller.vz);
-    const bobAmp = this.controller.crouching ? 0.02 : isSprinting ? 0.048 : 0.03;
+    const bobAmp = this.controller.ridingSheep
+      ? 0.068
+      : this.controller.crouching
+        ? 0.02
+        : isSprinting
+          ? 0.048
+          : 0.03;
     const bobTarget =
       !this.controller.noclip && this.controller.grounded && horizSpeed > 0.6
         ? Math.sin(this.controller.walkCycle) * bobAmp
@@ -3637,7 +3931,9 @@ export class GameEngine {
     const heldWeapon = this.getHeldWeapon();
     const isAiming = Boolean(heldWeapon && heldWeapon.aiming);
     const baseFov = isAiming ? Math.max(45, this.settings.fov - 11) : this.settings.fov;
-    const targetFov = baseFov + (isSprinting && horizSpeed > 5.0 && !isAiming ? 6.0 : 0);
+    const targetFov =
+      baseFov +
+      ((isSprinting || this.controller.ridingSheep) && horizSpeed > 5.0 && !isAiming ? 6.0 : 0);
     if (Math.abs(this.currentFov - targetFov) > 0.02) {
       this.currentFov = THREE.MathUtils.damp(this.currentFov, targetFov, 10, dt);
       this.camera.fov = this.currentFov;
@@ -3647,7 +3943,12 @@ export class GameEngine {
     if (this.calibratingCharacter) {
       const targetY =
         this.controller.y +
-        (this.controller.crouching ? 0.62 : 0.96) * this.characterPose.scale +
+        (this.controller.ridingSheep
+          ? 1.24
+          : this.controller.crouching
+            ? 0.62
+            : 0.96) *
+          this.characterPose.scale +
         this.characterPose.posY;
       const target = new THREE.Vector3(this.controller.x, targetY, this.controller.z);
       const cosP = Math.cos(this.previewOrbitPitch);
@@ -3682,6 +3983,10 @@ export class GameEngine {
       shakeRoll = (Math.random() - 0.5) * this.cameraShake * 0.45;
       this.cameraShake = Math.max(0, this.cameraShake - dt * 0.34);
     }
+    const gallopRoll =
+      this.controller.ridingSheep && this.controller.grounded && horizSpeed > 0.6
+        ? Math.cos(this.controller.walkCycle * 0.5) * 0.014 * Math.min(1, horizSpeed / 6)
+        : 0;
 
     this.camera.position.set(
       this.controller.x + shakeX,
@@ -3692,7 +3997,7 @@ export class GameEngine {
         shakeY,
       this.controller.z,
     );
-    this.camera.rotation.set(this.pitch, this.yaw, shakeRoll, 'YXZ');
+    this.camera.rotation.set(this.pitch, this.yaw, shakeRoll + gallopRoll, 'YXZ');
   }
 
   private afterDraw(cb: () => void): void {
@@ -3765,6 +4070,10 @@ export class GameEngine {
       w.dispose();
     }
     this.weapons = [];
+    this.localMountedSheepRig?.dispose();
+    this.localMountedSheepRig = null;
+    this.sheepMgr?.dispose();
+    this.sheepMgr = null;
     this.randomProps?.dispose();
     this.map?.dispose();
     this.envRenderTarget.dispose();

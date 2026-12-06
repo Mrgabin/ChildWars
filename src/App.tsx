@@ -63,6 +63,7 @@ const KEY_ACTION_ITEMS: { action: KeyAction; label: string; group: 'move' | 'act
   { action: 'reload', label: 'Recharger', group: 'actions' },
   { action: 'slot1', label: 'Équipement 1 (Couteau)', group: 'actions' },
   { action: 'slot2', label: 'Équipement 2 (Objet)', group: 'actions' },
+  { action: 'dismount', label: 'Descendre du mouton', group: 'actions' },
   { action: 'calibrate', label: 'Ajuster position / taille', group: 'actions' },
   { action: 'noclip', label: 'Passe-murs', group: 'actions' },
 ];
@@ -253,6 +254,8 @@ function createInitialHudState(roomConfig?: RoomConfig): HudState {
     bombArmed: false,
     bombFuseRemaining: 0,
     drivingCar: false,
+    ridingSheep: false,
+    sheepMountPrompt: false,
     carFuseRemaining: 0,
     carSpeed: 0,
     playerPain: 0,
@@ -824,7 +827,7 @@ export default function App() {
     setAppScreen('game');
   }, []);
 
-  const handleStartMatchmaking = useCallback((mode: '1v1' | '2v2' | '3v3') => {
+  const handleStartMatchmaking = useCallback((mode: '1v1' | '2v2' | '3v3' | '1v1_knife') => {
     setRebindingAction(null);
     mpClientRef.current?.joinMatchmaking(
       mode,
@@ -970,11 +973,13 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [rebindingAction, resumeGame]);
 
-  const postureLabel = hudState.crouching
-    ? `Accroupi [${keyBindings.crouch.label}]`
-    : hudState.sprinting
-      ? `Course [${keyBindings.sprint.label}]`
-      : 'Debout';
+  const postureLabel = hudState.ridingSheep
+    ? `Sur un mouton [${keyBindings.dismount.label}]`
+    : hudState.crouching
+      ? `Accroupi [${keyBindings.crouch.label}]`
+      : hudState.sprinting
+        ? `Course [${keyBindings.sprint.label}]`
+        : 'Debout';
 
   const mpMatch = hudState.multiplayer.match;
   const isRoundPlaying =
@@ -1158,7 +1163,15 @@ export default function App() {
             <span>
               X {hudState.x.toFixed(1)} · Y {hudState.y.toFixed(1)} · Z {hudState.z.toFixed(1)}
             </span>
-            <span className={hudState.crouching || hudState.sprinting ? 'text-amber-300 font-semibold' : 'text-slate-300'}>
+            <span
+              className={
+                hudState.ridingSheep
+                  ? 'text-sky-300 font-semibold'
+                  : hudState.crouching || hudState.sprinting
+                    ? 'text-amber-300 font-semibold'
+                    : 'text-slate-300'
+              }
+            >
               {postureLabel}
             </span>
             <span className={hudState.noclip ? 'text-amber-300 font-semibold' : 'text-slate-400'}>
@@ -2112,10 +2125,15 @@ export default function App() {
             </div>
           )}
 
-          {/* Contextual pickup prompt (only visible when cursor highlights the object in blue) */}
+          {/* Contextual pickup or sheep-mount prompt */}
           {hudState.pickupPromptLabel && (
             <div className="absolute left-1/2 top-[56%] -translate-x-1/2 px-3.5 py-1.5 rounded bg-slate-950/90 border border-sky-400/80 text-xs font-semibold text-sky-200 whitespace-nowrap">
               [{keyBindings.pickup.label}] Ramasser {hudState.pickupPromptLabel}
+            </div>
+          )}
+          {!hudState.pickupPromptLabel && hudState.sheepMountPrompt && (
+            <div className="absolute left-1/2 top-[56%] -translate-x-1/2 px-3.5 py-1.5 rounded bg-slate-950/90 border border-emerald-400/80 text-xs font-semibold text-emerald-200 whitespace-nowrap">
+              [{keyBindings.pickup.label}] Monter sur le mouton
             </div>
           )}
 
@@ -2171,8 +2189,14 @@ export default function App() {
             </div>
           )}
 
-          {/* Bottom-left Player Pain ("Douleur") & Equipment Slots [1] / [2] */}
+          {/* Bottom-left Player Pain ("Douleur"), Sheep Mount Status & Equipment Slots [1] / [2] */}
           <div className="absolute bottom-3 left-3 flex flex-col gap-1.5">
+            {hudState.ridingSheep && !hudState.drivingCar && (
+              <div className="px-3 py-1 rounded bg-emerald-950/85 border border-emerald-400/70 text-[11px] font-semibold text-emerald-200 flex items-center gap-2">
+                <span>Mouton monté · Galop rapide &amp; saut haut</span>
+                <span className="font-mono text-amber-200">[{keyBindings.dismount.label}] Descendre</span>
+              </div>
+            )}
             <div className="px-3 py-1.5 rounded bg-slate-950/80 border border-slate-700/70 flex items-center gap-2.5">
               <span className="text-[10px] uppercase tracking-wider font-semibold text-slate-400">
                 Douleur
@@ -2276,6 +2300,9 @@ export default function App() {
                                 : hudState.pointerLocked
                                   ? `Mains vides · [${keyBindings.calibrate.label}] Régler perso 3D · [${keyBindings.pickup.label}] Ramasser · [${keyBindings.slot1.label}] Couteau · Échap Pause`
                                   : `Mains vides · Cliquez pour orienter · [${keyBindings.calibrate.label}] Régler perso 3D · [${keyBindings.pickup.label}] Ramasser`}
+            {!hudState.drivingCar && hudState.ridingSheep
+              ? ` · [${keyBindings.dismount.label}] Descendre du mouton`
+              : ''}
           </div>
         </div>
       )}
@@ -2971,8 +2998,10 @@ export default function App() {
                 </span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Passe-murs</span>
-                <span className="font-mono text-slate-100">{keyBindings.noclip.label}</span>
+                <span className="text-slate-400">Mouton / Passe-murs</span>
+                <span className="font-mono text-slate-100">
+                  {keyBindings.dismount.label} / {keyBindings.noclip.label}
+                </span>
               </div>
             </div>
 

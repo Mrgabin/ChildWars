@@ -10,6 +10,7 @@ import {
   type PlayerRigInstance,
 } from './playerModel';
 import type { ReplayActorPose } from './replay';
+import { loadSheepPrototype, type SheepPrototype } from './sheep';
 import type { HeldPose, RemotePlayerSnapshot } from './types';
 
 export interface RemotePlayerHit {
@@ -138,6 +139,7 @@ export class RemotePlayerManager {
   private scene: THREE.Scene;
   private isSoftwareGl: boolean;
   private protos = new Map<string, CharacterPrototype>();
+  private sheepProto: SheepPrototype | null = null;
   private entries = new Map<string, RemotePlayerEntry>();
   private replayRigs = new Map<string, { rig: PlayerRigInstance; skinId: string }>();
   private hitSparks: HitSpark[] = [];
@@ -148,10 +150,12 @@ export class RemotePlayerManager {
     scene: THREE.Scene,
     isSoftwareGl: boolean,
     protos: Map<string, CharacterPrototype>,
+    sheepProto: SheepPrototype | null,
   ) {
     this.scene = scene;
     this.isSoftwareGl = isSoftwareGl;
     this.protos = protos;
+    this.sheepProto = sheepProto;
   }
 
   public static async create(
@@ -166,18 +170,21 @@ export class RemotePlayerManager {
     ) => void,
   ): Promise<RemotePlayerManager> {
     const protos = new Map<string, CharacterPrototype>();
-    const loaded = await Promise.all(
-      AVAILABLE_SKINS.map(async (skin) => {
-        onSkinProgress?.(skin.id, skin.label, 'start');
-        const proto = await loadCharacterPrototype(maxAnisotropy, skin.id);
-        onSkinProgress?.(skin.id, skin.label, 'done', proto.fromCache);
-        return proto;
-      }),
-    );
+    const [loaded, sheepProto] = await Promise.all([
+      Promise.all(
+        AVAILABLE_SKINS.map(async (skin) => {
+          onSkinProgress?.(skin.id, skin.label, 'start');
+          const proto = await loadCharacterPrototype(maxAnisotropy, skin.id);
+          onSkinProgress?.(skin.id, skin.label, 'done', proto.fromCache);
+          return proto;
+        }),
+      ),
+      loadSheepPrototype(maxAnisotropy, isSoftwareGl).catch(() => null),
+    ]);
     for (const proto of loaded) {
       protos.set(proto.skinId, proto);
     }
-    return new RemotePlayerManager(scene, isSoftwareGl, protos);
+    return new RemotePlayerManager(scene, isSoftwareGl, protos, sheepProto);
   }
 
   private getProto(skinId?: string | null): CharacterPrototype | null {
@@ -193,7 +200,7 @@ export class RemotePlayerManager {
   public createLocalRig(skinId?: string | null): PlayerRigInstance | null {
     const proto = this.getProto(skinId);
     if (!proto) return null;
-    const rig = createPlayerRigInstance(proto, this.isSoftwareGl);
+    const rig = createPlayerRigInstance(proto, this.isSoftwareGl, this.sheepProto);
     rig.setPose(this.characterPose);
     rig.root.visible = false;
     this.scene.add(rig.root);
@@ -235,7 +242,7 @@ export class RemotePlayerManager {
       existing.snapshot = { ...snapshot, skin: desiredSkin };
       if (existing.skinId !== desiredSkin) {
         existing.rig.dispose();
-        const nextRig = createPlayerRigInstance(proto, this.isSoftwareGl);
+        const nextRig = createPlayerRigInstance(proto, this.isSoftwareGl, this.sheepProto);
         nextRig.setPose(this.characterPose);
         nextRig.root.position.set(existing.renderX, existing.renderY, existing.renderZ);
         nextRig.root.rotation.y = existing.renderYaw;
@@ -249,7 +256,7 @@ export class RemotePlayerManager {
       return;
     }
 
-    const rig = createPlayerRigInstance(proto, this.isSoftwareGl);
+    const rig = createPlayerRigInstance(proto, this.isSoftwareGl, this.sheepProto);
     rig.setPose(this.characterPose);
     rig.root.position.set(snapshot.x, snapshot.y, snapshot.z);
     rig.root.rotation.y = snapshot.yaw;
@@ -304,7 +311,7 @@ export class RemotePlayerManager {
         existing?.rig.dispose();
         const proto = this.getProto(skinId);
         if (!proto) continue;
-        const rig = createPlayerRigInstance(proto, this.isSoftwareGl);
+        const rig = createPlayerRigInstance(proto, this.isSoftwareGl, this.sheepProto);
         rig.setPose(this.characterPose);
         this.scene.add(rig.root);
         existing = { rig, skinId };
@@ -326,6 +333,7 @@ export class RemotePlayerManager {
         actor.heldKind,
         actor.aiming,
         actor.eliminated,
+        Boolean(actor.ridingSheep),
       );
     }
 
@@ -404,6 +412,7 @@ export class RemotePlayerManager {
         s.heldKind,
         s.aiming,
         s.eliminated,
+        s.ridingSheep,
       );
     }
 

@@ -3,7 +3,13 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { fetchCachedAssetBytes, loadCachedGltf } from './assetCache';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
-import { pickSeparatedSpot, scanRoomSpawnPools, type RoomSpawnPools } from './spawn';
+import {
+  pickRoomItemSpot,
+  scanRoomSpawnPools,
+  type DiningRoomTableBudget,
+  type RoomSpawnPools,
+} from './spawn';
+import type { MapId } from './types';
 import type { LoadedMap } from './world';
 
 const rdmGlbModules = import.meta.glob(
@@ -56,6 +62,9 @@ function inferPropMeta(path: string): { label: string; targetSize: number; resti
   }
   if (/malfoid|malfoy|draco/i.test(filename)) {
     return { label: 'Drago Malefoy', targetSize: 0.34, restitution: 0.48 };
+  }
+  if (/toy_paper_globe|paper_globe|globe/i.test(filename)) {
+    return { label: 'Globe en papier', targetSize: 0.32, restitution: 0.52 };
   }
   const clean = filename.replace(/[_-]+/g, ' ').trim();
   return {
@@ -746,16 +755,22 @@ export class RandomProp {
   }
 }
 
-export function getRandomPropDescriptors(): { id: string; label: string }[] {
-  const entries = Object.entries(rdmGlbModules).sort(([a], [b]) => a.localeCompare(b));
+function getRdmEntriesForMap(mapId?: MapId): [string, string][] {
+  return Object.entries(rdmGlbModules)
+    .filter(([path]) => !(mapId === 'basketball' && /toy_paper_globe/i.test(path)))
+    .sort(([a], [b]) => a.localeCompare(b));
+}
+
+export function getRandomPropDescriptors(mapId?: MapId): { id: string; label: string }[] {
+  const entries = getRdmEntriesForMap(mapId);
   return entries.map(([path], index) => ({
     id: `rdm_${index}`,
     label: inferPropMeta(path).label,
   }));
 }
 
-export function prefetchRandomPropAssets(): Promise<unknown>[] {
-  return Object.values(rdmGlbModules).map((url) => fetchCachedAssetBytes(url));
+export function prefetchRandomPropAssets(mapId?: MapId): Promise<unknown>[] {
+  return getRdmEntriesForMap(mapId).map(([, url]) => fetchCachedAssetBytes(url));
 }
 
 export class RandomPropManager {
@@ -773,14 +788,15 @@ export class RandomPropManager {
     isSoftwareGl: boolean,
     pools?: RoomSpawnPools,
     onPropProgress?: (id: string, label: string, phase: 'start' | 'done', fromCache?: boolean) => void,
+    tableBudget?: DiningRoomTableBudget,
   ): Promise<RandomPropManager> {
     const mgr = new RandomPropManager();
-    const entries = Object.entries(rdmGlbModules).sort(([a], [b]) => a.localeCompare(b));
+    const entries = getRdmEntriesForMap(map.mapId);
     if (entries.length === 0) return mgr;
 
     const metas = entries.map(([path]) => inferPropMeta(path));
     const activePools = pools ?? scanRoomSpawnPools(map);
-    const spots = RandomPropManager.pickSpotsForMetas(map, activePools, avoidSpots, metas);
+    const spots = RandomPropManager.pickSpotsForMetas(map, activePools, avoidSpots, metas, tableBudget);
 
     const loadedProps = await Promise.all(
       entries.map(async ([, url], i) => {
@@ -811,24 +827,26 @@ export class RandomPropManager {
     pools: RoomSpawnPools,
     avoidSpots: THREE.Vector3[],
     metas: { targetSize: number }[],
+    tableBudget?: DiningRoomTableBudget,
   ): THREE.Vector3[] {
     const sp = map.spawnPoint;
     const found: THREE.Vector3[] = [];
 
     for (let i = 0; i < metas.length; i++) {
       const isLarge = metas[i].targetSize >= 0.45;
-      const preferTable = !isLarge && Math.random() < 0.45 && pools.tableSpots.length > 0;
-      const orderedPools = isLarge
-        ? [pools.floorSpots]
-        : preferTable
-          ? [pools.tableSpots, pools.floorSpots]
-          : [pools.floorSpots, pools.tableSpots];
       const fallback = new THREE.Vector3(
         sp.x + (Math.random() - 0.5) * 3.0,
         sp.y,
         sp.z - 1.4 + (Math.random() - 0.5) * 1.6,
       );
-      found.push(pickSeparatedSpot(orderedPools, avoidSpots, isLarge ? 1.15 : 0.9, fallback));
+      found.push(
+        pickRoomItemSpot(pools, map, avoidSpots, {
+          minSeparation: isLarge ? 1.15 : 0.8,
+          fallback,
+          tableBudget,
+          allowTable: !isLarge,
+        }),
+      );
     }
 
     return found;
@@ -993,6 +1011,7 @@ export class RandomPropManager {
     map?: LoadedMap,
     pools?: RoomSpawnPools,
     avoidSpots?: THREE.Vector3[],
+    tableBudget?: DiningRoomTableBudget,
   ): void {
     this.heldProp = null;
     this.targetedProp = null;
@@ -1002,6 +1021,7 @@ export class RandomPropManager {
         pools,
         avoidSpots,
         this.props.map((p) => ({ targetSize: p.baseTargetSize })),
+        tableBudget,
       );
       for (let i = 0; i < this.props.length; i++) {
         this.props[i].setSpawnSpot(spots[i]);

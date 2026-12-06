@@ -3,7 +3,12 @@ import type { LoadedMap } from './world';
 
 export interface RoomSpawnPools {
   floorSpots: THREE.Vector3[];
+  furnitureSpots: THREE.Vector3[];
   tableSpots: THREE.Vector3[];
+}
+
+export interface DiningRoomTableBudget {
+  remaining: number;
 }
 
 const _ray = new THREE.Ray();
@@ -21,75 +26,108 @@ export function shuffleInPlace<T>(items: T[]): T[] {
 }
 
 /**
- * Scans the walkable floor and elevated tabletops inside the loaded room,
- * returning freshly shuffled candidate pools on every call so items spawn
- * in different randomized locations each game.
+ * Scans the walkable floor, furniture surfaces (chairs, nightstands, baskets, side tables),
+ * and central dining tabletops inside the loaded room, returning freshly shuffled candidate pools.
  */
 export function scanRoomSpawnPools(map: LoadedMap): RoomSpawnPools {
   const sp = map.spawnPoint;
   const floorSpots: THREE.Vector3[] = [];
+  const furnitureSpots: THREE.Vector3[] = [];
   const tableSpots: THREE.Vector3[] = [];
 
-  const minX = Math.max(map.bounds.min.x + 0.55, sp.x - 10.0);
-  const maxX = Math.min(map.bounds.max.x - 0.55, sp.x + 10.0);
-  const minZ = Math.max(map.bounds.min.z + 0.55, sp.z - 10.0);
-  const maxZ = Math.min(map.bounds.max.z - 0.55, sp.z + 10.0);
+  const minX = Math.max(map.bounds.min.x + 0.5, sp.x - 18.0);
+  const maxX = Math.min(map.bounds.max.x - 0.5, sp.x + 18.0);
+  const minZ = Math.max(map.bounds.min.z + 0.5, sp.z - 18.0);
+  const maxZ = Math.min(map.bounds.max.z - 0.5, sp.z + 18.0);
 
-  const step = map.mapId === 'basketball' ? 0.65 : 0.52;
-  const probeY = sp.y + 1.6;
-  const cornerChecks = [
+  const isDining = map.mapId === 'diningroom';
+  const step = map.mapId === 'basketball' ? 0.65 : 0.4;
+  const probeY = sp.y + 1.85;
+  const tableCenterX = (map.bounds.min.x + map.bounds.max.x) * 0.5;
+  const tableCenterZ = (map.bounds.min.z + map.bounds.max.z) * 0.5;
+
+  const tableCornerChecks = [
     [0.14, 0.14],
     [-0.14, 0.14],
     [0.14, -0.14],
     [-0.14, -0.14],
   ] as const;
+  const furnitureCornerChecks = [
+    [0.08, 0.08],
+    [-0.08, 0.08],
+    [0.08, -0.08],
+    [-0.08, -0.08],
+  ] as const;
   const floorCornerChecks = [
-    [0.24, 0.24],
-    [-0.24, 0.24],
-    [0.24, -0.24],
-    [-0.24, -0.24],
+    [0.2, 0.2],
+    [-0.2, 0.2],
+    [0.2, -0.2],
+    [-0.2, -0.2],
   ] as const;
 
   for (let px = minX; px <= maxX; px += step) {
     for (let pz = minZ; pz <= maxZ; pz += step) {
-      // Keep immediate spawn origin clear of items
+      // Only keep immediate default camera pivot clear; items can spawn near player spawn zones too
       const distSpSq = (px - sp.x) * (px - sp.x) + (pz - sp.z) * (pz - sp.z);
-      if (distSpSq < 0.72 * 0.72) continue;
+      if (distSpSq < 0.42 * 0.42) continue;
 
       _ray.set(new THREE.Vector3(px, probeY, pz), _down);
       const hit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
       if (!hit) continue;
 
       const dy = hit.point.y - sp.y;
-      _ray.set(new THREE.Vector3(px, hit.point.y + 0.1, pz), _up);
+      _ray.set(new THREE.Vector3(px, hit.point.y + 0.08, pz), _up);
       const upHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
 
       // Inside an indoor room, require a ceiling above so we don't spawn outside walls
       if (map.isIndoor && !upHit) continue;
 
-      if (dy > 0.5 && dy < 1.15) {
-        if (upHit && upHit.distance < 0.65) continue;
+      if (dy > 0.16 && dy <= 1.38) {
+        if (upHit && upHit.distance < 0.34) continue;
 
-        let flatTable = true;
-        for (const [cx, cz] of cornerChecks) {
-          _ray.set(new THREE.Vector3(px + cx, probeY, pz + cz), _down);
-          const cHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
-          if (!cHit || Math.abs(cHit.point.y - hit.point.y) > 0.1) {
-            flatTable = false;
-            break;
+        const nearCenterTable =
+          isDining &&
+          dy > 0.68 &&
+          dy < 1.12 &&
+          Math.abs(px - tableCenterX) < 3.6 &&
+          Math.abs(pz - tableCenterZ) < 2.2;
+
+        if (nearCenterTable || (!isDining && dy > 0.5 && dy < 1.15)) {
+          let flatTable = true;
+          for (const [cx, cz] of tableCornerChecks) {
+            _ray.set(new THREE.Vector3(px + cx, probeY, pz + cz), _down);
+            const cHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
+            if (!cHit || Math.abs(cHit.point.y - hit.point.y) > 0.1) {
+              flatTable = false;
+              break;
+            }
+          }
+          if (flatTable) {
+            tableSpots.push(hit.point.clone());
+          }
+        } else if (isDining) {
+          // Chairs, nightstands, baskets, side tables, benches
+          let flatSurface = true;
+          for (const [cx, cz] of furnitureCornerChecks) {
+            _ray.set(new THREE.Vector3(px + cx, hit.point.y + 0.35, pz + cz), _down);
+            const cHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
+            if (!cHit || Math.abs(cHit.point.y - hit.point.y) > 0.12) {
+              flatSurface = false;
+              break;
+            }
+          }
+          if (flatSurface) {
+            furnitureSpots.push(hit.point.clone());
           }
         }
-        if (flatTable) {
-          tableSpots.push(hit.point.clone());
-        }
-      } else if (Math.abs(dy) <= 0.35) {
+      } else if (Math.abs(dy) <= 0.38) {
         if (upHit && upHit.distance < 1.55) continue;
 
         let clearFloor = true;
         for (const [cx, cz] of floorCornerChecks) {
           _ray.set(new THREE.Vector3(px + cx, hit.point.y + 0.85, pz + cz), _down);
           const cHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
-          if (!cHit || Math.abs(cHit.point.y - hit.point.y) > 0.18) {
+          if (!cHit || Math.abs(cHit.point.y - hit.point.y) > 0.2) {
             clearFloor = false;
             break;
           }
@@ -102,8 +140,9 @@ export function scanRoomSpawnPools(map: LoadedMap): RoomSpawnPools {
   }
 
   shuffleInPlace(floorSpots);
+  shuffleInPlace(furnitureSpots);
   shuffleInPlace(tableSpots);
-  return { floorSpots, tableSpots };
+  return { floorSpots, furnitureSpots, tableSpots };
 }
 
 /**
@@ -131,6 +170,89 @@ export function pickSeparatedSpot(
           return chosen;
         }
       }
+    }
+  }
+
+  const chosen = fallback.clone();
+  avoidSpots.push(chosen);
+  return chosen;
+}
+
+/**
+ * Distributes items randomly across floor, furniture (chairs, nightstands, baskets),
+ * and tabletops while enforcing a per-round table cap in DiningRoom so items never
+ * cluster on the dining table.
+ */
+export function pickRoomItemSpot(
+  pools: RoomSpawnPools,
+  map: LoadedMap,
+  avoidSpots: THREE.Vector3[],
+  options: {
+    minSeparation: number;
+    fallback: THREE.Vector3;
+    tableBudget?: DiningRoomTableBudget;
+    allowTable?: boolean;
+  },
+): THREE.Vector3 {
+  const { minSeparation, fallback, tableBudget, allowTable = true } = options;
+
+  if (map.mapId !== 'diningroom') {
+    return pickSeparatedSpot([pools.floorSpots, pools.tableSpots], avoidSpots, minSeparation, fallback);
+  }
+
+  const canUseTable =
+    allowTable &&
+    pools.tableSpots.length > 0 &&
+    (!tableBudget || tableBudget.remaining > 0);
+
+  const tryFromPool = (pool: THREE.Vector3[]): THREE.Vector3 | null => {
+    if (pool.length === 0) return null;
+    for (const sep of [minSeparation, minSeparation * 0.55, minSeparation * 0.25]) {
+      const sepSq = sep * sep;
+      for (const candidate of pool) {
+        const tooClose = avoidSpots.some((u) => {
+          const dx = u.x - candidate.x;
+          const dz = u.z - candidate.z;
+          return dx * dx + dz * dz < sepSq;
+        });
+        if (!tooClose) {
+          const chosen = candidate.clone();
+          avoidSpots.push(chosen);
+          return chosen;
+        }
+      }
+    }
+    return null;
+  };
+
+  if (canUseTable && Math.random() < 0.24) {
+    const tableHit = tryFromPool(pools.tableSpots);
+    if (tableHit) {
+      if (tableBudget) {
+        tableBudget.remaining = Math.max(0, tableBudget.remaining - 1);
+      }
+      return tableHit;
+    }
+  }
+
+  const primaryPool =
+    pools.furnitureSpots.length > 0 && (pools.floorSpots.length === 0 || Math.random() < 0.44)
+      ? pools.furnitureSpots
+      : pools.floorSpots;
+  const secondaryPool = primaryPool === pools.furnitureSpots ? pools.floorSpots : pools.furnitureSpots;
+
+  const picked = tryFromPool(primaryPool) ?? tryFromPool(secondaryPool);
+  if (picked) {
+    return picked;
+  }
+
+  if (canUseTable) {
+    const tableFallback = tryFromPool(pools.tableSpots);
+    if (tableFallback) {
+      if (tableBudget) {
+        tableBudget.remaining = Math.max(0, tableBudget.remaining - 1);
+      }
+      return tableFallback;
     }
   }
 

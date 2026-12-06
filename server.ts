@@ -23,8 +23,8 @@ const ELIM_RESOLUTION_WINDOW_MS = 280;
 const SIMULTANEOUS_ATTACK_GRACE_MS = 350;
 
 type RoundPhase = 'playing' | 'replay' | 'scoreboard' | 'match_end';
-type MatchMode = '1v1' | '2v2' | '3v3' | 'ffa';
-type QueueMode = '1v1' | '2v2' | '3v3';
+type MatchMode = '1v1' | '2v2' | '3v3' | '1v1_knife' | 'ffa';
+type QueueMode = '1v1' | '2v2' | '3v3' | '1v1_knife';
 type TeamId = 'blue' | 'red';
 type MapId = 'diningroom' | 'basketball';
 type LobbyStatus = 'waiting' | 'in_game';
@@ -63,6 +63,7 @@ interface RoomConfig {
 function getMaxPlayersForMode(mode: MatchMode): number {
   switch (mode) {
     case '1v1':
+    case '1v1_knife':
       return 2;
     case '2v2':
       return 4;
@@ -74,6 +75,18 @@ function getMaxPlayersForMode(mode: MatchMode): number {
 }
 
 function createDefaultRoomConfig(mode: MatchMode = 'ffa'): RoomConfig {
+  if (mode === '1v1_knife') {
+    return {
+      mode,
+      maxPlayers: 2,
+      roundDurationSec: DEFAULT_ROUND_DURATION_SEC,
+      maxPain: DEFAULT_MAX_PAIN,
+      mapId: 'basketball',
+      randomItemsMode: false,
+      allowedItems: ['knife'],
+      activeItems: ['knife'],
+    };
+  }
   return {
     mode,
     maxPlayers: getMaxPlayersForMode(mode),
@@ -87,7 +100,9 @@ function createDefaultRoomConfig(mode: MatchMode = 'ffa'): RoomConfig {
 }
 
 function sanitizeMatchMode(raw: unknown, fallback: MatchMode = 'ffa'): MatchMode {
-  if (raw === '1v1' || raw === '2v2' || raw === '3v3' || raw === 'ffa') return raw;
+  if (raw === '1v1' || raw === '2v2' || raw === '3v3' || raw === '1v1_knife' || raw === 'ffa') {
+    return raw;
+  }
   return fallback;
 }
 
@@ -109,6 +124,9 @@ function sanitizeItemList(raw: unknown, fallback: RoomItemId[]): RoomItemId[] {
 }
 
 function resolveActiveItems(config: RoomConfig): RoomItemId[] {
+  if (config.mode === '1v1_knife') {
+    return ['knife'];
+  }
   if (!config.randomItemsMode) {
     return [...config.allowedItems];
   }
@@ -139,6 +157,18 @@ function sanitizeRoomConfig(raw: unknown, prev?: RoomConfig): RoomConfig {
     clampFinite(r.roundDurationSec, 30, 900, base.roundDurationSec),
   );
   const maxPain = Math.round(clampFinite(r.maxPain, 50, 500, base.maxPain));
+  if (mode === '1v1_knife') {
+    return {
+      mode,
+      maxPlayers: 2,
+      roundDurationSec,
+      maxPain,
+      mapId: 'basketball',
+      randomItemsMode: false,
+      allowedItems: ['knife'],
+      activeItems: ['knife'],
+    };
+  }
   const mapId = sanitizeMapId(r.mapId, base.mapId);
   const randomItemsMode =
     typeof r.randomItemsMode === 'boolean' ? r.randomItemsMode : base.randomItemsMode;
@@ -195,6 +225,7 @@ interface ServerPlayer {
   heldKind: string | null;
   aiming: boolean;
   drivingCar: boolean;
+  ridingSheep: boolean;
   pain: number;
   maxPain: number;
   eliminated: boolean;
@@ -234,6 +265,25 @@ function createDefaultCarState(): RoomCarState {
   };
 }
 
+type SheepSyncMode = 'hidden' | 'ground' | 'ridden';
+
+interface RoomSheepSlot {
+  slot: 0 | 1;
+  mode: SheepSyncMode;
+  ownerId: string | null;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+}
+
+function createDefaultSheepState(): [RoomSheepSlot, RoomSheepSlot] {
+  return [
+    { slot: 0, mode: 'hidden', ownerId: null, x: 0, y: 0, z: 0, yaw: 0 },
+    { slot: 1, mode: 'hidden', ownerId: null, x: 0, y: 0, z: 0, yaw: 0 },
+  ];
+}
+
 interface PendingElimInfo {
   killerId: string;
   victimId: string;
@@ -254,6 +304,7 @@ interface Room {
   lastRoundSummary: RoundEndSummary | null;
   hadMultiplayerMatch: boolean;
   carState: RoomCarState;
+  sheepState: [RoomSheepSlot, RoomSheepSlot];
   timerInterval: ReturnType<typeof setInterval> | null;
   phaseTimeout: ReturnType<typeof setTimeout> | null;
   pendingElimTimer: ReturnType<typeof setTimeout> | null;
@@ -272,6 +323,7 @@ const matchmakingQueues = new Map<QueueMode, MatchmakingEntry[]>([
   ['1v1', []],
   ['2v2', []],
   ['3v3', []],
+  ['1v1_knife', []],
 ]);
 const socketToMeta = new WeakMap<WebSocket, { playerId: string; roomCode: string | null }>();
 
@@ -338,6 +390,7 @@ function serializePlayer(p: ServerPlayer) {
     heldKind: p.heldKind,
     aiming: p.aiming,
     drivingCar: p.drivingCar,
+    ridingSheep: p.ridingSheep,
     pain: p.pain,
     maxPain: p.maxPain,
     eliminated: p.eliminated,
@@ -522,6 +575,7 @@ function startRound(room: Room, resetScores: boolean, playWhistle: boolean): voi
     p.eliminated = false;
     p.eliminatedAt = 0;
     p.drivingCar = false;
+    p.ridingSheep = false;
     if (resetScores) {
       p.score = 0;
       p.kills = 0;
@@ -533,6 +587,7 @@ function startRound(room: Room, resetScores: boolean, playWhistle: boolean): voi
   room.remainingSec = room.config.roundDurationSec;
   room.lastRoundSummary = null;
   room.carState = createDefaultCarState();
+  room.sheepState = createDefaultSheepState();
 
   broadcastRoom(room, {
     type: 'round:start',
@@ -848,6 +903,27 @@ function leaveCurrentRoom(ws: WebSocket): void {
     });
   }
 
+  for (const s of room.sheepState) {
+    if (s.ownerId === meta.playerId) {
+      s.mode = 'ground';
+      s.ownerId = null;
+      s.x = existing?.x ?? s.x;
+      s.y = existing?.y ?? s.y;
+      s.z = existing?.z ?? s.z;
+      s.yaw = existing?.yaw ?? s.yaw;
+      broadcastRoom(room, {
+        type: 'sheep:event',
+        event: 'dismount',
+        playerId: meta.playerId,
+        slot: s.slot,
+        x: s.x,
+        y: s.y,
+        z: s.z,
+        yaw: s.yaw,
+      });
+    }
+  }
+
   if (room.players.size < 2) {
     clearRoomTimers(room);
     room.roundPhase = 'playing';
@@ -859,6 +935,7 @@ function leaveCurrentRoom(ws: WebSocket): void {
       p.eliminated = false;
       p.eliminatedAt = 0;
       p.drivingCar = false;
+      p.ridingSheep = false;
     }
   }
 
@@ -903,6 +980,7 @@ function createInitialPlayer(
     heldKind: 'knife',
     aiming: false,
     drivingCar: false,
+    ridingSheep: false,
     pain: 0,
     maxPain,
     eliminated: false,
@@ -928,6 +1006,7 @@ function sendRoomJoinedState(room: Room, self: ServerPlayer): void {
     config: room.config,
     match: serializeMatchState(room),
     carState: { ...room.carState },
+    sheepState: room.sheepState.map((s) => ({ ...s })),
     players: Array.from(room.players.values()).map(serializePlayer),
   });
 }
@@ -1043,7 +1122,12 @@ async function startServer(): Promise<void> {
 
       if (msg.type === 'matchmaking:join') {
         const modeRaw = msg.mode;
-        if (modeRaw !== '1v1' && modeRaw !== '2v2' && modeRaw !== '3v3') {
+        if (
+          modeRaw !== '1v1' &&
+          modeRaw !== '2v2' &&
+          modeRaw !== '3v3' &&
+          modeRaw !== '1v1_knife'
+        ) {
           sendJson(ws, { type: 'room:error', message: 'Mode de matchmaking invalide.' });
           return;
         }
@@ -1078,6 +1162,7 @@ async function startServer(): Promise<void> {
             lastRoundSummary: null,
             hadMultiplayerMatch: matchedEntries.length >= 2,
             carState: createDefaultCarState(),
+            sheepState: createDefaultSheepState(),
             timerInterval: null,
             phaseTimeout: null,
             pendingElimTimer: null,
@@ -1150,6 +1235,7 @@ async function startServer(): Promise<void> {
           lastRoundSummary: null,
           hadMultiplayerMatch: false,
           carState: createDefaultCarState(),
+          sheepState: createDefaultSheepState(),
           timerInterval: null,
           phaseTimeout: null,
           pendingElimTimer: null,
@@ -1347,6 +1433,7 @@ async function startServer(): Promise<void> {
           typeof msg.heldKind === 'string' ? msg.heldKind.slice(0, 24) : null;
         sender.aiming = Boolean(msg.aiming);
         sender.drivingCar = Boolean(msg.drivingCar);
+        sender.ridingSheep = Boolean(msg.ridingSheep);
 
         broadcastRoom(
           room,
@@ -1414,6 +1501,113 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (msg.type === 'sheep:event') {
+        const event = typeof msg.event === 'string' ? msg.event.slice(0, 24) : '';
+        if (event === 'batch_spawn') {
+          if (sender.id !== room.hostId) return;
+          const rawEntries = Array.isArray(msg.entries) ? msg.entries : [];
+          const cleanEntries: { slot: 0 | 1; x: number; y: number; z: number; yaw: number }[] = [];
+          room.sheepState = createDefaultSheepState();
+          for (const item of rawEntries.slice(0, 2)) {
+            if (!item || typeof item !== 'object') continue;
+            const rec = item as Record<string, unknown>;
+            const slotIdx: 0 | 1 = Number(rec.slot) === 1 ? 1 : 0;
+            const entry = {
+              slot: slotIdx,
+              x: clampFinite(rec.x, -80, 80, 0),
+              y: clampFinite(rec.y, -25, 40, 0),
+              z: clampFinite(rec.z, -80, 80, 0),
+              yaw: clampFinite(rec.yaw, -100, 100, 0),
+            };
+            room.sheepState[slotIdx] = {
+              mode: 'ground',
+              ownerId: null,
+              ...entry,
+            };
+            cleanEntries.push(entry);
+          }
+          broadcastRoom(
+            room,
+            {
+              type: 'sheep:event',
+              event: 'batch_spawn',
+              playerId: sender.id,
+              entries: cleanEntries,
+            },
+            sender.id,
+          );
+          return;
+        }
+        if (event === 'mount') {
+          const slotIdx: 0 | 1 = Number(msg.slot) === 1 ? 1 : 0;
+          const slot = room.sheepState[slotIdx];
+          if (slot.mode === 'ridden' && slot.ownerId && slot.ownerId !== sender.id) {
+            return;
+          }
+          slot.mode = 'ridden';
+          slot.ownerId = sender.id;
+          sender.ridingSheep = true;
+          broadcastRoom(
+            room,
+            {
+              type: 'sheep:event',
+              event: 'mount',
+              playerId: sender.id,
+              slot: slotIdx,
+            },
+            sender.id,
+          );
+          return;
+        }
+        if (event === 'dismount') {
+          const slotIdx: 0 | 1 = Number(msg.slot) === 1 ? 1 : 0;
+          const slot = room.sheepState[slotIdx];
+          if (slot.ownerId && slot.ownerId !== sender.id) return;
+          const x = clampFinite(msg.x, -80, 80, sender.x);
+          const y = clampFinite(msg.y, -25, 40, sender.y);
+          const z = clampFinite(msg.z, -80, 80, sender.z);
+          const yaw = clampFinite(msg.yaw, -100, 100, sender.yaw);
+          slot.mode = 'ground';
+          slot.ownerId = null;
+          slot.x = x;
+          slot.y = y;
+          slot.z = z;
+          slot.yaw = yaw;
+          sender.ridingSheep = false;
+          broadcastRoom(
+            room,
+            {
+              type: 'sheep:event',
+              event: 'dismount',
+              playerId: sender.id,
+              slot: slotIdx,
+              x,
+              y,
+              z,
+              yaw,
+            },
+            sender.id,
+          );
+          return;
+        }
+        if (event === 'hide_all') {
+          if (sender.id !== room.hostId) return;
+          room.sheepState = createDefaultSheepState();
+          for (const p of room.players.values()) p.ridingSheep = false;
+          broadcastRoom(
+            room,
+            {
+              type: 'sheep:event',
+              event: 'hide_all',
+              playerId: sender.id,
+            },
+            sender.id,
+          );
+          return;
+        }
+        return;
+      }
+
       if (msg.type === 'player:action') {
         const action = typeof msg.action === 'string' ? msg.action.slice(0, 32) : '';
         if (!action) return;
@@ -1478,6 +1672,27 @@ async function startServer(): Promise<void> {
           victim.eliminated = true;
           victim.eliminatedAt = Date.now();
           victim.drivingCar = false;
+          victim.ridingSheep = false;
+          for (const s of room.sheepState) {
+            if (s.ownerId === victim.id) {
+              s.mode = 'ground';
+              s.ownerId = null;
+              s.x = victim.x;
+              s.y = victim.y;
+              s.z = victim.z;
+              s.yaw = victim.yaw;
+              broadcastRoom(room, {
+                type: 'sheep:event',
+                event: 'dismount',
+                playerId: victim.id,
+                slot: s.slot,
+                x: s.x,
+                y: s.y,
+                z: s.z,
+                yaw: s.yaw,
+              });
+            }
+          }
           victim.deaths += 1;
           if (sender.id !== victim.id) {
             sender.kills += 1;
@@ -1543,6 +1758,27 @@ async function startServer(): Promise<void> {
           sender.eliminated = true;
           sender.eliminatedAt = Date.now();
           sender.drivingCar = false;
+          sender.ridingSheep = false;
+          for (const s of room.sheepState) {
+            if (s.ownerId === sender.id) {
+              s.mode = 'ground';
+              s.ownerId = null;
+              s.x = sender.x;
+              s.y = sender.y;
+              s.z = sender.z;
+              s.yaw = sender.yaw;
+              broadcastRoom(room, {
+                type: 'sheep:event',
+                event: 'dismount',
+                playerId: sender.id,
+                slot: s.slot,
+                x: s.x,
+                y: s.y,
+                z: s.z,
+                yaw: s.yaw,
+              });
+            }
+          }
           sender.deaths += 1;
         }
         broadcastRoom(room, {

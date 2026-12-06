@@ -5,7 +5,12 @@ import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
 import type { RandomProp, RandomPropManager } from './props';
 import type { RemotePlayerHit, RemotePlayerManager } from './remotePlayers';
-import { pickSeparatedSpot, scanRoomSpawnPools, type RoomSpawnPools } from './spawn';
+import {
+  pickRoomItemSpot,
+  scanRoomSpawnPools,
+  type DiningRoomTableBudget,
+  type RoomSpawnPools,
+} from './spawn';
 import type { HeldPose } from './types';
 import type { LoadedMap } from './world';
 import dartUrl from './Objet/utiliter/dart.glb?url';
@@ -94,6 +99,7 @@ export class DartProp {
     isSoftwareGl: boolean,
     avoidSpots: THREE.Vector3[] = [],
     pools?: RoomSpawnPools,
+    tableBudget?: DiningRoomTableBudget,
   ): Promise<DartProp> {
     const dart = new DartProp();
     const { gltf, fromCache } = await loadCachedGltf(dartUrl);
@@ -254,7 +260,7 @@ export class DartProp {
     }
 
     const activePools = pools ?? scanRoomSpawnPools(map);
-    dart.randomizeSpawn(activePools, map, avoidSpots);
+    dart.randomizeSpawn(activePools, map, avoidSpots, tableBudget);
     dart.resetToGround(scene);
 
     dart.disposables.push({
@@ -280,6 +286,7 @@ export class DartProp {
     pools: RoomSpawnPools,
     map: LoadedMap,
     avoidSpots: THREE.Vector3[],
+    tableBudget?: DiningRoomTableBudget,
   ): void {
     const sp = map.spawnPoint;
     const fallback = new THREE.Vector3(
@@ -287,12 +294,11 @@ export class DartProp {
       sp.y,
       sp.z - 1.3 - Math.random() * 1.1,
     );
-    const spot = pickSeparatedSpot(
-      [pools.tableSpots, pools.floorSpots],
-      avoidSpots,
-      0.85,
+    const spot = pickRoomItemSpot(pools, map, avoidSpots, {
+      minSeparation: 0.78,
       fallback,
-    );
+      tableBudget,
+    });
     this.spawnX = spot.x;
     this.spawnY = spot.y + 0.025;
     this.spawnZ = spot.z;

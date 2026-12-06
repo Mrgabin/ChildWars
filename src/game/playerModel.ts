@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { loadCachedGltf } from './assetCache';
+import { createSheepVisualRig, type SheepPrototype, type SheepVisualRig } from './sheep';
 import type { HeldPose } from './types';
 
 const characterGlob = import.meta.glob('./Objet/personnage/**/*.{glb,GLB}', {
@@ -189,6 +190,7 @@ export interface PlayerRigInstance {
     heldKind: string | null,
     aiming: boolean,
     eliminated: boolean,
+    ridingSheep?: boolean,
   ) => void;
   getHitVolumes: (
     outHeadCenter: THREE.Vector3,
@@ -828,6 +830,7 @@ export async function loadCharacterPrototype(
 export function createPlayerRigInstance(
   proto: CharacterPrototype,
   isSoftwareGl: boolean,
+  sheepProto?: SheepPrototype | null,
 ): PlayerRigInstance {
   const root = new THREE.Group();
   const { layout } = proto;
@@ -918,6 +921,17 @@ export function createPlayerRigInstance(
   modelPivot.add(skinnedMesh);
   root.add(modelPivot);
 
+  const sheepRig: SheepVisualRig | null = sheepProto
+    ? createSheepVisualRig(sheepProto, isSoftwareGl)
+    : null;
+  if (sheepRig) {
+    sheepRig.root.visible = false;
+    sheepRig.root.traverse((obj) => {
+      obj.raycast = () => {};
+    });
+    root.add(sheepRig.root);
+  }
+
   // Floating overhead nameplate + pain bar
   const tagCanvas = document.createElement('canvas');
   tagCanvas.width = 256;
@@ -1007,6 +1021,7 @@ export function createPlayerRigInstance(
     heldKind: string | null,
     aiming: boolean,
     eliminated: boolean,
+    ridingSheep = false,
   ) => {
     if (eliminated) {
       root.visible = false;
@@ -1014,12 +1029,20 @@ export function createPlayerRigInstance(
     }
     root.visible = true;
 
-    crouchBlend = THREE.MathUtils.damp(crouchBlend, crouching ? 1 : 0, 14, dt);
+    if (sheepRig) {
+      sheepRig.root.visible = ridingSheep;
+      if (ridingSheep) {
+        sheepRig.updateAnimation(dt, horizSpeed, grounded, true);
+      }
+    }
+
+    const effectiveCrouch = crouching && !ridingSheep;
+    crouchBlend = THREE.MathUtils.damp(crouchBlend, effectiveCrouch ? 1 : 0, 14, dt);
     airBlend = THREE.MathUtils.damp(airBlend, grounded ? 0 : 1, 14, dt);
     const movingRatio = Math.min(1, horizSpeed / 5.2);
     speedBlend = THREE.MathUtils.damp(speedBlend, movingRatio, 12, dt);
 
-    const strideRate = sprinting ? 14.5 : crouching ? 7.5 : 10.5;
+    const strideRate = ridingSheep ? 16.0 : sprinting ? 14.5 : effectiveCrouch ? 7.5 : 10.5;
     if (horizSpeed > 0.25 && grounded) {
       gaitPhase += dt * strideRate * (0.45 + 0.55 * Math.min(1.5, horizSpeed / 5.5));
     } else if (grounded) {
@@ -1027,59 +1050,80 @@ export function createPlayerRigInstance(
     }
 
     const swingAmp =
-      (sprinting ? 0.85 : crouching ? 0.45 : 0.62) * speedBlend * (1 - airBlend * 0.75);
+      (sprinting ? 0.85 : effectiveCrouch ? 0.45 : 0.62) * speedBlend * (1 - airBlend * 0.75);
     const stride = Math.sin(gaitPhase);
     const bob =
       Math.abs(Math.sin(gaitPhase)) *
-      (sprinting ? 0.065 : 0.035) *
+      (ridingSheep ? 0.055 : sprinting ? 0.065 : 0.035) *
       speedBlend *
       (1 - airBlend);
 
+    const mountYOffset = ridingSheep ? 0.42 : 0;
+    modelPivot.position.y = currentPose.posY + mountYOffset;
+
     // Hips height & crouch squat (articulated knees squat cleanly without burying shins)
     const crouchDropFrac = layout.hasShins ? 0.36 : 0.52;
-    hips.position.y =
-      baseHipsY - crouchBlend * (baseHipsY * crouchDropFrac) + bob + airBlend * 0.06;
-    const hipTwist = Math.cos(gaitPhase) * (sprinting ? 0.11 : 0.07) * speedBlend * (1 - airBlend);
+    hips.position.y = ridingSheep
+      ? baseHipsY * 0.90 + (grounded ? bob : 0.03)
+      : baseHipsY - crouchBlend * (baseHipsY * crouchDropFrac) + bob + airBlend * 0.06;
+    const hipTwist = ridingSheep
+      ? 0
+      : Math.cos(gaitPhase) * (sprinting ? 0.11 : 0.07) * speedBlend * (1 - airBlend);
     hips.rotation.y = hipTwist;
 
     // Spine lean (model faces -Z, so negative X rotation leans forward) + subtle counter-twist
     const idleTime = performance.now() * 0.0026;
     const idleBreath = Math.sin(idleTime) * 0.024;
-    spine.rotation.x =
-      -(crouchBlend * 0.32 + (sprinting && speedBlend > 0.4 ? 0.20 : 0) + idleBreath);
+    spine.rotation.x = -(
+      crouchBlend * 0.32 +
+      ((sprinting || ridingSheep) && speedBlend > 0.4 ? 0.20 : 0) +
+      idleBreath
+    );
     spine.rotation.y = -hipTwist * 0.62;
 
     // Head tracks player's vertical look pitch cleanly (+pitch looks up toward +Y/-Z)
     head.rotation.x = THREE.MathUtils.clamp(pitch * 0.68, -0.75, 0.75) - spine.rotation.x * 0.45;
     head.rotation.y = -hipTwist * 0.25;
-    nameSprite.position.y = (2.02 - crouchBlend * 0.60) * currentPose.scale + currentPose.posY;
+    nameSprite.position.y =
+      (2.02 - crouchBlend * 0.60) * currentPose.scale + currentPose.posY + mountYOffset;
 
-    // Legs (thighs + articulated knees when present)
-    if (layout.hasShins) {
-      const crouchThighTilt = crouchBlend * 0.64;
-      leftLeg.rotation.x = stride * swingAmp + crouchThighTilt + airBlend * 0.42;
-      rightLeg.rotation.x = -stride * swingAmp + crouchThighTilt - airBlend * 0.22;
-
-      const leftSwingKnee = -Math.max(0, Math.sin(gaitPhase + 0.65)) * (sprinting ? 0.98 : 0.60) * speedBlend;
-      const rightSwingKnee = -Math.max(0, -Math.sin(gaitPhase + 0.65)) * (sprinting ? 0.98 : 0.60) * speedBlend;
-      const crouchKnee = -crouchBlend * 1.12;
-      const idleKnee = -0.04 * (1 - speedBlend);
-      leftShin.rotation.x = THREE.MathUtils.clamp(
-        leftSwingKnee + crouchKnee + idleKnee - airBlend * 0.72,
-        -1.55,
-        0,
-      );
-      rightShin.rotation.x = THREE.MathUtils.clamp(
-        rightSwingKnee + crouchKnee + idleKnee - airBlend * 0.44,
-        -1.55,
-        0,
-      );
+    // Legs (seated straddle on sheep, or walk/sprint/crouch stride)
+    if (ridingSheep) {
+      leftLeg.rotation.x = 0.78 + bob * 0.35;
+      rightLeg.rotation.x = 0.78 + bob * 0.35;
+      leftLeg.rotation.z = -0.32;
+      rightLeg.rotation.z = 0.32;
+      leftShin.rotation.x = layout.hasShins ? -0.92 : 0;
+      rightShin.rotation.x = layout.hasShins ? -0.92 : 0;
     } else {
-      const crouchKneeTilt = crouchBlend * 0.58;
-      leftLeg.rotation.x = stride * swingAmp + crouchKneeTilt + airBlend * 0.38;
-      rightLeg.rotation.x = -stride * swingAmp + crouchKneeTilt - airBlend * 0.28;
-      leftShin.rotation.x = 0;
-      rightShin.rotation.x = 0;
+      leftLeg.rotation.z = 0;
+      rightLeg.rotation.z = 0;
+      if (layout.hasShins) {
+        const crouchThighTilt = crouchBlend * 0.64;
+        leftLeg.rotation.x = stride * swingAmp + crouchThighTilt + airBlend * 0.42;
+        rightLeg.rotation.x = -stride * swingAmp + crouchThighTilt - airBlend * 0.22;
+
+        const leftSwingKnee = -Math.max(0, Math.sin(gaitPhase + 0.65)) * (sprinting ? 0.98 : 0.60) * speedBlend;
+        const rightSwingKnee = -Math.max(0, -Math.sin(gaitPhase + 0.65)) * (sprinting ? 0.98 : 0.60) * speedBlend;
+        const crouchKnee = -crouchBlend * 1.12;
+        const idleKnee = -0.04 * (1 - speedBlend);
+        leftShin.rotation.x = THREE.MathUtils.clamp(
+          leftSwingKnee + crouchKnee + idleKnee - airBlend * 0.72,
+          -1.55,
+          0,
+        );
+        rightShin.rotation.x = THREE.MathUtils.clamp(
+          rightSwingKnee + crouchKnee + idleKnee - airBlend * 0.44,
+          -1.55,
+          0,
+        );
+      } else {
+        const crouchKneeTilt = crouchBlend * 0.58;
+        leftLeg.rotation.x = stride * swingAmp + crouchKneeTilt + airBlend * 0.38;
+        rightLeg.rotation.x = -stride * swingAmp + crouchKneeTilt - airBlend * 0.28;
+        leftShin.rotation.x = 0;
+        rightShin.rotation.x = 0;
+      }
     }
 
     // Arms (opposite swing + raised aiming/weapon hold pose forward toward -Z + A-pose rest correction)
@@ -1166,6 +1210,7 @@ export function createPlayerRigInstance(
   };
 
   const dispose = () => {
+    sheepRig?.dispose();
     root.removeFromParent();
     if (Array.isArray(mat)) {
       for (const m of mat) m.dispose();

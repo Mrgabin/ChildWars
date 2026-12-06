@@ -2,7 +2,12 @@ import * as THREE from 'three';
 import { loadCachedGltf } from './assetCache';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
-import { pickSeparatedSpot, scanRoomSpawnPools, type RoomSpawnPools } from './spawn';
+import {
+  pickRoomItemSpot,
+  scanRoomSpawnPools,
+  type DiningRoomTableBudget,
+  type RoomSpawnPools,
+} from './spawn';
 import type { HeldPose } from './types';
 import type { LoadedMap } from './world';
 import bombUrl from './Objet/utiliter/bomb.glb?url';
@@ -217,6 +222,7 @@ export class BombProp {
     avoidSpots: THREE.Vector3[] = [],
     pools?: RoomSpawnPools,
     preferTable = false,
+    tableBudget?: DiningRoomTableBudget,
   ): Promise<BombProp> {
     const bomb = new BombProp();
     const proto = await BombProp.getOrLoadPrototype(maxAnisotropy, isSoftwareGl);
@@ -248,7 +254,7 @@ export class BombProp {
     }
 
     const activePools = pools ?? scanRoomSpawnPools(map);
-    bomb.randomizeSpawn(activePools, map, avoidSpots, preferTable);
+    bomb.randomizeSpawn(activePools, map, avoidSpots, preferTable, tableBudget);
     bomb.resetToGround(scene);
 
     return bomb;
@@ -258,7 +264,8 @@ export class BombProp {
     pools: RoomSpawnPools,
     map: LoadedMap,
     avoidSpots: THREE.Vector3[],
-    preferTable = false,
+    _preferTable = false,
+    tableBudget?: DiningRoomTableBudget,
   ): void {
     const sp = map.spawnPoint;
     const fallback = new THREE.Vector3(
@@ -266,11 +273,11 @@ export class BombProp {
       sp.y,
       sp.z - 1.1 - Math.random() * 1.4,
     );
-    const orderedPools = preferTable
-      ? [pools.tableSpots, pools.floorSpots]
-      : [pools.floorSpots, pools.tableSpots];
-    const minSep = preferTable ? 0.55 : 1.15;
-    const spot = pickSeparatedSpot(orderedPools, avoidSpots, minSep, fallback);
+    const spot = pickRoomItemSpot(pools, map, avoidSpots, {
+      minSeparation: 0.8,
+      fallback,
+      tableBudget,
+    });
     this.spawnX = spot.x;
     this.spawnY = spot.y + BombProp.REST_HALF_HEIGHT;
     this.spawnZ = spot.z;
