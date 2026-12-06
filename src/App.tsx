@@ -14,6 +14,7 @@ import {
   DEFAULT_WOODGUN_HELD_POSE,
 } from './game/item';
 import { DEFAULT_KNIFE_HELD_POSE } from './game/knife';
+import { DEFAULT_MINICAR_HELD_POSE } from './game/minicar';
 import {
   AVAILABLE_SKINS,
   DEFAULT_CHARACTER_POSE,
@@ -61,6 +62,7 @@ const WEAPON_DISPLAY_NAMES: Record<string, string> = {
   knife: 'Couteau',
   bomb: 'Grenade',
   dart: 'Fléchette',
+  minicar: 'Mini voiture',
 };
 
 function formatKeyLabel(e: KeyboardEvent): string {
@@ -167,6 +169,9 @@ export default function App() {
     reloadingWaterGun: false,
     bombArmed: false,
     bombFuseRemaining: 0,
+    drivingCar: false,
+    carFuseRemaining: 0,
+    carSpeed: 0,
     playerPain: 0,
     playerMaxPain: 200,
     damageFlash: 0,
@@ -199,6 +204,7 @@ export default function App() {
     knife: { held: { ...DEFAULT_KNIFE_HELD_POSE }, aim: { ...DEFAULT_KNIFE_HELD_POSE } },
     bomb: { held: { ...DEFAULT_BOMB_HELD_POSE }, aim: { ...DEFAULT_BOMB_HELD_POSE } },
     dart: { held: { ...DEFAULT_DART_HELD_POSE }, aim: { ...DEFAULT_DART_HELD_POSE } },
+    minicar: { held: { ...DEFAULT_MINICAR_HELD_POSE }, aim: { ...DEFAULT_MINICAR_HELD_POSE } },
   }));
   const [audioVolumes, setAudioVolumes] = useState<AudioVolumes>(() => ({
     ...DEFAULT_AUDIO_VOLUMES,
@@ -303,17 +309,19 @@ export default function App() {
           ? DEFAULT_BOMB_HELD_POSE
           : kind === 'dart'
             ? DEFAULT_DART_HELD_POSE
-            : kind === 'woodgun'
-              ? slot === 'aim'
-                ? DEFAULT_WOODGUN_AIM_POSE
-                : DEFAULT_WOODGUN_HELD_POSE
-              : kind === 'nerfgun'
+            : kind === 'minicar'
+              ? DEFAULT_MINICAR_HELD_POSE
+              : kind === 'woodgun'
                 ? slot === 'aim'
-                  ? DEFAULT_NERFGUN_AIM_POSE
-                  : DEFAULT_NERFGUN_HELD_POSE
-                : slot === 'aim'
-                  ? DEFAULT_AIM_POSE
-                  : DEFAULT_HELD_POSE;
+                  ? DEFAULT_WOODGUN_AIM_POSE
+                  : DEFAULT_WOODGUN_HELD_POSE
+                : kind === 'nerfgun'
+                  ? slot === 'aim'
+                    ? DEFAULT_NERFGUN_AIM_POSE
+                    : DEFAULT_NERFGUN_HELD_POSE
+                  : slot === 'aim'
+                    ? DEFAULT_AIM_POSE
+                    : DEFAULT_HELD_POSE;
     const nextPose = { ...base };
     if (slot === 'aim') {
       engineRef.current?.setAimPose(kind, nextPose);
@@ -1620,7 +1628,7 @@ export default function App() {
           </AnimatePresence>
 
           {/* Crosshair + headshot/body hitmarker */}
-          {isRoundPlaying && (
+          {isRoundPlaying && !hudState.drivingCar && (
           <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 opacity-90">
             <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">
               <circle cx="13" cy="13" r="1.5" fill="#f8fafc" />
@@ -1694,10 +1702,54 @@ export default function App() {
           )}
 
           {/* Armed bomb countdown alert */}
-          {hudState.bombArmed && (
+          {hudState.bombArmed && !hudState.drivingCar && (
             <div className="absolute left-1/2 top-[62%] -translate-x-1/2 px-3.5 py-1 rounded bg-red-950/90 border border-red-400/80 text-xs font-mono font-bold text-red-200 whitespace-nowrap">
               Grenade dégoupillée · {hudState.bombFuseRemaining.toFixed(1)}s
               {hudState.heldWeaponKind === 'bomb' ? ' · [Clic G] Lancer' : ''}
+            </div>
+          )}
+
+          {/* Kamikaze RC Mini Car cockpit overlay */}
+          {hudState.drivingCar && (
+            <div className="absolute inset-0 pointer-events-none flex flex-col items-center justify-between py-16">
+              <div className="mt-8 flex flex-col items-center gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="px-2.5 py-0.5 rounded bg-orange-600/90 border border-orange-300/80 text-[11px] font-black uppercase tracking-widest text-white shadow-lg">
+                    MINI VOITURE KAMIKAZE
+                  </span>
+                  <span className="px-2.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-400/70 text-[10px] font-bold uppercase tracking-wider text-emerald-200">
+                    INVULNÉRABLE · PERSONNAGE MASQUÉ
+                  </span>
+                </div>
+                <div className="w-72 rounded-lg bg-slate-950/90 border border-orange-500/75 px-3.5 py-2 shadow-2xl space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-mono">
+                    <span className="text-orange-200 font-semibold">EXPLOSION DANS</span>
+                    <span
+                      className={`text-base font-black tabular-nums ${
+                        hudState.carFuseRemaining <= 1.5
+                          ? 'text-red-400 animate-pulse'
+                          : 'text-amber-300'
+                      }`}
+                    >
+                      {hudState.carFuseRemaining.toFixed(1)}s / 5.0s
+                    </span>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-75 ${
+                        hudState.carFuseRemaining <= 1.5 ? 'bg-red-500' : 'bg-orange-400'
+                      }`}
+                      style={{
+                        width: `${Math.max(0, Math.min(100, (hudState.carFuseRemaining / 5) * 100))}%`,
+                      }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] font-mono text-slate-300">
+                    <span>Vitesse: {Math.round(hudState.carSpeed * 12)} km/h</span>
+                    <span className="text-amber-200">Dégât conducteur: 1</span>
+                  </div>
+                </div>
+              </div>
             </div>
           )}
 
@@ -1781,27 +1833,31 @@ export default function App() {
           )}
 
           <div className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded bg-slate-950/75 border border-slate-700/60 text-[11px] text-slate-200 whitespace-nowrap">
-            {hudState.calibratingCharacter
-              ? `Réglage Personnage 3D · Glisser pour tourner · Molette zoom · [${keyBindings.calibrate.label}] Fermer et reprendre`
-              : hudState.calibratingGun
-                ? `Réglage actif${isGunKind ? ' · Clic droit Visée/Normal' : ''} · [${keyBindings.calibrate.label}] Fermer et reprendre la vue`
-                : hudState.calibratingProp
-                  ? `Réglage de la taille actif · [${keyBindings.calibrate.label}] Fermer et reprendre la vue`
-                  : hudState.heldWeaponKind === 'knife'
-                    ? `Couteau · [Clic G] Couper · ${hudState.slot2Label ? `[${keyBindings.slot2.label}] ${hudState.slot2Label}` : `[${keyBindings.slot2.label}] Mains vides · [${keyBindings.pickup.label}] Ramasser`} · [${keyBindings.calibrate.label}] Ajuster · Échap Pause`
-                    : hudState.heldWeaponKind === 'bomb'
-                      ? `Grenade · ${hudState.bombArmed ? '[Clic G] Lancer' : '[Clic G] Dégoupiller'} · [${keyBindings.slot1.label}] Couteau · [${keyBindings.drop.label}] Lâcher · [${keyBindings.calibrate.label}] Ajuster`
-                      : hudState.heldWeaponKind === 'dart'
-                        ? `Fléchette (1 lancer) · [Clic G] Lancer · [${keyBindings.slot1.label}] Couteau · [${keyBindings.drop.label}] Lâcher · [${keyBindings.calibrate.label}] Ajuster`
-                        : hudState.heldWeaponKind === 'watergun' ||
-                            hudState.heldWeaponKind === 'woodgun' ||
-                            hudState.heldWeaponKind === 'nerfgun'
-                          ? `${hudState.aimingGun ? 'Visée active' : hudState.heldItemLabel} · [Clic G] Tirer · [Clic D] Viser (${hudState.aimMode === 'hold' ? 'Maintenir' : 'Basculer'}) · [${keyBindings.reload.label}] Recharger · [${keyBindings.drop.label}] Lâcher · [${keyBindings.slot1.label}] Couteau`
-                          : hudState.heldItemLabel
-                            ? `${hudState.heldItemLabel} en main · [Clic G] Lancer · [${keyBindings.drop.label}] Lâcher · [${keyBindings.slot1.label}] Couteau · [${keyBindings.calibrate.label}] Taille`
-                            : hudState.pointerLocked
-                              ? `Mains vides · [${keyBindings.calibrate.label}] Régler perso 3D · [${keyBindings.pickup.label}] Ramasser · [${keyBindings.slot1.label}] Couteau · Échap Pause`
-                              : `Mains vides · Cliquez pour orienter · [${keyBindings.calibrate.label}] Régler perso 3D · [${keyBindings.pickup.label}] Ramasser`}
+            {hudState.drivingCar
+              ? `Conduire [${keyBindings.forward.label}/${keyBindings.backward.label}/${keyBindings.left.label}/${keyBindings.right.label} + Souris] · Turbo [${keyBindings.sprint.label}] · Saut [${keyBindings.jump.label}] · Explosion auto à 0.0s (1 dégât subi)`
+              : hudState.calibratingCharacter
+                ? `Réglage Personnage 3D · Glisser pour tourner · Molette zoom · [${keyBindings.calibrate.label}] Fermer et reprendre`
+                : hudState.calibratingGun
+                  ? `Réglage actif${isGunKind ? ' · Clic droit Visée/Normal' : ''} · [${keyBindings.calibrate.label}] Fermer et reprendre la vue`
+                  : hudState.calibratingProp
+                    ? `Réglage de la taille actif · [${keyBindings.calibrate.label}] Fermer et reprendre la vue`
+                    : hudState.heldWeaponKind === 'knife'
+                      ? `Couteau · [Clic G] Couper · ${hudState.slot2Label ? `[${keyBindings.slot2.label}] ${hudState.slot2Label}` : `[${keyBindings.slot2.label}] Mains vides · [${keyBindings.pickup.label}] Ramasser`} · [${keyBindings.calibrate.label}] Ajuster · Échap Pause`
+                      : hudState.heldWeaponKind === 'bomb'
+                        ? `Grenade · ${hudState.bombArmed ? '[Clic G] Lancer' : '[Clic G] Dégoupiller'} · [${keyBindings.slot1.label}] Couteau · [${keyBindings.drop.label}] Lâcher · [${keyBindings.calibrate.label}] Ajuster`
+                        : hudState.heldWeaponKind === 'dart'
+                          ? `Fléchette (1 lancer) · [Clic G] Lancer · [${keyBindings.slot1.label}] Couteau · [${keyBindings.drop.label}] Lâcher · [${keyBindings.calibrate.label}] Ajuster`
+                          : hudState.heldWeaponKind === 'minicar'
+                            ? `Mini voiture RC · [Clic G] Conduire (explosion 5s kamikaze) · [${keyBindings.slot1.label}] Couteau · [${keyBindings.drop.label}] Lâcher · [${keyBindings.calibrate.label}] Ajuster`
+                            : hudState.heldWeaponKind === 'watergun' ||
+                                hudState.heldWeaponKind === 'woodgun' ||
+                                hudState.heldWeaponKind === 'nerfgun'
+                              ? `${hudState.aimingGun ? 'Visée active' : hudState.heldItemLabel} · [Clic G] Tirer · [Clic D] Viser (${hudState.aimMode === 'hold' ? 'Maintenir' : 'Basculer'}) · [${keyBindings.reload.label}] Recharger · [${keyBindings.drop.label}] Lâcher · [${keyBindings.slot1.label}] Couteau`
+                              : hudState.heldItemLabel
+                                ? `${hudState.heldItemLabel} en main · [Clic G] Lancer · [${keyBindings.drop.label}] Lâcher · [${keyBindings.slot1.label}] Couteau · [${keyBindings.calibrate.label}] Taille`
+                                : hudState.pointerLocked
+                                  ? `Mains vides · [${keyBindings.calibrate.label}] Régler perso 3D · [${keyBindings.pickup.label}] Ramasser · [${keyBindings.slot1.label}] Couteau · Échap Pause`
+                                  : `Mains vides · Cliquez pour orienter · [${keyBindings.calibrate.label}] Régler perso 3D · [${keyBindings.pickup.label}] Ramasser`}
           </div>
         </div>
       )}

@@ -105,6 +105,11 @@ export class SoundEngine {
   private activeMoveGain: GainNode | null = null;
   private activeMoveMode: MovementAudioMode = 'idle';
 
+  private carMotorOsc: OscillatorNode | null = null;
+  private carMotorSubOsc: OscillatorNode | null = null;
+  private carMotorFilter: BiquadFilterNode | null = null;
+  private carMotorGain: GainNode | null = null;
+
   constructor() {
     if (typeof window !== 'undefined') {
       this.ambientAudio = this.createTrack(familyDinnerUrl, true, this.volumes.ambiance);
@@ -538,6 +543,151 @@ export class SoundEngine {
     this.playDecodedOrFallback(bombExplosionUrl, this.volumes.armes);
   }
 
+  public playCarActivate(): void {
+    const ctx = this.ensureSfxContext();
+    if (!ctx) return;
+    const vol = Math.max(0, Math.min(1, this.volumes.objets));
+    if (vol <= 0.001) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(520, now);
+    osc.frequency.exponentialRampToValueAtTime(980, now + 0.08);
+    osc.frequency.setValueAtTime(1180, now + 0.09);
+    osc.frequency.exponentialRampToValueAtTime(1560, now + 0.16);
+    gain.gain.setValueAtTime(0.18 * vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.21);
+  }
+
+  public updateCarMotorAudio(active: boolean, speedRatio: number): void {
+    if (!active || !this.unlocked || this.disposed) {
+      this.stopCarMotorAudio();
+      return;
+    }
+    const vol = Math.max(0, Math.min(1, this.volumes.objets));
+    if (vol <= 0.001) {
+      this.stopCarMotorAudio();
+      return;
+    }
+    const ctx = this.ensureSfxContext();
+    if (!ctx) return;
+
+    const ratio = Math.max(0, Math.min(1.2, speedRatio));
+    const now = ctx.currentTime;
+    if (!this.carMotorOsc || !this.carMotorSubOsc || !this.carMotorGain || !this.carMotorFilter) {
+      const osc = ctx.createOscillator();
+      const subOsc = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+
+      osc.type = 'triangle';
+      subOsc.type = 'sawtooth';
+      filter.type = 'lowpass';
+      filter.Q.setValueAtTime(2.4, now);
+      filter.frequency.setValueAtTime(720, now);
+
+      gain.gain.setValueAtTime(0.001, now);
+      osc.connect(filter);
+      subOsc.connect(filter);
+      filter.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      subOsc.start(now);
+
+      this.carMotorOsc = osc;
+      this.carMotorSubOsc = subOsc;
+      this.carMotorFilter = filter;
+      this.carMotorGain = gain;
+    }
+
+    this.carMotorOsc.frequency.setTargetAtTime(135 + ratio * 285, now, 0.04);
+    this.carMotorSubOsc.frequency.setTargetAtTime(68 + ratio * 142, now, 0.04);
+    this.carMotorFilter.frequency.setTargetAtTime(520 + ratio * 1350, now, 0.04);
+    this.carMotorGain.gain.setTargetAtTime((0.028 + ratio * 0.085) * vol, now, 0.045);
+  }
+
+  private stopCarMotorAudio(): void {
+    if (this.carMotorOsc) {
+      try {
+        this.carMotorOsc.stop();
+        this.carMotorOsc.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.carMotorOsc = null;
+    }
+    if (this.carMotorSubOsc) {
+      try {
+        this.carMotorSubOsc.stop();
+        this.carMotorSubOsc.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.carMotorSubOsc = null;
+    }
+    if (this.carMotorFilter) {
+      try {
+        this.carMotorFilter.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.carMotorFilter = null;
+    }
+    if (this.carMotorGain) {
+      try {
+        this.carMotorGain.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.carMotorGain = null;
+    }
+  }
+
+  public playCarMechanicalExplosion(): void {
+    const ctx = this.ensureSfxContext();
+    if (!ctx || !this.noiseBuffer) return;
+    const vol = Math.max(0, Math.min(1, this.volumes.armes));
+    if (vol <= 0.001) return;
+
+    const now = ctx.currentTime;
+    const clangs = [640, 980, 1460, 2120];
+    clangs.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const start = now + idx * 0.032;
+      osc.type = idx % 2 === 0 ? 'square' : 'triangle';
+      osc.frequency.setValueAtTime(freq, start);
+      osc.frequency.exponentialRampToValueAtTime(freq * 0.42, start + 0.16);
+      gain.gain.setValueAtTime(0.09 * vol, start);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.18);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + 0.19);
+    });
+
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(1400, now);
+    filter.Q.setValueAtTime(1.1, now);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.28 * vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    src.start(now);
+    src.stop(now + 0.36);
+  }
+
   public playWhistle(): void {
     this.playDecodedOrFallback(whistleblowUrl, Math.max(this.volumes.armes, this.volumes.objets));
   }
@@ -645,6 +795,7 @@ export class SoundEngine {
 
   public stopAll(): void {
     this.stopMovement();
+    this.stopCarMotorAudio();
     this.setAmbientPlaying(false);
   }
 

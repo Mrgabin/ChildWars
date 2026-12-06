@@ -307,7 +307,7 @@ export class RemotePlayerManager {
       }
 
       const { rig } = existing;
-      rig.root.visible = true;
+      rig.root.visible = !actor.drivingCar;
       rig.root.position.set(actor.x, actor.y, actor.z);
       rig.root.rotation.y = actor.yaw;
       rig.updateNameTag(actor.name, actor.pain, actor.maxPain);
@@ -384,6 +384,7 @@ export class RemotePlayerManager {
       entry.renderYaw = lerpAngle(entry.renderYaw, s.yaw, posAlpha);
       entry.renderPitch += (s.pitch - entry.renderPitch) * posAlpha;
 
+      entry.rig.root.visible = !s.drivingCar;
       entry.rig.root.position.set(entry.renderX, entry.renderY, entry.renderZ);
       entry.rig.root.rotation.y = entry.renderYaw;
 
@@ -435,7 +436,7 @@ export class RemotePlayerManager {
     let bestDist = maxDistance;
 
     for (const entry of this.entries.values()) {
-      if (entry.snapshot.eliminated) continue;
+      if (entry.snapshot.eliminated || entry.snapshot.drivingCar) continue;
       const { headRadius, bodyRadius } = entry.rig.getHitVolumes(
         _headCenter,
         _bodyStart,

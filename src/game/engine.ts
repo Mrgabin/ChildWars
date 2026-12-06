@@ -6,8 +6,13 @@ import { DartProp } from './dart';
 import { WaterGunProp } from './item';
 import { KnifeProp } from './knife';
 import {
+  MiniCarExplosionSystem,
+  MiniCarProp,
+} from './minicar';
+import {
   MultiplayerClient,
   type MultiplayerActionEvent,
+  type MultiplayerCarEvent,
   type MultiplayerHitEvent,
 } from './multiplayer';
 import { NerfDartSystem } from './nerfDarts';
@@ -60,6 +65,7 @@ type Slot2Item =
   | { kind: 'weapon'; weapon: WaterGunProp }
   | { kind: 'bomb'; bomb: BombProp }
   | { kind: 'dart'; dart: DartProp }
+  | { kind: 'minicar'; car: MiniCarProp }
   | { kind: 'prop'; prop: RandomProp };
 
 export class GameEngine {
@@ -74,9 +80,11 @@ export class GameEngine {
   private knife: KnifeProp | null = null;
   private bombs: BombProp[] = [];
   private dart: DartProp | null = null;
+  private miniCar: MiniCarProp | null = null;
   private weapons: WaterGunProp[] = [];
   private randomProps: RandomPropManager | null = null;
   private splats: WaterSplatSystem;
+  private carExplosions: MiniCarExplosionSystem;
   private toothpicks: ToothpickSystem | null = null;
   private nerfDarts: NerfDartSystem | null = null;
   private remotePlayers: RemotePlayerManager | null = null;
@@ -86,6 +94,7 @@ export class GameEngine {
   private killFeed: KillFeedEntry[] = [];
   private killFeedSeq = 0;
   private lastNetSyncTime = 0;
+  private lastCarSyncTime = 0;
   private replayRecorder = new ReplayRecorder();
   private activeReplay: ReplayClip | null = null;
   private replayInfo: ReplayHudInfo | null = null;
@@ -190,6 +199,7 @@ export class GameEngine {
     this.camera.rotation.order = 'YXZ';
     this.scene.add(this.camera);
     this.splats = new WaterSplatSystem(this.scene);
+    this.carExplosions = new MiniCarExplosionSystem(this.scene, this.isSoftwareGl);
 
     this.multiplayer = new MultiplayerClient({
       onStateChange: (state) => {
@@ -214,6 +224,10 @@ export class GameEngine {
           this.replayRecorder.clear();
           this.remotePlayers?.clearReplay();
           this.setFirstPersonHandVisible(true);
+          this.sound.updateCarMotorAudio(false, 0);
+          if (this.miniCar && this.miniCar.state === 'driving') {
+            this.miniCar.hideToCooldown(8, 16);
+          }
         }
       },
       onRemoteRemoved: (playerId) => {
@@ -224,6 +238,9 @@ export class GameEngine {
           this.replayRecorder.recordAction(performance.now(), ev);
         }
         this.handleRemoteAction(ev);
+      },
+      onCarEvent: (ev) => {
+        this.handleCarEvent(ev);
       },
       onPlayerHit: (ev) => {
         this.handleMultiplayerHit(ev);
@@ -251,6 +268,7 @@ export class GameEngine {
         this.sound.playWhistle();
         this.clearInputs();
         this.sound.stopMovement();
+        this.sound.updateCarMotorAudio(false, 0);
         this.calibratingGun = false;
         this.calibratingCharacter = false;
         if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
@@ -323,6 +341,7 @@ export class GameEngine {
       { id: 'bomb_2', label: 'Grenade 3 / 4', category: 'Arme', status: 'pending' },
       { id: 'bomb_3', label: 'Grenade 4 / 4', category: 'Arme', status: 'pending' },
       { id: 'dart', label: 'Fléchette', category: 'Arme', status: 'pending' },
+      { id: 'minicar', label: 'Mini voiture RC', category: 'Objet', status: 'pending' },
       { id: 'knife', label: 'Couteau', category: 'Arme', status: 'pending' },
       { id: 'toothpicks', label: 'Projectiles cure-dents', category: 'Système', status: 'pending' },
       { id: 'nerf_darts', label: 'Projectiles fléchettes Nerf', category: 'Système', status: 'pending' },
@@ -506,6 +525,16 @@ export class GameEngine {
       avoidSpots.push(new THREE.Vector3(dart.x, dart.y, dart.z));
       this.updateLoadingAsset('dart', 'done');
 
+      this.updateLoadingAsset('minicar', 'loading');
+      const miniCar = await MiniCarProp.load(maxAniso, this.isSoftwareGl);
+      if (this.disposed) {
+        miniCar.dispose();
+        return;
+      }
+      miniCar.scheduleOccasionalSpawn(1, 0, 0);
+      this.miniCar = miniCar;
+      this.updateLoadingAsset('minicar', 'done');
+
       this.updateLoadingAsset('knife', 'loading');
       const knife = await KnifeProp.load(maxAniso, this.isSoftwareGl);
       if (this.disposed) {
@@ -626,12 +655,43 @@ export class GameEngine {
     return null;
   }
 
+  private getLocalCarActorId(): string {
+    return this.mpState.roomCode && this.mpState.selfId ? this.mpState.selfId : 'local';
+  }
+
+  private isDrivingMiniCar(): boolean {
+    return Boolean(
+      this.miniCar &&
+        this.miniCar.state === 'driving' &&
+        this.miniCar.ownerId === this.getLocalCarActorId(),
+    );
+  }
+
+  private isCarSpawnAuthority(): boolean {
+    if (!this.mpState.roomCode) return true;
+    return Boolean(this.mpState.selfId && this.mpState.hostId === this.mpState.selfId);
+  }
+
+  private getAvoidSpots(): THREE.Vector3[] {
+    const spots: THREE.Vector3[] = [];
+    if (this.map) spots.push(this.map.spawnPoint.clone());
+    spots.push(new THREE.Vector3(this.controller.x, this.controller.y, this.controller.z));
+    if (this.remotePlayers) {
+      for (const rp of this.remotePlayers.getRemoteSnapshots()) {
+        spots.push(new THREE.Vector3(rp.x, rp.y, rp.z));
+      }
+    }
+    return spots;
+  }
+
   private getHeldCalibratableKind(): WeaponKind | null {
+    if (this.isDrivingMiniCar()) return null;
     if (this.activeSlot === 1 && this.knife?.isEquipped()) return 'knife';
     if (this.activeSlot === 2) {
       if (this.slot2Item?.kind === 'weapon') return this.slot2Item.weapon.kind;
       if (this.slot2Item?.kind === 'bomb') return 'bomb';
       if (this.slot2Item?.kind === 'dart') return 'dart';
+      if (this.slot2Item?.kind === 'minicar') return 'minicar';
     }
     return null;
   }
@@ -641,6 +701,7 @@ export class GameEngine {
     if (this.slot2Item.kind === 'weapon') return this.slot2Item.weapon.label;
     if (this.slot2Item.kind === 'bomb') return this.slot2Item.bomb.label;
     if (this.slot2Item.kind === 'dart') return this.slot2Item.dart.label;
+    if (this.slot2Item.kind === 'minicar') return this.slot2Item.car.label;
     return this.slot2Item.prop.label;
   }
 
@@ -657,29 +718,44 @@ export class GameEngine {
     if (!force && now - this.lastStateEmit < 100) return;
     this.lastStateEmit = now;
 
-    const heldWeapon = this.getHeldWeapon();
-    const heldBomb = this.getHeldBomb();
-    const heldDart = this.getHeldDart();
+    const drivingCar = this.isDrivingMiniCar();
+    const heldWeapon = drivingCar ? null : this.getHeldWeapon();
+    const heldBomb = drivingCar ? null : this.getHeldBomb();
+    const heldDart = drivingCar ? null : this.getHeldDart();
+    const heldMiniCar =
+      !drivingCar && this.activeSlot === 2 && this.slot2Item?.kind === 'minicar'
+        ? this.slot2Item.car
+        : null;
     const heldProp =
-      this.activeSlot === 2 && this.slot2Item?.kind === 'prop' ? this.slot2Item.prop : null;
+      !drivingCar && this.activeSlot === 2 && this.slot2Item?.kind === 'prop'
+        ? this.slot2Item.prop
+        : null;
     const heldKind = this.getHeldCalibratableKind();
 
-    const targetedWeapon = this.getTargetedWeapon();
-    const targetedBomb = this.getTargetedBomb();
-    const targetedDart = this.dart && this.dart.canPickup() ? this.dart : null;
-    const targetedKnife = this.knife && this.knife.canPickup() ? this.knife : null;
+    const targetedWeapon = drivingCar ? null : this.getTargetedWeapon();
+    const targetedBomb = drivingCar ? null : this.getTargetedBomb();
+    const targetedDart = !drivingCar && this.dart && this.dart.canPickup() ? this.dart : null;
+    const targetedMiniCar =
+      !drivingCar && this.miniCar && this.miniCar.canPickup() ? this.miniCar : null;
+    const targetedKnife = !drivingCar && this.knife && this.knife.canPickup() ? this.knife : null;
     const pickupPromptLabel = targetedWeapon
       ? targetedWeapon.promptLabel
       : targetedBomb
         ? targetedBomb.promptLabel
         : targetedDart
           ? targetedDart.promptLabel
-          : targetedKnife
-            ? targetedKnife.promptLabel
-            : (this.randomProps?.targetedProp?.label ?? null);
+          : targetedMiniCar
+            ? targetedMiniCar.promptLabel
+            : targetedKnife
+              ? targetedKnife.promptLabel
+              : drivingCar
+                ? null
+                : (this.randomProps?.targetedProp?.label ?? null);
 
     let heldItemLabel: string | null = null;
-    if (this.activeSlot === 1 && this.knife?.isEquipped()) {
+    if (drivingCar) {
+      heldItemLabel = null;
+    } else if (this.activeSlot === 1 && this.knife?.isEquipped()) {
       heldItemLabel = this.knife.label;
     } else if (heldWeapon) {
       heldItemLabel = heldWeapon.label;
@@ -687,6 +763,8 @@ export class GameEngine {
       heldItemLabel = heldBomb.label;
     } else if (heldDart) {
       heldItemLabel = heldDart.label;
+    } else if (heldMiniCar) {
+      heldItemLabel = heldMiniCar.label;
     } else if (heldProp) {
       heldItemLabel = heldProp.label;
     }
@@ -731,6 +809,9 @@ export class GameEngine {
       reloadingWaterGun: Boolean(heldWeapon && heldWeapon.isReloading),
       bombArmed: Boolean(armedBomb),
       bombFuseRemaining: armedBomb ? armedBomb.fuseTimer : 0,
+      drivingCar,
+      carFuseRemaining: drivingCar && this.miniCar ? this.miniCar.fuseTimer : 0,
+      carSpeed: drivingCar && this.miniCar ? Math.abs(this.miniCar.speed) : 0,
       playerPain: this.playerPain,
       playerMaxPain: GameEngine.PLAYER_MAX_PAIN,
       damageFlash: this.damageFlash,
@@ -815,6 +896,7 @@ export class GameEngine {
 
   private collectReplayActors(): ReplayActorPose[] {
     const actors: ReplayActorPose[] = [];
+    const drivingSelf = this.isDrivingMiniCar();
     if (this.mpState.selfId) {
       actors.push({
         id: this.mpState.selfId,
@@ -833,6 +915,7 @@ export class GameEngine {
         grounded: this.controller.grounded,
         heldKind: this.getHeldKindForNet(),
         aiming: Boolean(this.getHeldWeapon()?.aiming),
+        drivingCar: drivingSelf,
         pain: this.playerPain,
         maxPain: GameEngine.PLAYER_MAX_PAIN,
         eliminated: this.eliminatedTimer > 0,
@@ -857,6 +940,7 @@ export class GameEngine {
           grounded: rp.grounded,
           heldKind: rp.heldKind,
           aiming: rp.aiming,
+          drivingCar: rp.drivingCar,
           pain: rp.pain,
           maxPain: rp.maxPain,
           eliminated: rp.eliminated,
@@ -919,8 +1003,14 @@ export class GameEngine {
     this.eliminatedTimer = 0;
     this.hitFeedback = null;
     this.splats.clear(this.randomProps);
+    this.carExplosions.clear();
     this.toothpicks?.clear();
     this.nerfDarts?.clear();
+    this.sound.updateCarMotorAudio(false, 0);
+    if (this.miniCar) {
+      this.miniCar.hideToCooldown(0, 0);
+      this.miniCar.scheduleOccasionalSpawn(1, 0, 0);
+    }
     if (this.map) {
       const pools = scanRoomSpawnPools(this.map);
       const avoidSpots: THREE.Vector3[] = [this.map.spawnPoint.clone()];
@@ -954,6 +1044,67 @@ export class GameEngine {
     this.sound.stopMovement();
   }
 
+  private handleCarEvent(ev: MultiplayerCarEvent): void {
+    if (!this.miniCar) return;
+    const isDrivingLocally = this.isDrivingMiniCar();
+    if (ev.event === 'spawn') {
+      if (isDrivingLocally || this.slot2Item?.kind === 'minicar') return;
+      this.miniCar.spawnAtSpot(this.scene, ev.x, ev.y, ev.z, ev.yaw);
+    } else if (ev.event === 'pickup') {
+      if (ev.ownerId && ev.ownerId === this.getLocalCarActorId()) return;
+      if (this.slot2Item?.kind === 'minicar') {
+        this.slot2Item = null;
+      }
+      this.miniCar.setRemotePickedUp(ev.ownerId);
+      this.emitState(true);
+    } else if (ev.event === 'drop') {
+      if (this.slot2Item?.kind === 'minicar') {
+        this.slot2Item = null;
+      }
+      this.miniCar.spawnAtSpot(this.scene, ev.x, ev.y, ev.z, ev.yaw);
+      this.emitState(true);
+    } else if (ev.event === 'drive_start') {
+      const driverId = ev.ownerId ?? ev.playerId;
+      if (driverId === this.getLocalCarActorId()) return;
+      if (this.slot2Item?.kind === 'minicar') {
+        this.slot2Item = null;
+      }
+      this.miniCar.startDriving(
+        this.scene,
+        ev.x,
+        ev.y,
+        ev.z,
+        ev.yaw,
+        this.map,
+        driverId,
+        false,
+      );
+      this.sound.playCarActivate();
+      this.emitState(true);
+    } else if (ev.event === 'drive_state') {
+      if (this.isDrivingMiniCar()) return;
+      this.miniCar.applyRemoteDriveState(
+        ev.x,
+        ev.y,
+        ev.z,
+        ev.yaw,
+        ev.speed,
+        ev.fuseRemaining,
+      );
+    } else if (ev.event === 'explode') {
+      if (this.isDrivingMiniCar() && ev.playerId === this.getLocalCarActorId()) return;
+      this.handleCarExplosion(new THREE.Vector3(ev.x, ev.y, ev.z), ev.playerId, true);
+    } else if (ev.event === 'hide') {
+      if (!isDrivingLocally) {
+        if (this.slot2Item?.kind === 'minicar') {
+          this.slot2Item = null;
+        }
+        this.miniCar.hideToCooldown(20, 35);
+        this.emitState(true);
+      }
+    }
+  }
+
   private handleRemoteAction(ev: MultiplayerActionEvent): void {
     const origin = new THREE.Vector3(ev.origin[0], ev.origin[1], ev.origin[2]);
     const dir = new THREE.Vector3(ev.dir[0], ev.dir[1], ev.dir[2]);
@@ -971,6 +1122,13 @@ export class GameEngine {
       this.sound.playNerfShoot();
     } else if (ev.action === 'bomb_explode') {
       this.handleBombExplosion(origin, undefined, true);
+    } else if (ev.action === 'car_explode') {
+      this.carExplosions.spawnExplosion(origin);
+      if (this.map) {
+        this.splats.spawnAshExplosion(origin, this.map, this.randomProps);
+      }
+      this.sound.playBombExplosion();
+      this.sound.playCarMechanicalExplosion();
     } else if (ev.action === 'knife') {
       this.sound.playKnifeSlash(false);
     }
@@ -1028,6 +1186,8 @@ export class GameEngine {
     this.slot2Item = null;
     this.activeSlot = 1;
     this.knife?.equip(this.camera);
+    this.setFirstPersonHandVisible(true);
+    this.sound.updateCarMotorAudio(false, 0);
     this.emitState(true);
   }
 
@@ -1090,6 +1250,10 @@ export class GameEngine {
     }
     if (kind === 'dart') {
       this.dart?.setHeldPose(pose);
+      return;
+    }
+    if (kind === 'minicar') {
+      this.miniCar?.setHeldPose(pose);
       return;
     }
     this.weapons.find((w) => w.kind === kind)?.setHeldPose(pose);
@@ -1170,7 +1334,7 @@ export class GameEngine {
 
   public setPhase(phase: GamePhase): void {
     this.phase = phase;
-    if (phase === 'playing') {
+    if (this.phase === 'playing') {
       this.sound.setAmbientPlaying(true);
       this.sound.unlock();
       this.lastFrameTime = performance.now();
@@ -1182,6 +1346,7 @@ export class GameEngine {
       this.pendingPointerLock = false;
       this.clearInputs();
       this.sound.stopMovement();
+      this.sound.updateCarMotorAudio(false, 0);
       this.exitPointerLock();
     }
   }
@@ -1202,8 +1367,14 @@ export class GameEngine {
     this.cameraShake = 0;
     this.eliminatedTimer = 0;
     this.splats.clear(this.randomProps);
+    this.carExplosions.clear();
     this.toothpicks?.clear();
     this.nerfDarts?.clear();
+    this.sound.updateCarMotorAudio(false, 0);
+    if (this.miniCar) {
+      this.miniCar.hideToCooldown(0, 0);
+      this.miniCar.scheduleOccasionalSpawn(1, 0, 0);
+    }
     if (this.map) {
       const pools = scanRoomSpawnPools(this.map);
       const avoidSpots: THREE.Vector3[] = [this.map.spawnPoint.clone()];
@@ -1233,11 +1404,13 @@ export class GameEngine {
     this.slot2Item = null;
     this.activeSlot = 1;
     this.knife?.equip(this.camera);
+    this.setFirstPersonHandVisible(true);
     this.sound.stopMovement();
     this.emitState(true);
   }
 
   private switchToSlot(slot: 1 | 2): void {
+    if (this.isDrivingMiniCar()) return;
     if (slot === this.activeSlot) return;
 
     this.rightMouseDown = false;
@@ -1273,6 +1446,8 @@ export class GameEngine {
       this.slot2Item.bomb.stash();
     } else if (this.slot2Item.kind === 'dart') {
       this.slot2Item.dart.stash();
+    } else if (this.slot2Item.kind === 'minicar') {
+      this.slot2Item.car.stash();
     } else {
       this.randomProps?.stashHeld();
     }
@@ -1292,6 +1467,9 @@ export class GameEngine {
       this.sound.playRecupe();
     } else if (this.slot2Item.kind === 'dart') {
       this.slot2Item.dart.unstash(this.camera);
+      this.sound.playRecupe();
+    } else if (this.slot2Item.kind === 'minicar') {
+      this.slot2Item.car.unstash(this.camera);
       this.sound.playRecupe();
     } else {
       this.randomProps?.unstashHeld(this.camera);
@@ -1316,6 +1494,16 @@ export class GameEngine {
           this.map,
         );
       }
+    } else if (this.slot2Item.kind === 'minicar') {
+      const car = this.slot2Item.car;
+      car.drop(this.scene, this.camera, this.controller, this.yaw, this.pitch);
+      this.multiplayer.sendCarEvent({
+        event: 'drop',
+        x: car.x,
+        y: car.y,
+        z: car.z,
+        yaw: car.yaw,
+      });
     } else {
       this.randomProps?.dropHeld(this.scene, this.camera, this.controller, this.yaw, this.pitch);
     }
@@ -1416,6 +1604,17 @@ export class GameEngine {
       return;
     }
 
+    if (this.isDrivingMiniCar()) {
+      if (this.matchesAction(e, 'jump') && !e.repeat) {
+        this.jumpQueued = true;
+      }
+      this.heldCodes.add(e.code);
+      if (e.key.length === 1) {
+        this.heldKeys.add(e.key.toLowerCase());
+      }
+      return;
+    }
+
     // Equipment slot switching: [1] Knife, [2] Picked-up weapon/item (or empty hands)
     if (this.matchesAction(e, 'slot1') && !e.repeat) {
       this.switchToSlot(1);
@@ -1451,6 +1650,7 @@ export class GameEngine {
       const targetedWeapon = this.getTargetedWeapon();
       const targetedBomb = this.getTargetedBomb();
       const targetedDart = this.dart && this.dart.canPickup() ? this.dart : null;
+      const targetedMiniCar = this.miniCar && this.miniCar.canPickup() ? this.miniCar : null;
       const targetedKnife = this.knife && this.knife.canPickup() ? this.knife : null;
       const targetedProp = this.randomProps?.targetedProp ?? null;
 
@@ -1485,6 +1685,24 @@ export class GameEngine {
         this.knife?.holster();
         targetedDart.pickup(this.camera);
         this.slot2Item = { kind: 'dart', dart: targetedDart };
+        this.activeSlot = 2;
+        this.calibratingGun = false;
+        this.calibratingCharacter = false;
+        if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
+        this.sound.playRecupe();
+        this.emitState(true);
+      } else if (targetedMiniCar) {
+        if (this.slot2Item) this.dropSlot2Item();
+        this.knife?.holster();
+        targetedMiniCar.pickup(this.camera, this.getLocalCarActorId());
+        this.multiplayer.sendCarEvent({
+          event: 'pickup',
+          x: targetedMiniCar.x,
+          y: targetedMiniCar.y,
+          z: targetedMiniCar.z,
+          yaw: targetedMiniCar.yaw,
+        });
+        this.slot2Item = { kind: 'minicar', car: targetedMiniCar };
         this.activeSlot = 2;
         this.calibratingGun = false;
         this.calibratingCharacter = false;
@@ -1713,7 +1931,7 @@ export class GameEngine {
   }
 
   private performPrimaryHandAction(): void {
-    if (this.eliminatedTimer > 0) return;
+    if (this.eliminatedTimer > 0 || this.isDrivingMiniCar()) return;
     if (this.mpState.roomCode && this.mpState.match.roundPhase !== 'playing') return;
 
     if (this.activeSlot === 1) {
@@ -1821,6 +2039,68 @@ export class GameEngine {
       return;
     }
 
+    if (this.slot2Item.kind === 'minicar') {
+      const car = this.slot2Item.car;
+      const actorId = this.getLocalCarActorId();
+      this.controller.noclip = false;
+      this.controller.crouching = false;
+      this.sound.stopMovement();
+      this.sound.playCarActivate();
+      this.calibratingGun = false;
+      this.calibratingCharacter = false;
+      this.slot2Item = null;
+      this.activeSlot = 1;
+      this.setFirstPersonHandVisible(false);
+
+      car.startDriving(
+        this.scene,
+        this.controller.x,
+        this.controller.y,
+        this.controller.z,
+        this.yaw,
+        this.map,
+        actorId,
+        true,
+      );
+      this.pitch = THREE.MathUtils.clamp(this.pitch, -0.25, 0.45);
+      this.controller.x = car.x;
+      this.controller.y = Math.max(0, car.y - MiniCarProp.COLLIDER_RADIUS);
+      this.controller.z = car.z;
+      this.lastCarSyncTime = performance.now();
+
+      this.multiplayer.sendCarEvent({
+        event: 'drive_start',
+        x: car.x,
+        y: car.y,
+        z: car.z,
+        yaw: car.yaw,
+        speed: 0,
+        fuseRemaining: MiniCarProp.DRIVE_DURATION,
+      });
+      if (this.mpState.roomCode) {
+        this.multiplayer.sendLocalState({
+          skin: this.playerSkin,
+          x: this.controller.x,
+          y: this.controller.y,
+          z: this.controller.z,
+          vx: 0,
+          vy: 0,
+          vz: 0,
+          yaw: this.yaw,
+          pitch: this.pitch,
+          crouching: false,
+          sprinting: false,
+          grounded: true,
+          activeSlot: 1,
+          heldKind: null,
+          aiming: false,
+          drivingCar: true,
+        });
+      }
+      this.emitState(true);
+      return;
+    }
+
     if (
       this.slot2Item.kind === 'prop' &&
       this.randomProps?.throwHeld(this.scene, this.camera, this.controller, this.yaw, this.pitch)
@@ -1831,6 +2111,247 @@ export class GameEngine {
       this.calibratingGun = false;
       this.emitState(true);
     }
+  }
+
+  private isPlayerSpaceClear(px: number, py: number, pz: number, capsuleHeight: number): boolean {
+    if (!this.map) return true;
+    const margin = FirstPersonController.RADIUS + 0.08;
+    if (
+      px < this.map.bounds.min.x + margin ||
+      px > this.map.bounds.max.x - margin ||
+      pz < this.map.bounds.min.z + margin ||
+      pz > this.map.bounds.max.z - margin
+    ) {
+      return false;
+    }
+    const checkR = 0.25;
+    const seg = new THREE.Line3(
+      new THREE.Vector3(px, py + 0.34, pz),
+      new THREE.Vector3(px, py + capsuleHeight - 0.14, pz),
+    );
+    const box = new THREE.Box3();
+    box.expandByPoint(seg.start);
+    box.expandByPoint(seg.end);
+    box.expandByScalar(checkR + 0.08);
+    const triPt = new THREE.Vector3();
+    const segPt = new THREE.Vector3();
+    let blocked = false;
+    this.map.bvh.shapecast({
+      intersectsBounds: (b) => box.intersectsBox(b),
+      intersectsTriangle: (tri) => {
+        if (tri.closestPointToSegment(seg, triPt, segPt) < checkR) {
+          blocked = true;
+          return true;
+        }
+        return false;
+      },
+    });
+    return !blocked;
+  }
+
+  private placeDriverSafelyAtCarOrigin(origin: THREE.Vector3): void {
+    const floorBase = origin.y - MiniCarProp.COLLIDER_RADIUS;
+    this.controller.vx = 0;
+    this.controller.vy = 0;
+    this.controller.vz = 0;
+    this.controller.noclip = false;
+    this.controller.grounded = true;
+
+    if (this.isPlayerSpaceClear(origin.x, floorBase, origin.z, FirstPersonController.STAND_HEIGHT)) {
+      this.controller.x = origin.x;
+      this.controller.y = floorBase;
+      this.controller.z = origin.z;
+      this.controller.crouching = false;
+      this.currentEyeHeight = this.controller.getTargetEyeHeight();
+      return;
+    }
+
+    if (this.isPlayerSpaceClear(origin.x, floorBase, origin.z, FirstPersonController.CROUCH_HEIGHT)) {
+      this.controller.x = origin.x;
+      this.controller.y = floorBase;
+      this.controller.z = origin.z;
+      this.controller.crouching = true;
+      this.currentEyeHeight = this.controller.getTargetEyeHeight();
+      return;
+    }
+
+    if (this.map) {
+      const radii = [0.45, 0.85, 1.35];
+      const downRay = new THREE.Ray(new THREE.Vector3(), new THREE.Vector3(0, -1, 0));
+      for (const r of radii) {
+        for (let i = 0; i < 8; i++) {
+          const ang = (i / 8) * Math.PI * 2;
+          const cx = origin.x + Math.cos(ang) * r;
+          const cz = origin.z + Math.sin(ang) * r;
+          downRay.origin.set(cx, floorBase + 0.9, cz);
+          const hit = this.map.bvh.raycastFirst(downRay, THREE.DoubleSide);
+          const fy = hit && Math.abs(hit.point.y - floorBase) < 1.2 ? hit.point.y : floorBase;
+          if (this.isPlayerSpaceClear(cx, fy, cz, FirstPersonController.STAND_HEIGHT)) {
+            this.controller.x = cx;
+            this.controller.y = fy;
+            this.controller.z = cz;
+            this.controller.crouching = false;
+            this.currentEyeHeight = this.controller.getTargetEyeHeight();
+            return;
+          }
+          if (this.isPlayerSpaceClear(cx, fy, cz, FirstPersonController.CROUCH_HEIGHT)) {
+            this.controller.x = cx;
+            this.controller.y = fy;
+            this.controller.z = cz;
+            this.controller.crouching = true;
+            this.currentEyeHeight = this.controller.getTargetEyeHeight();
+            return;
+          }
+        }
+      }
+    }
+
+    this.controller.x = origin.x;
+    this.controller.y = floorBase;
+    this.controller.z = origin.z;
+    this.controller.crouching = true;
+    this.currentEyeHeight = this.controller.getTargetEyeHeight();
+  }
+
+  private handleCarExplosion(
+    origin: THREE.Vector3,
+    _driverId: string | null,
+    fromRemote: boolean,
+  ): void {
+    if (!this.map) return;
+
+    this.sound.updateCarMotorAudio(false, 0);
+    if (this.miniCar && this.miniCar.state !== 'hidden') {
+      this.miniCar.hideToCooldown(22, 38);
+    }
+
+    this.carExplosions.spawnExplosion(origin);
+    this.splats.spawnAshExplosion(origin, this.map, this.randomProps);
+    this.sound.playBombExplosion();
+    this.sound.playCarMechanicalExplosion();
+
+    if (!fromRemote) {
+      this.placeDriverSafelyAtCarOrigin(origin);
+      this.activeSlot = 1;
+      if (this.knife?.isOwned()) {
+        this.knife.equip(this.camera);
+      }
+      this.setFirstPersonHandVisible(true);
+      this.recordLocalReplayAction('car_explode', origin, new THREE.Vector3(0, 1, 0));
+      this.multiplayer.sendCarEvent({
+        event: 'explode',
+        x: origin.x,
+        y: origin.y,
+        z: origin.z,
+        yaw: this.yaw,
+        speed: 0,
+        fuseRemaining: 0,
+      });
+    }
+
+    if (this.activeReplay || (this.mpState.roomCode && this.mpState.match.roundPhase !== 'playing')) {
+      this.emitState(true);
+      return;
+    }
+
+    const blastRadius = 7.2;
+    const tmpDir = new THREE.Vector3();
+
+    if (!fromRemote) {
+      if (this.randomProps) {
+        for (const p of this.randomProps.props) {
+          if (p.state !== 'ground') continue;
+          tmpDir.set(p.x - origin.x, p.y - origin.y + 0.25, p.z - origin.z);
+          const dist = tmpDir.length();
+          if (dist < blastRadius && dist > 1e-4) {
+            tmpDir.divideScalar(dist);
+            p.applyProjectileImpact(tmpDir, (1 - dist / blastRadius) * 14.5);
+          }
+        }
+      }
+      for (const w of this.weapons) {
+        if (w.state !== 'ground') continue;
+        tmpDir.set(w.x - origin.x, w.y - origin.y + 0.25, w.z - origin.z);
+        const dist = tmpDir.length();
+        if (dist < blastRadius && dist > 1e-4) {
+          tmpDir.divideScalar(dist);
+          w.applyBlastImpulse(tmpDir, (1 - dist / blastRadius) * 11.0);
+        }
+      }
+      for (const b of this.bombs) {
+        if (b.state !== 'ground') continue;
+        tmpDir.set(b.x - origin.x, b.y - origin.y + 0.25, b.z - origin.z);
+        const dist = tmpDir.length();
+        if (dist < blastRadius && dist > 1e-4) {
+          tmpDir.divideScalar(dist);
+          b.applyProjectileImpact(tmpDir, (1 - dist / blastRadius) * 12.5);
+        }
+      }
+      if (this.knife && this.knife.state === 'ground') {
+        tmpDir.set(this.knife.x - origin.x, this.knife.y - origin.y + 0.25, this.knife.z - origin.z);
+        const dist = tmpDir.length();
+        if (dist < blastRadius && dist > 1e-4) {
+          tmpDir.divideScalar(dist);
+          this.knife.applyBlastImpulse(tmpDir, (1 - dist / blastRadius) * 11.0);
+        }
+      }
+
+      // Splash damage on all nearby players (except anyone driving another invincible car)
+      if (this.remotePlayers && this.mpState.roomCode) {
+        const losOrigin = origin.clone();
+        losOrigin.y += 0.14;
+        for (const rp of this.remotePlayers.getRemoteSnapshots()) {
+          if (rp.eliminated || rp.drivingCar) continue;
+          const rpCenter = new THREE.Vector3(rp.x, rp.y + 0.9, rp.z);
+          const distToRemote = rpCenter.distanceTo(origin);
+          if (distToRemote >= blastRadius) continue;
+
+          const losDir = rpCenter.clone().sub(losOrigin);
+          const losLen = losDir.length();
+          let occ = 1.0;
+          if (losLen > 0.2) {
+            losDir.divideScalar(losLen);
+            const wallHit = this.map.bvh.raycastFirst(
+              new THREE.Ray(losOrigin, losDir),
+              THREE.DoubleSide,
+            );
+            if (wallHit && wallHit.distance < losLen - 0.25 && distToRemote > 1.4) {
+              occ = 0.48;
+            }
+          }
+          const falloff = Math.max(0, 1 - distToRemote / blastRadius);
+          const dmg = Math.max(18, Math.round(185 * Math.pow(falloff, 1.15) * occ));
+          this.remotePlayers.spawnImpactBurst(rpCenter, false);
+          this.multiplayer.sendHit(rp.id, dmg, false, 'minicar');
+        }
+      }
+
+      // Driver inside the kamikaze car takes ONLY 1 damage
+      this.cameraShake = Math.max(this.cameraShake, 0.14);
+      this.damageFlash = Math.max(this.damageFlash, 0.38);
+      if (this.mpState.roomCode) {
+        this.multiplayer.sendSelfDamage(1, 'minicar');
+      } else {
+        this.playerPain = Math.min(GameEngine.PLAYER_MAX_PAIN, this.playerPain + 1);
+        if (this.playerPain >= GameEngine.PLAYER_MAX_PAIN) {
+          this.eliminatedTimer = 1.8;
+          this.clearInputs();
+          this.sound.stopMovement();
+        }
+      }
+    } else {
+      const dist = Math.hypot(
+        this.controller.x - origin.x,
+        this.controller.y - origin.y,
+        this.controller.z - origin.z,
+      );
+      if (dist < blastRadius * 1.45) {
+        const shakePower = Math.max(0, 1 - dist / (blastRadius * 1.45)) * 0.15;
+        this.cameraShake = Math.max(this.cameraShake, shakePower);
+      }
+    }
+
+    this.emitState(true);
   }
 
   private handleBombExplosion(
@@ -1916,7 +2437,7 @@ export class GameEngine {
       const losOrigin = origin.clone();
       losOrigin.y += 0.12;
       for (const rp of this.remotePlayers.getRemoteSnapshots()) {
-        if (rp.eliminated) continue;
+        if (rp.eliminated || rp.drivingCar) continue;
         const rpCenter = new THREE.Vector3(rp.x, rp.y + 0.9, rp.z);
         const toRemote = rpCenter.clone().sub(origin);
         const distToRemote = toRemote.length();
@@ -1942,62 +2463,64 @@ export class GameEngine {
       }
     }
 
-    // Damage, camera shake & knockback on local player (even the thrower!)
-    const playerCenter = new THREE.Vector3(
-      this.controller.x,
-      this.controller.y + 0.9,
-      this.controller.z,
-    );
-    const toPlayer = playerCenter.clone().sub(origin);
-    const distToPlayer = toPlayer.length();
-    if (distToPlayer < blastRadius * 1.45) {
-      const shakePower = Math.max(0, 1 - distToPlayer / (blastRadius * 1.45)) * 0.14;
-      this.cameraShake = Math.max(this.cameraShake, shakePower);
-    }
-    if (distToPlayer < blastRadius) {
-      const losOrigin = origin.clone();
-      losOrigin.y += 0.12;
-      const losDir = playerCenter.clone().sub(losOrigin);
-      const losLen = losDir.length();
-      let occlusionFactor = 1.0;
-      if (losLen > 0.2) {
-        losDir.divideScalar(losLen);
-        const losRay = new THREE.Ray(losOrigin, losDir);
-        const wallHit = this.map.bvh.raycastFirst(losRay, THREE.DoubleSide);
-        if (wallHit && wallHit.distance < losLen - 0.25 && distToPlayer > 1.4) {
-          occlusionFactor = 0.42;
-        }
-      }
-
-      const falloff = Math.max(0, 1 - distToPlayer / blastRadius);
-      const damage = Math.max(
-        10,
-        Math.round(115 * Math.pow(falloff, 1.25) * occlusionFactor),
+    // Damage, camera shake & knockback on local player (immune while inside mini car!)
+    if (!this.isDrivingMiniCar()) {
+      const playerCenter = new THREE.Vector3(
+        this.controller.x,
+        this.controller.y + 0.9,
+        this.controller.z,
       );
-      this.damageFlash = 1.0;
-
-      if (distToPlayer > 1e-4) {
-        toPlayer.divideScalar(distToPlayer);
-      } else {
-        toPlayer.set(0, 1, 0);
+      const toPlayer = playerCenter.clone().sub(origin);
+      const distToPlayer = toPlayer.length();
+      if (distToPlayer < blastRadius * 1.45) {
+        const shakePower = Math.max(0, 1 - distToPlayer / (blastRadius * 1.45)) * 0.14;
+        this.cameraShake = Math.max(this.cameraShake, shakePower);
       }
-      const knock = (4.8 + 9.2 * falloff) * occlusionFactor;
-      this.controller.vx += toPlayer.x * knock;
-      this.controller.vz += toPlayer.z * knock;
-      this.controller.vy = Math.max(this.controller.vy, (2.6 + 4.4 * falloff) * occlusionFactor);
-      this.controller.grounded = false;
-      this.controller.triggerMicroStun(0.35);
-
-      if (this.mpState.roomCode) {
-        if (!fromRemote) {
-          this.multiplayer.sendSelfDamage(damage);
+      if (distToPlayer < blastRadius) {
+        const losOrigin = origin.clone();
+        losOrigin.y += 0.12;
+        const losDir = playerCenter.clone().sub(losOrigin);
+        const losLen = losDir.length();
+        let occlusionFactor = 1.0;
+        if (losLen > 0.2) {
+          losDir.divideScalar(losLen);
+          const losRay = new THREE.Ray(losOrigin, losDir);
+          const wallHit = this.map.bvh.raycastFirst(losRay, THREE.DoubleSide);
+          if (wallHit && wallHit.distance < losLen - 0.25 && distToPlayer > 1.4) {
+            occlusionFactor = 0.42;
+          }
         }
-      } else {
-        this.playerPain = Math.min(GameEngine.PLAYER_MAX_PAIN, this.playerPain + damage);
-        if (this.playerPain >= GameEngine.PLAYER_MAX_PAIN) {
-          this.eliminatedTimer = 1.8;
-          this.clearInputs();
-          this.sound.stopMovement();
+
+        const falloff = Math.max(0, 1 - distToPlayer / blastRadius);
+        const damage = Math.max(
+          10,
+          Math.round(115 * Math.pow(falloff, 1.25) * occlusionFactor),
+        );
+        this.damageFlash = 1.0;
+
+        if (distToPlayer > 1e-4) {
+          toPlayer.divideScalar(distToPlayer);
+        } else {
+          toPlayer.set(0, 1, 0);
+        }
+        const knock = (4.8 + 9.2 * falloff) * occlusionFactor;
+        this.controller.vx += toPlayer.x * knock;
+        this.controller.vz += toPlayer.z * knock;
+        this.controller.vy = Math.max(this.controller.vy, (2.6 + 4.4 * falloff) * occlusionFactor);
+        this.controller.grounded = false;
+        this.controller.triggerMicroStun(0.35);
+
+        if (this.mpState.roomCode) {
+          if (!fromRemote) {
+            this.multiplayer.sendSelfDamage(damage);
+          }
+        } else {
+          this.playerPain = Math.min(GameEngine.PLAYER_MAX_PAIN, this.playerPain + damage);
+          if (this.playerPain >= GameEngine.PLAYER_MAX_PAIN) {
+            this.eliminatedTimer = 1.8;
+            this.clearInputs();
+            this.sound.stopMovement();
+          }
         }
       }
     }
@@ -2236,6 +2759,7 @@ export class GameEngine {
       this.mpState.match.roundPhase !== 'playing'
     ) {
       this.sound.stopMovement();
+      this.sound.updateCarMotorAudio(false, 0);
       this.setFirstPersonHandVisible(false);
       if (this.localPreviewRig) {
         this.localPreviewRig.root.visible = false;
@@ -2245,9 +2769,11 @@ export class GameEngine {
         const sample = sampleReplayClip(this.activeReplay, performance.now());
         if (sample.killerPose) {
           const kp = sample.killerPose;
-          const eyeH = kp.crouching
-            ? FirstPersonController.CROUCH_EYE_HEIGHT
-            : FirstPersonController.STAND_EYE_HEIGHT;
+          const eyeH = kp.drivingCar
+            ? 0.34
+            : kp.crouching
+              ? FirstPersonController.CROUCH_EYE_HEIGHT
+              : FirstPersonController.STAND_EYE_HEIGHT;
           this.camera.position.set(kp.x, kp.y + eyeH, kp.z);
           this.camera.rotation.set(kp.pitch, kp.yaw, 0, 'YXZ');
           this.remotePlayers?.driveReplayFrame(sample.actors, this.activeReplay.killerId, dt);
@@ -2265,6 +2791,7 @@ export class GameEngine {
         this.remotePlayers?.update(dt);
       }
 
+      this.carExplosions.update(dt, this.map);
       this.splats.update(dt, this.map, this.randomProps, this.bombs, null, () => {});
       this.toothpicks?.update(dt, this.map, this.randomProps, this.bombs, null, () => {});
       this.nerfDarts?.update(dt, this.map, this.randomProps, this.bombs, null, () => {});
@@ -2274,22 +2801,25 @@ export class GameEngine {
 
     if (this.phase === 'paused') {
       this.sound.stopMovement();
+      this.sound.updateCarMotorAudio(false, 0);
       this.stepEvents.length = 0;
-      this.controller.step(
-        dt,
-        {
-          forward: 0,
-          right: 0,
-          vertical: 0,
-          sprint: false,
-          crouch: false,
-          jumpHeld: false,
-          jumpJustPressed: false,
-          yaw: this.yaw,
-        },
-        this.map,
-        this.stepEvents,
-      );
+      if (!this.isDrivingMiniCar()) {
+        this.controller.step(
+          dt,
+          {
+            forward: 0,
+            right: 0,
+            vertical: 0,
+            sprint: false,
+            crouch: false,
+            jumpHeld: false,
+            jumpJustPressed: false,
+            yaw: this.yaw,
+          },
+          this.map,
+          this.stepEvents,
+        );
+      }
       this.updateCameraTransform(dt, false);
       if (this.localPreviewRig) {
         this.localPreviewRig.root.visible = false;
@@ -2334,9 +2864,30 @@ export class GameEngine {
         }
         if (dartEv.stuckNow) this.sound.playDartImpact();
       }
+      if (this.miniCar) {
+        const carEv = this.miniCar.update({
+          dt,
+          scene: this.scene,
+          map: this.map,
+          player: this.controller,
+          walkCycle: this.controller.walkCycle,
+          isMoving: false,
+          canSpawnNow: false,
+          isSpawnAuthority: this.isCarSpawnAuthority(),
+          avoidSpots: this.getAvoidSpots(),
+          isLocalDriver: false,
+          randomProps: this.randomProps,
+          bombs: this.bombs,
+        });
+        this.miniCar.setCursorTargeted(false);
+        if (carEv.explodedAt) {
+          this.handleCarExplosion(carEv.explodedAt, this.miniCar.ownerId, false);
+        }
+      }
       this.knife?.update(dt, this.controller, this.map, this.controller.walkCycle, false);
       this.knife?.setCursorTargeted(false);
       this.randomProps?.update(dt, this.controller, this.map, this.controller.walkCycle, false);
+      this.carExplosions.update(dt, this.map);
       this.splats.update(dt, this.map, this.randomProps, this.bombs, this.remotePlayers, (h) =>
         this.onRemoteProjectileHit('watergun', h),
       );
@@ -2352,9 +2903,7 @@ export class GameEngine {
         const nowNet = performance.now();
         if (nowNet - this.lastNetSyncTime >= 80) {
           this.lastNetSyncTime = nowNet;
-          const heldKind =
-            this.getHeldCalibratableKind() ??
-            (this.activeSlot === 2 && this.slot2Item?.kind === 'prop' ? 'prop' : null);
+          const heldKind = this.getHeldKindForNet();
           this.multiplayer.sendLocalState({
             skin: this.playerSkin,
             x: this.controller.x,
@@ -2371,6 +2920,7 @@ export class GameEngine {
             activeSlot: this.activeSlot,
             heldKind,
             aiming: Boolean(this.getHeldWeapon()?.aiming),
+            drivingCar: this.isDrivingMiniCar(),
           });
         }
       }
@@ -2395,6 +2945,7 @@ export class GameEngine {
     }
 
     const isDead = this.eliminatedTimer > 0;
+    const drivingCarNow = this.isDrivingMiniCar();
     const axes = isDead
       ? { forward: 0, right: 0, vertical: 0, sprint: false, crouch: false, jumpHeld: false }
       : this.readMovementAxes();
@@ -2402,54 +2953,67 @@ export class GameEngine {
     this.jumpQueued = false;
 
     this.stepEvents.length = 0;
-    this.controller.step(
-      dt,
-      {
-        forward: axes.forward,
-        right: axes.right,
-        vertical: axes.vertical,
-        sprint: axes.sprint,
-        crouch: axes.crouch,
-        jumpHeld: axes.jumpHeld,
-        jumpJustPressed,
-        yaw: this.yaw,
-      },
-      this.map,
-      this.stepEvents,
-    );
+    let isMovingHoriz = false;
 
-    for (let i = 0; i < this.stepEvents.length; i++) {
-      const ev = this.stepEvents[i];
-      if (ev.type === 'jump') {
-        this.sound.playJumpTakeoff();
-      } else if (ev.type === 'land') {
-        this.sound.playJumpLand();
+    if (drivingCarNow && this.miniCar) {
+      if (axes.right !== 0) {
+        this.yaw -= axes.right * 2.55 * dt;
       }
-    }
+      this.sound.updateMovementAudio('idle');
+      this.sound.updateCarMotorAudio(
+        true,
+        Math.abs(this.miniCar.speed) / MiniCarProp.TOP_SPEED,
+      );
+    } else {
+      this.sound.updateCarMotorAudio(false, 0);
+      this.controller.step(
+        dt,
+        {
+          forward: axes.forward,
+          right: axes.right,
+          vertical: axes.vertical,
+          sprint: axes.sprint,
+          crouch: axes.crouch,
+          jumpHeld: axes.jumpHeld,
+          jumpJustPressed,
+          yaw: this.yaw,
+        },
+        this.map,
+        this.stepEvents,
+      );
 
-    const isMovingHoriz =
-      !isDead &&
-      (axes.forward !== 0 || axes.right !== 0) &&
-      Math.hypot(this.controller.vx, this.controller.vz) > 0.4;
-    const onGroundOrNoclip = this.controller.grounded || this.controller.noclip;
-
-    let audioMode: MovementAudioMode = 'idle';
-    if (isMovingHoriz && onGroundOrNoclip) {
-      if (this.controller.crouching) {
-        audioMode = 'crouch';
-      } else if (this.controller.sprinting) {
-        audioMode = 'sprint';
-      } else {
-        audioMode = 'walk';
+      for (let i = 0; i < this.stepEvents.length; i++) {
+        const ev = this.stepEvents[i];
+        if (ev.type === 'jump') {
+          this.sound.playJumpTakeoff();
+        } else if (ev.type === 'land') {
+          this.sound.playJumpLand();
+        }
       }
-    }
-    this.sound.updateMovementAudio(audioMode);
 
-    this.updateCameraTransform(dt, this.controller.sprinting);
+      isMovingHoriz =
+        !isDead &&
+        (axes.forward !== 0 || axes.right !== 0) &&
+        Math.hypot(this.controller.vx, this.controller.vz) > 0.4;
+      const onGroundOrNoclip = this.controller.grounded || this.controller.noclip;
+
+      let audioMode: MovementAudioMode = 'idle';
+      if (isMovingHoriz && onGroundOrNoclip) {
+        if (this.controller.crouching) {
+          audioMode = 'crouch';
+        } else if (this.controller.sprinting) {
+          audioMode = 'sprint';
+        } else {
+          audioMode = 'walk';
+        }
+      }
+      this.sound.updateMovementAudio(audioMode);
+    }
 
     const prevWeaponTarget = this.getTargetedWeapon();
     const prevBombTarget = this.getTargetedBomb();
     const prevDartTargeted = Boolean(this.dart?.cursorTargeted);
+    const prevMiniCarTargeted = Boolean(this.miniCar?.cursorTargeted);
     const prevKnifeTargeted = Boolean(this.knife?.cursorTargeted);
     const prevPropTarget = this.randomProps?.targetedProp ?? null;
 
@@ -2494,6 +3058,77 @@ export class GameEngine {
       if (dartEv.stuckNow) this.sound.playDartImpact();
     }
 
+    if (this.miniCar) {
+      const canSpawnCarNow =
+        !isDead &&
+        (!this.mpState.roomCode || this.mpState.match.roundPhase === 'playing');
+      const carEv = this.miniCar.update({
+        dt,
+        scene: this.scene,
+        map: this.map,
+        player: this.controller,
+        walkCycle: this.controller.walkCycle,
+        isMoving: isMovingHoriz,
+        canSpawnNow: canSpawnCarNow,
+        isSpawnAuthority: this.isCarSpawnAuthority(),
+        avoidSpots: this.getAvoidSpots(),
+        isLocalDriver: drivingCarNow,
+        driveInput: drivingCarNow
+          ? {
+              forward: axes.forward,
+              right: axes.right,
+              sprint: axes.sprint,
+              jumpJustPressed,
+              yaw: this.yaw,
+            }
+          : undefined,
+        randomProps: this.randomProps,
+        bombs: this.bombs,
+      });
+
+      if (carEv.spawnedAt) {
+        this.multiplayer.sendCarEvent({
+          event: 'spawn',
+          x: carEv.spawnedAt.x,
+          y: carEv.spawnedAt.y,
+          z: carEv.spawnedAt.z,
+          yaw: carEv.spawnedAt.yaw,
+        });
+      }
+      if (carEv.urgentTick) this.sound.playBombTick(true);
+      else if (carEv.tick) this.sound.playBombTick(false);
+
+      if (this.isDrivingMiniCar() && !carEv.explodedAt) {
+        this.controller.x = this.miniCar.x;
+        this.controller.y = Math.max(0, this.miniCar.y - MiniCarProp.COLLIDER_RADIUS);
+        this.controller.z = this.miniCar.z;
+        this.controller.vx = this.miniCar.vx;
+        this.controller.vy = this.miniCar.vy;
+        this.controller.vz = this.miniCar.vz;
+        this.controller.grounded = this.miniCar.grounded;
+
+        const nowCarSync = performance.now();
+        if (this.mpState.roomCode && nowCarSync - this.lastCarSyncTime >= 40) {
+          this.lastCarSyncTime = nowCarSync;
+          this.multiplayer.sendCarEvent({
+            event: 'drive_state',
+            x: this.miniCar.x,
+            y: this.miniCar.y,
+            z: this.miniCar.z,
+            yaw: this.miniCar.yaw,
+            speed: this.miniCar.speed,
+            fuseRemaining: this.miniCar.fuseTimer,
+          });
+        }
+      }
+
+      if (carEv.explodedAt) {
+        this.handleCarExplosion(carEv.explodedAt, this.getLocalCarActorId(), false);
+      }
+    }
+
+    this.updateCameraTransform(dt, this.isDrivingMiniCar() ? false : this.controller.sprinting);
+
     this.knife?.update(dt, this.controller, this.map, this.controller.walkCycle, isMovingHoriz);
     this.randomProps?.update(
       dt,
@@ -2506,7 +3141,10 @@ export class GameEngine {
 
     if (this.localPreviewRig) {
       const showPreview =
-        this.calibratingCharacter && this.phase === 'playing' && this.eliminatedTimer === 0;
+        this.calibratingCharacter &&
+        this.phase === 'playing' &&
+        this.eliminatedTimer === 0 &&
+        !this.isDrivingMiniCar();
       if (showPreview) {
         this.localPreviewRig.root.position.set(
           this.controller.x,
@@ -2564,9 +3202,10 @@ export class GameEngine {
       }
     }
 
-    // Raycast ground pickups with proximity cone across all weapons, bombs, dart, knife, and props
-    const canScanPickups = !this.calibratingGun && !this.calibratingCharacter && !isDead;
-    let bestKind: 'weapon' | 'bomb' | 'dart' | 'knife' | 'prop' | null = null;
+    // Raycast ground pickups with proximity cone across all weapons, bombs, dart, miniCar, knife, and props
+    const canScanPickups =
+      !this.calibratingGun && !this.calibratingCharacter && !isDead && !this.isDrivingMiniCar();
+    let bestKind: 'weapon' | 'bomb' | 'dart' | 'minicar' | 'knife' | 'prop' | null = null;
     let bestWeapon: WaterGunProp | null = null;
     let bestBomb: BombProp | null = null;
     let bestProp: RandomProp | null = null;
@@ -2603,6 +3242,16 @@ export class GameEngine {
           bestKind = 'dart';
         }
       }
+      if (this.miniCar) {
+        const score = this.miniCar.raycastCursor(this.camera, this.map);
+        if (score !== null && score < bestScore) {
+          bestScore = score;
+          bestWeapon = null;
+          bestBomb = null;
+          bestProp = null;
+          bestKind = 'minicar';
+        }
+      }
       if (this.knife) {
         const score = this.knife.raycastCursor(this.camera, this.map);
         if (score !== null && score < bestScore) {
@@ -2632,11 +3281,13 @@ export class GameEngine {
       b.setCursorTargeted(bestKind === 'bomb' && b === bestBomb);
     }
     this.dart?.setCursorTargeted(bestKind === 'dart');
+    this.miniCar?.setCursorTargeted(bestKind === 'minicar');
     this.knife?.setCursorTargeted(bestKind === 'knife');
 
     const nowPropTarget =
       this.randomProps?.setTargetedProp(bestKind === 'prop' ? bestProp : null) ?? null;
 
+    this.carExplosions.update(dt, this.map);
     this.splats.update(dt, this.map, this.randomProps, this.bombs, this.remotePlayers, (h) =>
       this.onRemoteProjectileHit('watergun', h),
     );
@@ -2672,6 +3323,7 @@ export class GameEngine {
           activeSlot: this.activeSlot,
           heldKind,
           aiming: Boolean(this.getHeldWeapon()?.aiming),
+          drivingCar: this.isDrivingMiniCar(),
         });
       }
     }
@@ -2680,12 +3332,49 @@ export class GameEngine {
       prevWeaponTarget !== bestWeapon ||
       prevBombTarget !== bestBomb ||
       prevDartTargeted !== Boolean(this.dart?.cursorTargeted) ||
+      prevMiniCarTargeted !== Boolean(this.miniCar?.cursorTargeted) ||
       prevKnifeTargeted !== Boolean(this.knife?.cursorTargeted) ||
-      prevPropTarget !== nowPropTarget;
+      prevPropTarget !== nowPropTarget ||
+      this.isDrivingMiniCar();
     this.emitState(targetChanged);
   }
 
   private updateCameraTransform(dt: number, isSprinting: boolean): void {
+    const drivingCarNow = this.isDrivingMiniCar();
+    if (drivingCarNow && this.miniCar) {
+      const speedRatio = Math.min(1.2, Math.abs(this.miniCar.speed) / MiniCarProp.TOP_SPEED);
+      const targetFov = this.settings.fov + speedRatio * 7.5;
+      if (Math.abs(this.currentFov - targetFov) > 0.02) {
+        this.currentFov = THREE.MathUtils.damp(this.currentFov, targetFov, 10, dt);
+        this.camera.fov = this.currentFov;
+        this.camera.updateProjectionMatrix();
+      }
+      const carCamPos = new THREE.Vector3();
+      this.miniCar.getDriverCameraPosition(carCamPos);
+      const rumble = speedRatio > 0.15 ? (Math.random() - 0.5) * 0.004 * speedRatio : 0;
+      let shakeX = 0;
+      let shakeY = 0;
+      let shakeRoll = 0;
+      if (this.cameraShake > 0.001) {
+        shakeX = (Math.random() - 0.5) * this.cameraShake;
+        shakeY = (Math.random() - 0.5) * this.cameraShake;
+        shakeRoll = (Math.random() - 0.5) * this.cameraShake * 0.45;
+        this.cameraShake = Math.max(0, this.cameraShake - dt * 0.34);
+      }
+      this.camera.position.set(
+        carCamPos.x + shakeX,
+        carCamPos.y + rumble + shakeY,
+        carCamPos.z,
+      );
+      this.camera.rotation.set(
+        this.pitch,
+        this.yaw,
+        this.miniCar.tiltRoll * 0.35 + shakeRoll,
+        'YXZ',
+      );
+      return;
+    }
+
     const targetEye = this.controller.getTargetEyeHeight();
     this.currentEyeHeight = THREE.MathUtils.damp(this.currentEyeHeight, targetEye, 14, dt);
 
@@ -2808,6 +3497,7 @@ export class GameEngine {
     this.localPreviewRig = null;
     this.remotePlayers?.dispose();
     this.remotePlayers = null;
+    this.carExplosions.dispose();
     this.splats.dispose();
     this.toothpicks?.dispose();
     this.nerfDarts?.dispose();
@@ -2820,6 +3510,8 @@ export class GameEngine {
     this.bombs = [];
     this.dart?.dispose();
     this.dart = null;
+    this.miniCar?.dispose();
+    this.miniCar = null;
     for (const w of this.weapons) {
       w.dispose();
     }

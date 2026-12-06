@@ -638,6 +638,52 @@ export class WaterSplatSystem {
     }
   }
 
+  public spawnAshExplosion(
+    origin: THREE.Vector3,
+    map: LoadedMap,
+    randomProps?: RandomPropManager | null,
+  ): void {
+    const dir = new THREE.Vector3();
+    const ashOrigin = origin.clone();
+    ashOrigin.y += 0.14;
+    const ashRays = 28;
+    for (let i = 0; i < ashRays; i++) {
+      if (i < 6) {
+        const a = (i / 6) * Math.PI * 2 + Math.random() * 0.45;
+        dir.set(Math.cos(a) * 0.45, -0.9, Math.sin(a) * 0.45).normalize();
+      } else {
+        const theta = Math.random() * Math.PI * 2;
+        const phi = Math.acos(THREE.MathUtils.lerp(-0.92, 0.82, Math.random()));
+        dir.set(
+          Math.sin(phi) * Math.cos(theta),
+          Math.cos(phi),
+          Math.sin(phi) * Math.sin(theta),
+        ).normalize();
+      }
+
+      _ray.set(ashOrigin, dir);
+      const hit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
+      const maxAshDist = 5.4;
+      if (hit && hit.distance <= maxAshDist) {
+        if (hit.face) {
+          _hitNormal.copy(hit.face.normal);
+          if (_hitNormal.dot(dir) > 0) _hitNormal.negate();
+        } else {
+          _hitNormal.copy(dir).negate();
+        }
+        _hitNormal.normalize();
+        const falloff = Math.max(0.28, 1 - hit.distance / maxAshDist);
+        this.createAshDecal(hit.point, _hitNormal, falloff, map);
+      }
+
+      const propHit = randomProps?.raycastProjectile(ashOrigin, dir, maxAshDist) ?? null;
+      if (propHit && (!hit || propHit.distance < hit.distance)) {
+        const falloff = Math.max(0.32, 1 - propHit.distance / maxAshDist);
+        this.createPropAshDecal(propHit, falloff);
+      }
+    }
+  }
+
   public update(
     dt: number,
     map: LoadedMap,

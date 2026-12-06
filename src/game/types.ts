@@ -76,7 +76,7 @@ export interface HeldPose {
   scale: number;
 }
 
-export type WeaponKind = 'watergun' | 'woodgun' | 'nerfgun' | 'knife' | 'bomb' | 'dart';
+export type WeaponKind = 'watergun' | 'woodgun' | 'nerfgun' | 'knife' | 'bomb' | 'dart' | 'minicar';
 
 export type RoundPhase = 'playing' | 'replay' | 'scoreboard' | 'match_end';
 
@@ -123,6 +123,7 @@ export interface RemotePlayerSnapshot {
   activeSlot: 1 | 2;
   heldKind: string | null;
   aiming: boolean;
+  drivingCar: boolean;
   pain: number;
   maxPain: number;
   eliminated: boolean;
@@ -212,6 +213,9 @@ export interface HudState {
   reloadingWaterGun: boolean;
   bombArmed: boolean;
   bombFuseRemaining: number;
+  drivingCar: boolean;
+  carFuseRemaining: number;
+  carSpeed: number;
   playerPain: number;
   playerMaxPain: number;
   damageFlash: number;

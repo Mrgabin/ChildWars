@@ -15,6 +15,7 @@ export interface ReplayActorPose {
   grounded: boolean;
   heldKind: string | null;
   aiming: boolean;
+  drivingCar?: boolean;
   pain: number;
   maxPain: number;
   eliminated: boolean;

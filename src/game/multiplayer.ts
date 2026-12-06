@@ -30,12 +30,34 @@ export interface MultiplayerHitEvent {
   victimDeaths: number;
 }
 
+export type CarSyncEventType =
+  | 'spawn'
+  | 'pickup'
+  | 'drop'
+  | 'drive_start'
+  | 'drive_state'
+  | 'explode'
+  | 'hide';
+
+export interface MultiplayerCarEvent {
+  event: CarSyncEventType;
+  playerId: string;
+  ownerId: string | null;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  speed: number;
+  fuseRemaining: number;
+}
+
 export interface MultiplayerCallbacks {
   onStateChange: (state: MultiplayerRoomState) => void;
   onRemoteState: (player: RemotePlayerSnapshot) => void;
   onRosterSync: (players: RemotePlayerSnapshot[], selfId: string | null) => void;
   onRemoteRemoved: (playerId: string) => void;
   onRemoteAction: (ev: MultiplayerActionEvent) => void;
+  onCarEvent: (ev: MultiplayerCarEvent) => void;
   onPlayerHit: (ev: MultiplayerHitEvent) => void;
   onPlayerRespawned: (playerId: string, pain: number) => void;
   onRoundStart: (
@@ -171,6 +193,7 @@ function createInitialSnapshot(id: string, name: string, skin: string): RemotePl
     activeSlot: 1,
     heldKind: 'knife',
     aiming: false,
+    drivingCar: false,
     pain: 0,
     maxPain: MAX_PLAYER_PAIN,
     eliminated: false,
@@ -178,6 +201,30 @@ function createInitialSnapshot(id: string, name: string, skin: string): RemotePl
     kills: 0,
     deaths: 0,
     headshots: 0,
+  };
+}
+
+interface HostCarState {
+  mode: 'hidden' | 'ground' | 'held' | 'driving';
+  ownerId: string | null;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  speed: number;
+  fuseRemaining: number;
+}
+
+function createDefaultHostCarState(): HostCarState {
+  return {
+    mode: 'hidden',
+    ownerId: null,
+    x: 0,
+    y: 0,
+    z: 0,
+    yaw: 0,
+    speed: 0,
+    fuseRemaining: 0,
   };
 }
 
@@ -192,6 +239,7 @@ export class MultiplayerClient {
   private hostConnections = new Map<string, DataConnection>();
   private hostRespawnTimers = new Map<string, number>();
   private hostMatch: MultiplayerMatchState = createDefaultMatchState();
+  private hostCarState: HostCarState = createDefaultHostCarState();
   private hostHadMultiplayerMatch = false;
   private hostTimerInterval: number | null = null;
   private hostPhaseTimeout: number | null = null;
@@ -486,6 +534,7 @@ export class MultiplayerClient {
     this.hostRoomCode = '';
     this.hostSelfId = '';
     this.hostMatch = createDefaultMatchState();
+    this.hostCarState = createDefaultHostCarState();
     this.hostHadMultiplayerMatch = false;
     this.peerMode = 'none';
 
@@ -560,6 +609,7 @@ export class MultiplayerClient {
       this.hostRoomCode = code;
       this.hostSelfId = id;
       this.hostMatch = createDefaultMatchState();
+      this.hostCarState = createDefaultHostCarState();
       this.hostHadMultiplayerMatch = false;
       const selfPlayer = createInitialSnapshot(id, name, skin);
       this.hostPlayers.set(id, selfPlayer);
@@ -573,6 +623,7 @@ export class MultiplayerClient {
         hostId: id,
         maxPlayers: MAX_ROOM_PLAYERS,
         match: { ...this.hostMatch },
+        carState: { ...this.hostCarState },
         players: [{ ...selfPlayer }],
       });
     });
@@ -704,6 +755,7 @@ export class MultiplayerClient {
     for (const p of this.hostPlayers.values()) {
       p.pain = 0;
       p.eliminated = false;
+      p.drivingCar = false;
       if (resetScores) {
         p.score = 0;
         p.kills = 0;
@@ -712,6 +764,7 @@ export class MultiplayerClient {
       }
     }
 
+    this.hostCarState = createDefaultHostCarState();
     this.hostMatch = {
       ...this.hostMatch,
       roundPhase: 'playing',
@@ -853,6 +906,21 @@ export class MultiplayerClient {
     this.hostPlayers.delete(guestId);
 
     this.assignHostSpawnSlots();
+    if (this.hostCarState.ownerId === guestId) {
+      this.hostCarState = createDefaultHostCarState();
+      this.broadcastHost({
+        type: 'car:event',
+        event: 'hide',
+        playerId: guestId,
+        ownerId: null,
+        x: 0,
+        y: 0,
+        z: 0,
+        yaw: 0,
+        speed: 0,
+        fuseRemaining: 0,
+      });
+    }
     if (this.hostPlayers.size < 2) {
       this.clearHostMatchTimers();
       this.hostHadMultiplayerMatch = false;
@@ -865,6 +933,7 @@ export class MultiplayerClient {
       for (const p of this.hostPlayers.values()) {
         p.pain = 0;
         p.eliminated = false;
+        p.drivingCar = false;
       }
     }
 
@@ -919,6 +988,7 @@ export class MultiplayerClient {
         hostId: this.hostSelfId,
         maxPlayers: MAX_ROOM_PLAYERS,
         match: { ...this.hostMatch },
+        carState: { ...this.hostCarState },
         players: Array.from(this.hostPlayers.values()).map((p) => ({ ...p })),
       });
 
@@ -1005,11 +1075,66 @@ export class MultiplayerClient {
       sender.activeSlot = msg.activeSlot === 2 ? 2 : 1;
       sender.heldKind = typeof msg.heldKind === 'string' ? msg.heldKind.slice(0, 24) : null;
       sender.aiming = Boolean(msg.aiming);
+      sender.drivingCar = Boolean(msg.drivingCar);
 
       this.broadcastHost(
         {
           type: 'player:state',
           player: { ...sender },
+        },
+        sender.id,
+      );
+      return;
+    }
+
+    if (msg.type === 'car:event') {
+      const event = typeof msg.event === 'string' ? msg.event.slice(0, 24) : '';
+      const x = clampFinite(msg.x, -80, 80, 0);
+      const y = clampFinite(msg.y, -25, 40, 0);
+      const z = clampFinite(msg.z, -80, 80, 0);
+      const yaw = clampFinite(msg.yaw, -100, 100, 0);
+      const speed = clampFinite(msg.speed, -30, 30, 0);
+      const fuseRemaining = clampFinite(msg.fuseRemaining, 0, 10, 0);
+
+      if (event === 'spawn') {
+        this.hostCarState = { mode: 'ground', ownerId: null, x, y, z, yaw, speed: 0, fuseRemaining: 0 };
+      } else if (event === 'pickup') {
+        if (
+          (this.hostCarState.mode === 'held' || this.hostCarState.mode === 'driving') &&
+          this.hostCarState.ownerId &&
+          this.hostCarState.ownerId !== sender.id
+        ) {
+          return;
+        }
+        this.hostCarState = { mode: 'held', ownerId: sender.id, x, y, z, yaw, speed: 0, fuseRemaining: 0 };
+      } else if (event === 'drop') {
+        sender.drivingCar = false;
+        this.hostCarState = { mode: 'ground', ownerId: null, x, y, z, yaw, speed: 0, fuseRemaining: 0 };
+      } else if (event === 'drive_start') {
+        sender.drivingCar = true;
+        this.hostCarState = { mode: 'driving', ownerId: sender.id, x, y, z, yaw, speed: 0, fuseRemaining: 5 };
+      } else if (event === 'drive_state') {
+        if (this.hostCarState.mode !== 'driving' || this.hostCarState.ownerId !== sender.id) return;
+        this.hostCarState = { mode: 'driving', ownerId: sender.id, x, y, z, yaw, speed, fuseRemaining };
+      } else if (event === 'explode' || event === 'hide') {
+        sender.drivingCar = false;
+        this.hostCarState = createDefaultHostCarState();
+      } else {
+        return;
+      }
+
+      this.broadcastHost(
+        {
+          type: 'car:event',
+          event,
+          playerId: sender.id,
+          ownerId: this.hostCarState.ownerId,
+          x,
+          y,
+          z,
+          yaw,
+          speed,
+          fuseRemaining,
         },
         sender.id,
       );
@@ -1052,7 +1177,7 @@ export class MultiplayerClient {
       if (this.hostMatch.roundPhase !== 'playing') return;
       const victimId = typeof msg.victimId === 'string' ? msg.victimId : '';
       const victim = this.hostPlayers.get(victimId);
-      if (!victim || victim.eliminated || sender.eliminated) return;
+      if (!victim || victim.eliminated || victim.drivingCar || sender.eliminated) return;
 
       const damage = Math.round(clampFinite(msg.damage, 1, MAX_PLAYER_PAIN, 15));
       const isHeadshot = Boolean(msg.isHeadshot);
@@ -1063,6 +1188,7 @@ export class MultiplayerClient {
 
       if (eliminatedNow) {
         victim.eliminated = true;
+        victim.drivingCar = false;
         victim.deaths += 1;
         if (sender.id !== victim.id) {
           sender.kills += 1;
@@ -1101,11 +1227,16 @@ export class MultiplayerClient {
       if (this.hostMatch.roundPhase !== 'playing') return;
       if (sender.eliminated) return;
       const damage = Math.round(clampFinite(msg.damage, 1, MAX_PLAYER_PAIN, 10));
+      const weaponKind =
+        typeof msg.weaponKind === 'string' && msg.weaponKind.slice(0, 24) === 'minicar'
+          ? 'minicar'
+          : 'bomb';
       sender.pain = Math.min(MAX_PLAYER_PAIN, sender.pain + damage);
       const eliminatedNow = sender.pain >= MAX_PLAYER_PAIN;
 
       if (eliminatedNow) {
         sender.eliminated = true;
+        sender.drivingCar = false;
         sender.deaths += 1;
       }
 
@@ -1117,7 +1248,7 @@ export class MultiplayerClient {
         victimName: sender.name,
         damage,
         isHeadshot: false,
-        weaponKind: 'bomb',
+        weaponKind,
         pain: sender.pain,
         maxPain: MAX_PLAYER_PAIN,
         eliminated: eliminatedNow,
@@ -1128,7 +1259,7 @@ export class MultiplayerClient {
 
       if (eliminatedNow) {
         if (this.hostPlayers.size >= 2) {
-          this.endHostRoundByElimination(sender, sender, 'bomb', false);
+          this.endHostRoundByElimination(sender, sender, weaponKind, false);
         } else {
           this.scheduleHostRespawn(sender);
         }
@@ -1147,6 +1278,7 @@ export class MultiplayerClient {
       if (!current) return;
       current.pain = 0;
       current.eliminated = false;
+      current.drivingCar = false;
       this.broadcastHost({
         type: 'player:respawned',
         playerId: current.id,
@@ -1320,6 +1452,46 @@ export class MultiplayerClient {
       };
       this.syncUrlRoomParam(code);
       this.callbacks.onRosterSync(players, selfId);
+      if (msg.carState && typeof msg.carState === 'object') {
+        const cs = msg.carState as Partial<HostCarState>;
+        if (cs.mode === 'ground') {
+          this.callbacks.onCarEvent({
+            event: 'spawn',
+            playerId: cs.ownerId ?? '',
+            ownerId: null,
+            x: Number(cs.x ?? 0),
+            y: Number(cs.y ?? 0),
+            z: Number(cs.z ?? 0),
+            yaw: Number(cs.yaw ?? 0),
+            speed: 0,
+            fuseRemaining: 0,
+          });
+        } else if (cs.mode === 'held') {
+          this.callbacks.onCarEvent({
+            event: 'pickup',
+            playerId: cs.ownerId ?? '',
+            ownerId: cs.ownerId ?? null,
+            x: Number(cs.x ?? 0),
+            y: Number(cs.y ?? 0),
+            z: Number(cs.z ?? 0),
+            yaw: Number(cs.yaw ?? 0),
+            speed: 0,
+            fuseRemaining: 0,
+          });
+        } else if (cs.mode === 'driving') {
+          this.callbacks.onCarEvent({
+            event: 'drive_start',
+            playerId: cs.ownerId ?? '',
+            ownerId: cs.ownerId ?? null,
+            x: Number(cs.x ?? 0),
+            y: Number(cs.y ?? 0),
+            z: Number(cs.z ?? 0),
+            yaw: Number(cs.yaw ?? 0),
+            speed: Number(cs.speed ?? 0),
+            fuseRemaining: Number(cs.fuseRemaining ?? 5),
+          });
+        }
+      }
       this.callbacks.onStateChange({ ...this.state });
       return;
     }
@@ -1407,6 +1579,22 @@ export class MultiplayerClient {
         action: String(msg.action ?? ''),
         origin: (msg.origin as [number, number, number]) ?? [0, 1, 0],
         dir: (msg.dir as [number, number, number]) ?? [0, 0, -1],
+      });
+      return;
+    }
+
+    if (msg.type === 'car:event') {
+      const event = String(msg.event ?? 'hide') as CarSyncEventType;
+      this.callbacks.onCarEvent({
+        event,
+        playerId: String(msg.playerId ?? ''),
+        ownerId: typeof msg.ownerId === 'string' ? msg.ownerId : null,
+        x: Number(msg.x ?? 0),
+        y: Number(msg.y ?? 0),
+        z: Number(msg.z ?? 0),
+        yaw: Number(msg.yaw ?? 0),
+        speed: Number(msg.speed ?? 0),
+        fuseRemaining: Number(msg.fuseRemaining ?? 0),
       });
       return;
     }
@@ -1541,9 +1729,32 @@ export class MultiplayerClient {
     activeSlot: 1 | 2;
     heldKind: string | null;
     aiming: boolean;
+    drivingCar: boolean;
   }): void {
     if (!this.state.roomCode) return;
     this.send({ type: 'player:state', ...payload });
+  }
+
+  public sendCarEvent(payload: {
+    event: CarSyncEventType;
+    x?: number;
+    y?: number;
+    z?: number;
+    yaw?: number;
+    speed?: number;
+    fuseRemaining?: number;
+  }): void {
+    if (!this.state.roomCode) return;
+    this.send({
+      type: 'car:event',
+      event: payload.event,
+      x: payload.x ?? 0,
+      y: payload.y ?? 0,
+      z: payload.z ?? 0,
+      yaw: payload.yaw ?? 0,
+      speed: payload.speed ?? 0,
+      fuseRemaining: payload.fuseRemaining ?? 0,
+    });
   }
 
   public sendAction(
@@ -1565,9 +1776,9 @@ export class MultiplayerClient {
     this.send({ type: 'player:hit', victimId, damage, isHeadshot, weaponKind });
   }
 
-  public sendSelfDamage(damage: number): void {
+  public sendSelfDamage(damage: number, weaponKind: 'bomb' | 'minicar' = 'bomb'): void {
     if (!this.state.roomCode) return;
-    this.send({ type: 'player:self_damage', damage });
+    this.send({ type: 'player:self_damage', damage, weaponKind });
   }
 
   private send(data: Record<string, unknown>): void {

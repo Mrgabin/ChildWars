@@ -55,6 +55,7 @@ interface ServerPlayer {
   activeSlot: 1 | 2;
   heldKind: string | null;
   aiming: boolean;
+  drivingCar: boolean;
   pain: number;
   maxPain: number;
   eliminated: boolean;
@@ -67,6 +68,32 @@ interface ServerPlayer {
   respawnTimer: ReturnType<typeof setTimeout> | null;
 }
 
+type CarSyncMode = 'hidden' | 'ground' | 'held' | 'driving';
+
+interface RoomCarState {
+  mode: CarSyncMode;
+  ownerId: string | null;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  speed: number;
+  fuseRemaining: number;
+}
+
+function createDefaultCarState(): RoomCarState {
+  return {
+    mode: 'hidden',
+    ownerId: null,
+    x: 0,
+    y: 0,
+    z: 0,
+    yaw: 0,
+    speed: 0,
+    fuseRemaining: 0,
+  };
+}
+
 interface Room {
   code: string;
   hostId: string;
@@ -77,6 +104,7 @@ interface Room {
   remainingSec: number;
   lastRoundSummary: RoundEndSummary | null;
   hadMultiplayerMatch: boolean;
+  carState: RoomCarState;
   timerInterval: ReturnType<typeof setInterval> | null;
   phaseTimeout: ReturnType<typeof setTimeout> | null;
 }
@@ -145,6 +173,7 @@ function serializePlayer(p: ServerPlayer) {
     activeSlot: p.activeSlot,
     heldKind: p.heldKind,
     aiming: p.aiming,
+    drivingCar: p.drivingCar,
     pain: p.pain,
     maxPain: p.maxPain,
     eliminated: p.eliminated,
@@ -235,6 +264,7 @@ function startRound(room: Room, resetScores: boolean, playWhistle: boolean): voi
     }
     p.pain = 0;
     p.eliminated = false;
+    p.drivingCar = false;
     if (resetScores) {
       p.score = 0;
       p.kills = 0;
@@ -245,6 +275,7 @@ function startRound(room: Room, resetScores: boolean, playWhistle: boolean): voi
   room.roundPhase = 'playing';
   room.remainingSec = ROUND_DURATION_SEC;
   room.lastRoundSummary = null;
+  room.carState = createDefaultCarState();
 
   broadcastRoom(room, {
     type: 'round:start',
@@ -394,6 +425,22 @@ function leaveCurrentRoom(ws: WebSocket): void {
 
   assignSpawnSlots(room);
 
+  if (room.carState.ownerId === meta.playerId) {
+    room.carState = createDefaultCarState();
+    broadcastRoom(room, {
+      type: 'car:event',
+      event: 'hide',
+      playerId: meta.playerId,
+      ownerId: null,
+      x: 0,
+      y: 0,
+      z: 0,
+      yaw: 0,
+      speed: 0,
+      fuseRemaining: 0,
+    });
+  }
+
   if (room.players.size < 2) {
     clearRoomTimers(room);
     room.roundPhase = 'playing';
@@ -403,6 +450,7 @@ function leaveCurrentRoom(ws: WebSocket): void {
     for (const p of room.players.values()) {
       p.pain = 0;
       p.eliminated = false;
+      p.drivingCar = false;
     }
   }
 
@@ -440,6 +488,7 @@ function createInitialPlayer(
     activeSlot: 1,
     heldKind: 'knife',
     aiming: false,
+    drivingCar: false,
     pain: 0,
     maxPain: MAX_PLAYER_PAIN,
     eliminated: false,
@@ -461,6 +510,7 @@ function sendRoomJoinedState(room: Room, self: ServerPlayer): void {
     hostId: room.hostId,
     maxPlayers: MAX_ROOM_PLAYERS,
     match: serializeMatchState(room),
+    carState: { ...room.carState },
     players: Array.from(room.players.values()).map(serializePlayer),
   });
 }
@@ -588,6 +638,7 @@ async function startServer(): Promise<void> {
           remainingSec: ROUND_DURATION_SEC,
           lastRoundSummary: null,
           hadMultiplayerMatch: false,
+          carState: createDefaultCarState(),
           timerInterval: null,
           phaseTimeout: null,
         };
@@ -700,12 +751,68 @@ async function startServer(): Promise<void> {
         sender.heldKind =
           typeof msg.heldKind === 'string' ? msg.heldKind.slice(0, 24) : null;
         sender.aiming = Boolean(msg.aiming);
+        sender.drivingCar = Boolean(msg.drivingCar);
 
         broadcastRoom(
           room,
           {
             type: 'player:state',
             player: serializePlayer(sender),
+          },
+          sender.id,
+        );
+        return;
+      }
+
+      if (msg.type === 'car:event') {
+        const event = typeof msg.event === 'string' ? msg.event.slice(0, 24) : '';
+        const x = clampFinite(msg.x, -80, 80, 0);
+        const y = clampFinite(msg.y, -25, 40, 0);
+        const z = clampFinite(msg.z, -80, 80, 0);
+        const yaw = clampFinite(msg.yaw, -100, 100, 0);
+        const speed = clampFinite(msg.speed, -30, 30, 0);
+        const fuseRemaining = clampFinite(msg.fuseRemaining, 0, 10, 0);
+
+        if (event === 'spawn') {
+          room.carState = { mode: 'ground', ownerId: null, x, y, z, yaw, speed: 0, fuseRemaining: 0 };
+        } else if (event === 'pickup') {
+          if (
+            (room.carState.mode === 'held' || room.carState.mode === 'driving') &&
+            room.carState.ownerId &&
+            room.carState.ownerId !== sender.id
+          ) {
+            return;
+          }
+          room.carState = { mode: 'held', ownerId: sender.id, x, y, z, yaw, speed: 0, fuseRemaining: 0 };
+        } else if (event === 'drop') {
+          sender.drivingCar = false;
+          room.carState = { mode: 'ground', ownerId: null, x, y, z, yaw, speed: 0, fuseRemaining: 0 };
+        } else if (event === 'drive_start') {
+          sender.drivingCar = true;
+          room.carState = { mode: 'driving', ownerId: sender.id, x, y, z, yaw, speed: 0, fuseRemaining: 5 };
+        } else if (event === 'drive_state') {
+          if (room.carState.mode !== 'driving' || room.carState.ownerId !== sender.id) return;
+          room.carState = { mode: 'driving', ownerId: sender.id, x, y, z, yaw, speed, fuseRemaining };
+        } else if (event === 'explode' || event === 'hide') {
+          sender.drivingCar = false;
+          room.carState = createDefaultCarState();
+        } else {
+          return;
+        }
+
+        broadcastRoom(
+          room,
+          {
+            type: 'car:event',
+            event,
+            playerId: sender.id,
+            ownerId: room.carState.ownerId,
+            x,
+            y,
+            z,
+            yaw,
+            speed,
+            fuseRemaining,
           },
           sender.id,
         );
@@ -747,7 +854,7 @@ async function startServer(): Promise<void> {
         if (room.roundPhase !== 'playing') return;
         const victimId = typeof msg.victimId === 'string' ? msg.victimId : '';
         const victim = room.players.get(victimId);
-        if (!victim || victim.eliminated || sender.eliminated) return;
+        if (!victim || victim.eliminated || victim.drivingCar || sender.eliminated) return;
 
         const damage = Math.round(clampFinite(msg.damage, 1, MAX_PLAYER_PAIN, 15));
         const isHeadshot = Boolean(msg.isHeadshot);
@@ -758,6 +865,7 @@ async function startServer(): Promise<void> {
 
         if (eliminatedNow) {
           victim.eliminated = true;
+          victim.drivingCar = false;
           victim.deaths += 1;
           if (sender.id !== victim.id) {
             sender.kills += 1;
@@ -794,6 +902,7 @@ async function startServer(): Promise<void> {
               if (!rooms.has(roomRef.code) || !roomRef.players.has(victimRef.id)) return;
               victimRef.pain = 0;
               victimRef.eliminated = false;
+              victimRef.drivingCar = false;
               broadcastRoom(roomRef, {
                 type: 'player:respawned',
                 playerId: victimRef.id,
@@ -809,10 +918,15 @@ async function startServer(): Promise<void> {
         if (room.roundPhase !== 'playing') return;
         if (sender.eliminated) return;
         const damage = Math.round(clampFinite(msg.damage, 1, MAX_PLAYER_PAIN, 10));
+        const weaponKind =
+          typeof msg.weaponKind === 'string' && msg.weaponKind.slice(0, 24) === 'minicar'
+            ? 'minicar'
+            : 'bomb';
         sender.pain = Math.min(MAX_PLAYER_PAIN, sender.pain + damage);
         const eliminatedNow = sender.pain >= MAX_PLAYER_PAIN;
         if (eliminatedNow) {
           sender.eliminated = true;
+          sender.drivingCar = false;
           sender.deaths += 1;
         }
         broadcastRoom(room, {
@@ -823,7 +937,7 @@ async function startServer(): Promise<void> {
           victimName: sender.name,
           damage,
           isHeadshot: false,
-          weaponKind: 'bomb',
+          weaponKind,
           pain: sender.pain,
           maxPain: MAX_PLAYER_PAIN,
           eliminated: eliminatedNow,
@@ -833,7 +947,7 @@ async function startServer(): Promise<void> {
         });
         if (eliminatedNow) {
           if (room.players.size >= 2) {
-            endRoundByElimination(room, sender, sender, 'bomb', false);
+            endRoundByElimination(room, sender, sender, weaponKind, false);
           } else {
             if (sender.respawnTimer) clearTimeout(sender.respawnTimer);
             const roomRef = room;
@@ -843,6 +957,7 @@ async function startServer(): Promise<void> {
               if (!rooms.has(roomRef.code) || !roomRef.players.has(selfRef.id)) return;
               selfRef.pain = 0;
               selfRef.eliminated = false;
+              selfRef.drivingCar = false;
               broadcastRoom(roomRef, {
                 type: 'player:respawned',
                 playerId: selfRef.id,
