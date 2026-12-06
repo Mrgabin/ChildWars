@@ -2,7 +2,18 @@ import * as THREE from 'three';
 import { loadCachedGltf } from './assetCache';
 import { evaluateCursorPickup } from './pickup';
 import { scanRoomSpawnPools, shuffleInPlace, type RoomSpawnPools } from './spawn';
+import type { HeldPose } from './types';
 import type { LoadedMap } from './world';
+
+export const DEFAULT_SHEEP_MODEL_POSE: HeldPose = {
+  posX: 0,
+  posY: 0,
+  posZ: 0,
+  rotX: 0,
+  rotY: 0,
+  rotZ: 0,
+  scale: 1,
+};
 
 const sheepGlbModules = import.meta.glob('./Objet/utiliter/*sheep*.{glb,GLB}', {
   eager: true,
@@ -41,6 +52,7 @@ export interface SheepVisualRig {
   root: THREE.Group;
   bodyPivot: THREE.Group;
   setCursorTargeted: (active: boolean) => void;
+  setModelPose: (pose: HeldPose) => void;
   updateAnimation: (
     dt: number,
     horizSpeed: number,
@@ -312,6 +324,8 @@ export function createSheepVisualRig(
   const outlineMeshes: THREE.Mesh[] = [];
   const disposables: { dispose: () => void }[] = [];
 
+  const modelTransformGroup = new THREE.Group();
+
   if (proto.templateScene) {
     const cloned = proto.templateScene.clone(true);
     cloned.traverse((child) => {
@@ -328,12 +342,14 @@ export function createSheepVisualRig(
         outlineMeshes.push(ol);
       }
     });
-    bodyPivot.add(cloned);
+    modelTransformGroup.add(cloned);
+    bodyPivot.add(modelTransformGroup);
     root.add(bodyPivot);
   } else {
     const built = buildProceduralLowPolySheep(proto.outlineMat, isSoftwareGl);
-    root.add(built.root);
-    bodyPivot = built.bodyPivot;
+    modelTransformGroup.add(built.bodyPivot);
+    bodyPivot.add(modelTransformGroup);
+    root.add(bodyPivot);
     legs = built.legs;
     outlineMeshes.push(...built.outlineMeshes);
     disposables.push(...built.disposables);
@@ -348,6 +364,18 @@ export function createSheepVisualRig(
       ol.visible = active;
     }
   };
+
+  const setModelPose = (pose: HeldPose) => {
+    modelTransformGroup.position.set(pose.posX, pose.posY, pose.posZ);
+    modelTransformGroup.rotation.set(
+      THREE.MathUtils.degToRad(pose.rotX),
+      THREE.MathUtils.degToRad(pose.rotY),
+      THREE.MathUtils.degToRad(pose.rotZ),
+      'YXZ',
+    );
+    modelTransformGroup.scale.setScalar(pose.scale);
+  };
+  setModelPose(DEFAULT_SHEEP_MODEL_POSE);
 
   const updateAnimation = (
     dt: number,
@@ -407,6 +435,7 @@ export function createSheepVisualRig(
     root,
     bodyPivot,
     setCursorTargeted,
+    setModelPose,
     updateAnimation,
     dispose,
   };
@@ -466,12 +495,19 @@ export class SheepManager {
     this.spawnTimer = 6.5 + Math.random() * 5.5;
   }
 
+  public setSheepModelPose(pose: HeldPose): void {
+    for (const slot of this.slots) {
+      slot.rig.setModelPose(pose);
+    }
+  }
+
   public static async create(
     scene: THREE.Scene,
     maxAnisotropy: number,
     isSoftwareGl: boolean,
     enabled: boolean,
-  ): Promise<SheepManager> {
+  ): Promise<SheepManager | null> {
+    if (!enabled) return null;
     const proto = await loadSheepPrototype(maxAnisotropy, isSoftwareGl);
     return new SheepManager(scene, proto, isSoftwareGl, enabled);
   }

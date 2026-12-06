@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js';
 import type { BombProp } from './bomb';
+import { getBombVariant, type BombVariantId } from './bombVariants';
 import type { PropProjectileHit, RandomPropManager } from './props';
 import type { RemotePlayerHit, RemotePlayerManager } from './remotePlayers';
 import type { GraphicsQuality, GrenadeQuality } from './types';
@@ -69,6 +70,41 @@ interface ActiveSpark {
   vel: THREE.Vector3;
   age: number;
   maxAge: number;
+}
+
+export type HazardZoneKind =
+  | 'slime'
+  | 'electric'
+  | 'cryo'
+  | 'vortex'
+  | 'fire'
+  | 'toxic'
+  | 'heal';
+
+export interface HazardZoneState {
+  id: number;
+  kind: HazardZoneKind;
+  center: THREE.Vector3;
+  radius: number;
+  age: number;
+  maxAge: number;
+  group: THREE.Group;
+  ringMesh: THREE.Mesh;
+  discMesh: THREE.Mesh;
+  ringMat: THREE.MeshBasicMaterial;
+  discMat: THREE.MeshBasicMaterial;
+  particleTimer: number;
+  fromRemote: boolean;
+}
+
+export interface HazardZoneEffectSummary {
+  inSlime: boolean;
+  inCryo: boolean;
+  inElectric: boolean;
+  inFire: boolean;
+  inToxic: boolean;
+  inHeal: boolean;
+  vortexPull: THREE.Vector3 | null;
 }
 
 const _ray = new THREE.Ray();
@@ -256,6 +292,10 @@ export class WaterSplatSystem {
   private lightPool: ActiveExplosionLightSlot[] = [];
   private shockwaves: ActiveShockwave[] = [];
   private sparks: ActiveSpark[] = [];
+  private hazardZones: HazardZoneState[] = [];
+  private nextHazardId = 1;
+  private zoneDiscGeometry: THREE.BufferGeometry;
+  private zoneRingGeometry: THREE.BufferGeometry;
   private colorCursor = 0;
   private maxDecals = 150;
   private splatScale = 1;
@@ -279,6 +319,10 @@ export class WaterSplatSystem {
     this.shockwaveGeometry.rotateX(-Math.PI / 2);
     this.sparkGeometry = new THREE.SphereGeometry(0.02, 6, 5);
     this.sparkGeometry.scale(1, 1, 4.2);
+    this.zoneDiscGeometry = new THREE.CircleGeometry(1, 28);
+    this.zoneDiscGeometry.rotateX(-Math.PI / 2);
+    this.zoneRingGeometry = new THREE.RingGeometry(0.86, 1.0, 32);
+    this.zoneRingGeometry.rotateX(-Math.PI / 2);
 
     for (let i = 0; i < 8; i++) {
       this.splatTextures.push(createRandomSplatTexture(i));
@@ -685,6 +729,496 @@ export class WaterSplatSystem {
     }
   }
 
+  public spawnVariantExplosion(
+    variantId: BombVariantId,
+    origin: THREE.Vector3,
+    map: LoadedMap,
+    randomProps?: RandomPropManager | null,
+    fromRemote = false,
+  ): void {
+    if (variantId === 'classic') {
+      this.spawnExplosion(origin, map, randomProps);
+      return;
+    }
+
+    const def = getBombVariant(variantId);
+    const tier = this.getEffectiveBlastTier();
+
+    if (this.grenadeFlashLight) {
+      const slot =
+        this.lightPool.find((s) => !s.active) ??
+        this.lightPool.reduce((oldest, cur) => (cur.age > oldest.age ? cur : oldest));
+      slot.light.color.setHex(def.lightColor);
+      slot.light.position.set(origin.x, origin.y + 0.4, origin.z);
+      slot.light.intensity = variantId === 'flash' ? 32 : variantId === 'mega' ? 24 : 15;
+      slot.active = true;
+      slot.age = 0;
+      slot.maxAge = variantId === 'flash' ? 0.45 : 0.6;
+      slot.peakIntensity = slot.light.intensity;
+    }
+
+    const addRing = (color: number, endScale: number, maxAge = 0.42) => {
+      const mat = new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.88,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(this.shockwaveGeometry, mat);
+      mesh.position.set(origin.x, origin.y + 0.08, origin.z);
+      mesh.scale.setScalar(0.35);
+      mesh.raycast = () => {};
+      this.scene.add(mesh);
+      this.shockwaves.push({
+        mesh,
+        material: mat,
+        age: 0,
+        maxAge,
+        startScale: 0.35,
+        endScale,
+      });
+    };
+
+    const addPuff = (
+      color: number,
+      pos: THREE.Vector3,
+      vel: THREE.Vector3,
+      maxAge: number,
+      startScale: number,
+      endScale: number,
+      startOpacity: number,
+    ) => {
+      const mat = new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: startOpacity,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(this.smokeGeometry, mat);
+      mesh.position.copy(pos);
+      mesh.scale.setScalar(startScale);
+      mesh.raycast = () => {};
+      this.scene.add(mesh);
+      this.smokePuffs.push({
+        mesh,
+        material: mat,
+        vel,
+        age: 0,
+        maxAge,
+        startScale,
+        endScale,
+        startOpacity,
+      });
+    };
+
+    const addSparks = (colors: number[], count: number, minSpeed: number, maxSpeed: number) => {
+      const sDir = new THREE.Vector3();
+      for (let i = 0; i < count; i++) {
+        const theta = Math.random() * Math.PI * 2;
+        const phi = Math.acos(THREE.MathUtils.lerp(-0.35, 0.96, Math.random()));
+        sDir.set(
+          Math.sin(phi) * Math.cos(theta),
+          Math.cos(phi),
+          Math.sin(phi) * Math.sin(theta),
+        ).normalize();
+        const col = colors[i % colors.length];
+        const sMat = new THREE.MeshBasicMaterial({
+          color: col,
+          transparent: true,
+          opacity: 1,
+        });
+        const startPos = origin.clone().addScaledVector(sDir, 0.14);
+        const sMesh = new THREE.Mesh(this.sparkGeometry, sMat);
+        sMesh.position.copy(startPos);
+        _lookTarget.copy(startPos).add(sDir);
+        sMesh.lookAt(_lookTarget);
+        sMesh.raycast = () => {};
+        this.scene.add(sMesh);
+        this.sparks.push({
+          mesh: sMesh,
+          material: sMat,
+          pos: startPos,
+          vel: sDir.clone().multiplyScalar(minSpeed + Math.random() * (maxSpeed - minSpeed)),
+          age: 0,
+          maxAge: 0.45 + Math.random() * 0.55,
+        });
+      }
+    };
+
+    switch (variantId) {
+      case 'smoke': {
+        addRing(0xcbd5e1, 6.2, 0.5);
+        const count = tier === 'low' ? 18 : tier === 'medium' ? 28 : 38;
+        for (let i = 0; i < count; i++) {
+          const ang = Math.random() * Math.PI * 2;
+          const dist = Math.random() * 2.4;
+          const p = new THREE.Vector3(
+            origin.x + Math.cos(ang) * dist,
+            origin.y + 0.15 + Math.random() * 1.4,
+            origin.z + Math.sin(ang) * dist,
+          );
+          const v = new THREE.Vector3(
+            Math.cos(ang) * (0.4 + Math.random() * 1.2),
+            0.22 + Math.random() * 0.45,
+            Math.sin(ang) * (0.4 + Math.random() * 1.2),
+          );
+          addPuff(
+            i % 3 === 0 ? 0xe2e8f0 : i % 2 === 0 ? 0x94a3b8 : 0x64748b,
+            p,
+            v,
+            6.5 + Math.random() * 2.2,
+            1.6 + Math.random() * 0.9,
+            5.0 + Math.random() * 2.5,
+            0.82,
+          );
+        }
+        break;
+      }
+
+      case 'paint': {
+        addRing(0xf472b6, 6.4, 0.4);
+        const dir = new THREE.Vector3();
+        const count = tier === 'low' ? 28 : tier === 'medium' ? 48 : 72;
+        for (let i = 0; i < count; i++) {
+          if (this.pearls.length >= WaterSplatSystem.MAX_PEARLS) {
+            this.removePearlAt(0);
+          }
+          const theta = Math.random() * Math.PI * 2;
+          const phi = Math.acos(THREE.MathUtils.lerp(-0.4, 0.96, Math.random()));
+          dir.set(
+            Math.sin(phi) * Math.cos(theta),
+            Math.cos(phi),
+            Math.sin(phi) * Math.sin(theta),
+          ).normalize();
+          const color = SPLAT_PALETTE[i % SPLAT_PALETTE.length];
+          const mat = new THREE.MeshStandardMaterial({
+            color,
+            emissive: color,
+            emissiveIntensity: 0.42,
+            roughness: 0.14,
+            metalness: 0.05,
+            transparent: true,
+            opacity: 0.95,
+          });
+          const startPos = origin.clone().addScaledVector(dir, 0.12);
+          const mesh = new THREE.Mesh(this.pearlGeometry, mat);
+          mesh.position.copy(startPos);
+          _lookTarget.copy(startPos).add(dir);
+          mesh.lookAt(_lookTarget);
+          this.scene.add(mesh);
+          this.pearls.push({
+            mesh,
+            material: mat,
+            pos: startPos,
+            vel: dir.clone().multiplyScalar(9 + Math.random() * 16),
+            color,
+            age: 0,
+            fromRemote,
+          });
+        }
+        if (this.grenadeDecals) {
+          for (let i = 0; i < 14; i++) {
+            const theta = Math.random() * Math.PI * 2;
+            const phi = Math.acos(THREE.MathUtils.lerp(-0.92, 0.78, Math.random()));
+            dir.set(
+              Math.sin(phi) * Math.cos(theta),
+              Math.cos(phi),
+              Math.sin(phi) * Math.sin(theta),
+            ).normalize();
+            _ray.set(origin.clone().add(new THREE.Vector3(0, 0.15, 0)), dir);
+            const hit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
+            if (hit && hit.distance <= 5.4) {
+              if (hit.face) {
+                _hitNormal.copy(hit.face.normal);
+                if (_hitNormal.dot(dir) > 0) _hitNormal.negate();
+              } else {
+                _hitNormal.copy(dir).negate();
+              }
+              _hitNormal.normalize();
+              this.createConformalSplat(
+                hit.point,
+                _hitNormal,
+                SPLAT_PALETTE[i % SPLAT_PALETTE.length],
+                map,
+              );
+            }
+          }
+        }
+        break;
+      }
+
+      case 'speed': {
+        addRing(0x22d3ee, 6.2, 0.45);
+        addRing(0x67e8f9, 4.5, 0.35);
+        addSparks([0x22d3ee, 0x06b6d4, 0xffffff], 22, 10, 20);
+        addPuff(0x22d3ee, origin.clone(), new THREE.Vector3(0, 1.4, 0), 0.45, 0.8, 3.6, 0.65);
+        break;
+      }
+
+      case 'slime': {
+        addRing(0xa3e635, 5.8, 0.45);
+        addSparks([0x84cc16, 0xbef264, 0x4d7c0f], 18, 6, 14);
+        this.spawnHazardZone('slime', origin, 5.2, 6.5, 0x84cc16, 0xbef264, map, fromRemote);
+        break;
+      }
+
+      case 'electric': {
+        addRing(0x38bdf8, 6.4, 0.32);
+        addRing(0xffffff, 4.8, 0.24);
+        addSparks([0x7dd3fc, 0x38bdf8, 0xffffff], 32, 14, 28);
+        this.spawnHazardZone('electric', origin, 5.4, 4.0, 0x0ea5e9, 0xe0f2fe, map, fromRemote);
+        break;
+      }
+
+      case 'mega': {
+        this.spawnExplosion(origin, map, randomProps);
+        addRing(0xff2e2e, 9.2, 0.56);
+        addRing(0xfef08a, 7.6, 0.42);
+        addSparks([0xff2e2e, 0xfacc15, 0xffffff], 34, 15, 30);
+        break;
+      }
+
+      case 'cluster': {
+        addRing(0xfb923c, 5.0, 0.38);
+        addSparks([0xf97316, 0xfef08a, 0xef4444], 20, 10, 20);
+        addPuff(0xfb923c, origin.clone(), new THREE.Vector3(0, 1.2, 0), 0.4, 0.8, 3.8, 0.85);
+        if (this.grenadeDecals) {
+          this.spawnAshExplosion(origin, map, randomProps);
+        }
+        break;
+      }
+
+      case 'cryo': {
+        addRing(0xbae6fd, 6.5, 0.48);
+        addSparks([0xe0f2fe, 0x93c5fd, 0xffffff], 26, 8, 18);
+        this.spawnHazardZone('cryo', origin, 5.5, 6.0, 0x7dd3fc, 0xe0f2fe, map, fromRemote);
+        break;
+      }
+
+      case 'vortex': {
+        addRing(0xc084fc, 7.8, 0.52);
+        addPuff(0x3b0764, origin.clone().add(new THREE.Vector3(0, 0.6, 0)), new THREE.Vector3(), 3.2, 1.4, 2.2, 0.85);
+        this.spawnHazardZone('vortex', origin, 7.4, 3.2, 0x9333ea, 0xe879f9, map, fromRemote);
+        break;
+      }
+
+      case 'bounce': {
+        addRing(0xfde047, 6.5, 0.42);
+        addRing(0xfacc15, 4.4, 0.32);
+        addSparks([0xfde047, 0xfef9c3, 0xf59e0b], 24, 12, 22);
+        break;
+      }
+
+      case 'repulse': {
+        addRing(0x60a5fa, 8.6, 0.36);
+        addRing(0xffffff, 7.0, 0.28);
+        addSparks([0x60a5fa, 0x93c5fd, 0xffffff], 28, 18, 32);
+        break;
+      }
+
+      case 'fire': {
+        addRing(0xff5a1f, 6.0, 0.44);
+        addSparks([0xff5a1f, 0xfbbf24, 0xef4444], 26, 8, 18);
+        this.spawnHazardZone('fire', origin, 5.0, 5.5, 0xea580c, 0xfbbf24, map, fromRemote);
+        if (this.grenadeDecals) {
+          this.spawnAshExplosion(origin, map, randomProps);
+        }
+        break;
+      }
+
+      case 'flash': {
+        addRing(0xffffff, 8.5, 0.32);
+        addPuff(0xffffff, origin.clone(), new THREE.Vector3(0, 0.4, 0), 0.36, 1.2, 5.6, 0.98);
+        addSparks([0xffffff, 0xf8fafc, 0xe2e8f0], 22, 12, 24);
+        break;
+      }
+
+      case 'toxic': {
+        addRing(0x4ade80, 6.4, 0.46);
+        addSparks([0x4ade80, 0xa855f7, 0x86efac], 22, 7, 15);
+        this.spawnHazardZone('toxic', origin, 5.6, 6.5, 0x22c55e, 0xa855f7, map, fromRemote);
+        break;
+      }
+
+      case 'heal': {
+        addRing(0x34d399, 6.6, 0.5);
+        addSparks([0x34d399, 0x6ee7b7, 0xffffff], 24, 6, 14);
+        this.spawnHazardZone('heal', origin, 5.6, 5.0, 0x10b981, 0xa7f3d0, map, fromRemote);
+        break;
+      }
+
+      case 'seismic': {
+        addRing(0xf59e0b, 8.4, 0.52);
+        addRing(0x92400e, 6.6, 0.45);
+        addRing(0xd97706, 4.8, 0.38);
+        addSparks([0xd97706, 0xf59e0b, 0x78350f], 30, 12, 24);
+        if (this.grenadeDecals) {
+          this.spawnAshExplosion(origin, map, randomProps);
+        }
+        break;
+      }
+
+      case 'confetti': {
+        const colors = [0xf43f5e, 0xfacc15, 0x22d3ee, 0x4ade80, 0xa855f7, 0xfb923c];
+        addRing(0xf43f5e, 6.0, 0.44);
+        addRing(0xfacc15, 4.8, 0.36);
+        addSparks(colors, 46, 9, 21);
+        for (let i = 0; i < 12; i++) {
+          const ang = (i / 12) * Math.PI * 2;
+          addPuff(
+            colors[i % colors.length],
+            origin.clone().add(new THREE.Vector3(Math.cos(ang) * 0.4, 0.25, Math.sin(ang) * 0.4)),
+            new THREE.Vector3(Math.cos(ang) * 2.8, 2.4 + Math.random() * 2.0, Math.sin(ang) * 2.8),
+            0.75,
+            0.45,
+            1.6,
+            0.85,
+          );
+        }
+        break;
+      }
+
+      case 'sticky': {
+        this.spawnExplosion(origin, map, randomProps);
+        addRing(0xfacc15, 5.8, 0.4);
+        break;
+      }
+
+      case 'chaos': {
+        addRing(0xe879f9, 7.0, 0.48);
+        addRing(0x7e22ce, 5.2, 0.38);
+        addSparks([0xd946ef, 0xe879f9, 0x22d3ee, 0xfacc15], 32, 10, 22);
+        addPuff(0xa855f7, origin.clone(), new THREE.Vector3(0, 1.0, 0), 0.7, 1.0, 4.4, 0.78);
+        break;
+      }
+    }
+  }
+
+  private spawnHazardZone(
+    kind: HazardZoneKind,
+    origin: THREE.Vector3,
+    radius: number,
+    maxAge: number,
+    discColor: number,
+    ringColor: number,
+    map: LoadedMap,
+    fromRemote: boolean,
+  ): void {
+    // Snap zone floor height neatly onto nearby ground below origin
+    const _downRay = new THREE.Ray(
+      new THREE.Vector3(origin.x, origin.y + 1.2, origin.z),
+      new THREE.Vector3(0, -1, 0),
+    );
+    const groundHit = map.bvh.raycastFirst(_downRay, THREE.DoubleSide);
+    const floorY = groundHit ? groundHit.point.y + 0.035 : origin.y + 0.035;
+    const center = new THREE.Vector3(origin.x, floorY, origin.z);
+
+    const group = new THREE.Group();
+    group.position.copy(center);
+
+    const discMat = new THREE.MeshBasicMaterial({
+      color: discColor,
+      transparent: true,
+      opacity: 0.34,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const discMesh = new THREE.Mesh(this.zoneDiscGeometry, discMat);
+    discMesh.scale.setScalar(radius);
+    discMesh.raycast = () => {};
+    group.add(discMesh);
+
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: ringColor,
+      transparent: true,
+      opacity: 0.78,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const ringMesh = new THREE.Mesh(this.zoneRingGeometry, ringMat);
+    ringMesh.position.y = 0.015;
+    ringMesh.scale.setScalar(radius);
+    ringMesh.raycast = () => {};
+    group.add(ringMesh);
+
+    this.scene.add(group);
+    this.hazardZones.push({
+      id: this.nextHazardId++,
+      kind,
+      center,
+      radius,
+      age: 0,
+      maxAge,
+      group,
+      ringMesh,
+      discMesh,
+      ringMat,
+      discMat,
+      particleTimer: 0,
+      fromRemote,
+    });
+  }
+
+  public sampleHazardZones(px: number, py: number, pz: number): HazardZoneEffectSummary {
+    let inSlime = false;
+    let inCryo = false;
+    let inElectric = false;
+    let inFire = false;
+    let inToxic = false;
+    let inHeal = false;
+    let vortexPull: THREE.Vector3 | null = null;
+
+    for (const z of this.hazardZones) {
+      const dx = z.center.x - px;
+      const dz = z.center.z - pz;
+      const horizDistSq = dx * dx + dz * dz;
+      const vertDiff = Math.abs(py - z.center.y);
+      if (horizDistSq > z.radius * z.radius || vertDiff > 2.6) continue;
+
+      switch (z.kind) {
+        case 'slime':
+          inSlime = true;
+          break;
+        case 'cryo':
+          inCryo = true;
+          break;
+        case 'electric':
+          inElectric = true;
+          break;
+        case 'fire':
+          inFire = true;
+          break;
+        case 'toxic':
+          inToxic = true;
+          break;
+        case 'heal':
+          inHeal = true;
+          break;
+        case 'vortex': {
+          const d = Math.sqrt(horizDistSq);
+          if (d > 0.35) {
+            const pull = (1 - d / z.radius) * 14.5 + 3.5;
+            if (!vortexPull) vortexPull = new THREE.Vector3();
+            vortexPull.x += (dx / d) * pull;
+            vortexPull.z += (dz / d) * pull;
+          }
+          break;
+        }
+      }
+    }
+
+    return {
+      inSlime,
+      inCryo,
+      inElectric,
+      inFire,
+      inToxic,
+      inHeal,
+      vortexPull,
+    };
+  }
+
   public spawnAshExplosion(
     origin: THREE.Vector3,
     map: LoadedMap,
@@ -879,6 +1413,75 @@ export class WaterSplatSystem {
       sp.mesh.lookAt(_lookTarget);
       const t = sp.age / sp.maxAge;
       sp.material.opacity = 1 - t;
+    }
+
+    for (let i = this.hazardZones.length - 1; i >= 0; i--) {
+      const z = this.hazardZones[i];
+      z.age += dt;
+      if (z.age >= z.maxAge) {
+        z.group.removeFromParent();
+        z.discMat.dispose();
+        z.ringMat.dispose();
+        this.hazardZones.splice(i, 1);
+        continue;
+      }
+
+      const fade = Math.min(1, (z.maxAge - z.age) / 0.9);
+      const pulse = 0.5 + 0.5 * Math.sin(z.age * (z.kind === 'electric' || z.kind === 'vortex' ? 14 : 6));
+      z.discMat.opacity = (0.26 + pulse * 0.12) * fade;
+      z.ringMat.opacity = (0.55 + pulse * 0.3) * fade;
+      z.ringMesh.scale.setScalar(z.radius * (0.94 + pulse * 0.06));
+      if (z.kind === 'vortex') {
+        z.group.rotation.y += dt * 4.5;
+      }
+
+      z.particleTimer += dt;
+      const emitInterval = z.kind === 'fire' || z.kind === 'electric' ? 0.14 : 0.24;
+      if (z.particleTimer >= emitInterval && this.smokePuffs.length < 180) {
+        z.particleTimer = 0;
+        const ang = Math.random() * Math.PI * 2;
+        const dist = Math.random() * z.radius * 0.85;
+        const px = z.center.x + Math.cos(ang) * dist;
+        const pz = z.center.z + Math.sin(ang) * dist;
+        const puffCol =
+          z.kind === 'slime'
+            ? 0xa3e635
+            : z.kind === 'cryo'
+              ? 0xe0f2fe
+              : z.kind === 'electric'
+                ? 0x7dd3fc
+                : z.kind === 'fire'
+                  ? (Math.random() < 0.5 ? 0xff5a1f : 0xfbbf24)
+                  : z.kind === 'toxic'
+                    ? (Math.random() < 0.6 ? 0x4ade80 : 0xa855f7)
+                    : z.kind === 'heal'
+                      ? 0x34d399
+                      : 0xc084fc;
+        const mat = new THREE.MeshBasicMaterial({
+          color: puffCol,
+          transparent: true,
+          opacity: 0.55 * fade,
+          depthWrite: false,
+        });
+        const puff = new THREE.Mesh(this.smokeGeometry, mat);
+        puff.position.set(px, z.center.y + 0.12, pz);
+        puff.scale.setScalar(0.32);
+        puff.raycast = () => {};
+        this.scene.add(puff);
+        this.smokePuffs.push({
+          mesh: puff,
+          material: mat,
+          vel:
+            z.kind === 'vortex'
+              ? new THREE.Vector3((z.center.x - px) * 1.4, 0.9, (z.center.z - pz) * 1.4)
+              : new THREE.Vector3((Math.random() - 0.5) * 0.5, 0.9 + Math.random() * 1.1, (Math.random() - 0.5) * 0.5),
+          age: 0,
+          maxAge: 0.75,
+          startScale: 0.3,
+          endScale: z.kind === 'toxic' || z.kind === 'fire' ? 1.15 : 0.7,
+          startOpacity: 0.55 * fade,
+        });
+      }
     }
   }
 
@@ -1271,6 +1874,13 @@ export class WaterSplatSystem {
     }
     this.sparks = [];
 
+    for (const z of this.hazardZones) {
+      z.group.removeFromParent();
+      z.discMat.dispose();
+      z.ringMat.dispose();
+    }
+    this.hazardZones = [];
+
     randomProps?.clearAllDecals();
   }
 
@@ -1285,6 +1895,8 @@ export class WaterSplatSystem {
     this.smokeGeometry.dispose();
     this.shockwaveGeometry.dispose();
     this.sparkGeometry.dispose();
+    this.zoneDiscGeometry.dispose();
+    this.zoneRingGeometry.dispose();
     for (const t of this.splatTextures) {
       t.dispose();
     }

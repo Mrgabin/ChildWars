@@ -10,6 +10,7 @@ export interface PlayerInput {
   jumpHeld: boolean;
   jumpJustPressed: boolean;
   yaw: number;     // radians
+  speedMultiplier?: number;
 }
 
 export interface StepEvent {
@@ -95,6 +96,16 @@ export class FirstPersonController {
   public triggerMicroStun(duration = 0.28): void {
     this.microStunTimer = Math.max(this.microStunTimer, duration);
     this.landingImpulse = Math.max(this.landingImpulse, 0.08);
+  }
+
+  public applyImpulse(ix: number, iy: number, iz: number): void {
+    if (this.noclip) return;
+    this.vx += ix;
+    this.vy += iy;
+    this.vz += iz;
+    if (iy > 0.5) {
+      this.grounded = false;
+    }
   }
 
   public getTargetEyeHeight(): number {
@@ -260,7 +271,7 @@ export class FirstPersonController {
       : this.sprinting
         ? FirstPersonController.SPRINT_SPEED
         : FirstPersonController.WALK_SPEED;
-    const mountedSpeed = this.ridingSheep ? baseMoveSpeed * 1.58 : baseMoveSpeed;
+    const mountedSpeed = (this.ridingSheep ? baseMoveSpeed * 1.58 : baseMoveSpeed) * (input.speedMultiplier ?? 1);
     const moveSpeed = this.microStunTimer > 0 ? mountedSpeed * 0.35 : mountedSpeed;
     const targetVx = wishLen > 0 ? wishX * moveSpeed : 0;
     const targetVz = wishLen > 0 ? wishZ * moveSpeed : 0;

@@ -2,8 +2,15 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { SoundEngine, type MovementAudioMode } from './audio';
 import { BombProp } from './bomb';
+import {
+  getBombVariant,
+  getKamikazeSupplyCount,
+  isBombVariantId,
+  pickRandomBombVariant,
+  type BombVariantId,
+} from './bombVariants';
 import { DartProp, prefetchDartAsset } from './dart';
-import { prefetchWeaponAssets, WaterGunProp } from './item';
+import { prefetchWeaponAssets, WaterGunProp, type GunKind } from './item';
 import { KnifeProp } from './knife';
 import {
   MiniCarExplosionSystem,
@@ -22,6 +29,7 @@ import { FirstPersonController, type StepEvent } from './physics';
 import {
   AVAILABLE_SKINS,
   DEFAULT_CHARACTER_POSE,
+  DEFAULT_SHEEP_RIDER_POSE,
   DEFAULT_SKIN_ID,
   normalizeSkinId,
   type PlayerRigInstance,
@@ -41,6 +49,7 @@ import {
 } from './replay';
 import {
   createSheepVisualRig,
+  DEFAULT_SHEEP_MODEL_POSE,
   loadSheepPrototype,
   SheepManager,
   type SheepPrototype,
@@ -58,12 +67,14 @@ import {
   createDefaultRoomConfig,
   DEFAULT_GAME_SETTINGS,
   DEFAULT_KEY_BINDINGS,
+  type ActiveStatusEffects,
   type AudioVolumes,
   type GamePhase,
   type GameSettings,
   type HeldPose,
   type HitFeedback,
   type HudState,
+  type KamikazeHudState,
   type KeyAction,
   type KeyBindings,
   type KillFeedEntry,
@@ -83,6 +94,7 @@ export interface EngineCallbacks {
   onRequestPause: () => void;
   existingMultiplayer?: MultiplayerClient;
   roomConfig?: RoomConfig;
+  playerSkin?: string;
 }
 
 type Slot2Item =
@@ -162,7 +174,11 @@ export class GameEngine {
   private suppressNextUnlockPause = false;
   private calibratingGun = false;
   private calibratingCharacter = false;
+  private calibratingSheep = false;
   private characterPose: HeldPose = { ...DEFAULT_CHARACTER_POSE };
+  private sheepRiderPose: HeldPose = { ...DEFAULT_SHEEP_RIDER_POSE };
+  private sheepModelPose: HeldPose = { ...DEFAULT_SHEEP_MODEL_POSE };
+  private heldBombPose: HeldPose | null = null;
   private localPreviewRig: PlayerRigInstance | null = null;
   private previewOrbitYaw = 0;
   private previewOrbitPitch = 0.18;
@@ -178,6 +194,23 @@ export class GameEngine {
 
   private ownsMultiplayer: boolean;
   private roomConfig: RoomConfig;
+
+  private bombInventory: BombVariantId[] = [];
+  private activeBombIndex = 0;
+  private thrownKamikazeBombs: BombProp[] = [];
+  private kamikazeSupplyTimer = 7.0;
+  private kamikazeSoloRemainingSec = 300;
+  private speedEffectTimer = 0;
+  private slimeEffectTimer = 0;
+  private cryoEffectTimer = 0;
+  private electricEffectTimer = 0;
+  private fireEffectTimer = 0;
+  private toxicEffectTimer = 0;
+  private flashEffectTimer = 0;
+  private healEffectTimer = 0;
+  private chaosEffectTimer = 0;
+  private hazardTickAccum = 0;
+  private healTickAccum = 0;
 
   private playerPain = 0;
   private damageFlash = 0;
@@ -203,6 +236,7 @@ export class GameEngine {
       allowedItems: [...rawCfg.allowedItems],
       activeItems: [...rawCfg.activeItems],
     };
+    this.playerSkin = normalizeSkinId(callbacks.playerSkin);
     this.loadingProgress = this.createInitialLoadingProgress();
 
     this.isSoftwareGl = this.detectSoftwareWebGL();
@@ -305,6 +339,12 @@ export class GameEngine {
       onPlayerRespawned: (playerId, pain) => {
         this.handleMultiplayerRespawned(playerId, pain);
       },
+      onPlayerHealed: (playerId, pain) => {
+        if (playerId === this.mpState.selfId) {
+          this.playerPain = pain;
+          this.emitState(true);
+        }
+      },
       onRoomConfigUpdated: (config, players) => {
         this.roomConfig = {
           ...config,
@@ -352,6 +392,7 @@ export class GameEngine {
         this.sound.updateCarMotorAudio(false, 0);
         this.calibratingGun = false;
         this.calibratingCharacter = false;
+        this.calibratingSheep = false;
         if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
 
         if (summary.reason === 'elimination' && summary.killerId && this.map) {
@@ -423,7 +464,13 @@ export class GameEngine {
   }
 
   private isFriendlyTarget(playerId: string): boolean {
-    if (this.roomConfig.mode !== '2v2' && this.roomConfig.mode !== '3v3') return false;
+    if (
+      this.roomConfig.mode !== '2v2' &&
+      this.roomConfig.mode !== '3v3' &&
+      this.roomConfig.mode !== 'kamikaze'
+    ) {
+      return false;
+    }
     const selfId = this.mpState.selfId;
     if (!selfId) return false;
     const self = this.mpState.players.find((p) => p.id === selfId);
@@ -431,36 +478,115 @@ export class GameEngine {
     return Boolean(self?.team && target?.team && self.team === target.team);
   }
 
+  private isSheepEnabled(): boolean {
+    return (
+      this.roomConfig.mapId === 'diningroom' &&
+      this.roomConfig.mode !== '1v1_knife' &&
+      this.roomConfig.mode !== 'kamikaze'
+    );
+  }
+
+  private getInitialSkinIds(): string[] {
+    const players =
+      this.mpState?.players ?? this.callbacks.existingMultiplayer?.state.players ?? [];
+    const ids = new Set<string>([normalizeSkinId(this.playerSkin)]);
+    for (const p of players) {
+      if (p.skin) {
+        ids.add(normalizeSkinId(p.skin));
+      }
+    }
+    return Array.from(ids);
+  }
+
   private createInitialLoadingProgress(): LoadingProgress {
     const mapLabel =
-      this.roomConfig.mapId === 'basketball' ? 'Carte Terrain Basketball' : 'Carte DiningRoom';
+      this.roomConfig.mapId === 'basketball'
+        ? 'Carte Terrain Basketball'
+        : this.roomConfig.mapId === 'squidgamemap'
+          ? 'Carte Squid Game'
+          : 'Carte DiningRoom';
+    const allowed = new Set<RoomItemId>(this.roomConfig.activeItems);
+    const allowWatergun = allowed.has('watergun');
+    const allowWoodgun = allowed.has('woodgun');
+    const allowNerfgun = allowed.has('nerfgun');
+    const allowBomb = allowed.has('bomb');
+    const allowDart = allowed.has('dart');
+    const allowMinicar = allowed.has('minicar');
+    const allowKnife = allowed.has('knife');
+    const allowRandomProps = allowed.has('randomProps');
+    const allowSheep = this.isSheepEnabled();
+
     const items: LoadingAssetItem[] = [
       { id: 'map', label: mapLabel, category: 'Carte', status: 'pending' },
-      { id: 'watergun', label: 'Pistolet à eau', category: 'Arme', status: 'pending' },
-      { id: 'woodgun', label: 'Pistolet cure-dents', category: 'Arme', status: 'pending' },
-      { id: 'nerfgun', label: 'Pistolet Nerf', category: 'Arme', status: 'pending' },
-      { id: 'bomb', label: 'Grenades (×4)', category: 'Arme', status: 'pending' },
-      { id: 'dart', label: 'Fléchette', category: 'Arme', status: 'pending' },
-      { id: 'minicar', label: 'Mini voiture RC', category: 'Objet', status: 'pending' },
-      { id: 'sheep', label: 'Moutons montables', category: 'Objet', status: 'pending' },
-      { id: 'knife', label: 'Couteau', category: 'Arme', status: 'pending' },
-      { id: 'toothpicks', label: 'Projectiles cure-dents', category: 'Système', status: 'pending' },
-      { id: 'nerf_darts', label: 'Projectiles fléchettes Nerf', category: 'Système', status: 'pending' },
-      ...getRandomPropDescriptors(this.roomConfig.mapId).map((d) => ({
-        id: d.id,
-        label: d.label,
-        category: 'Objet' as const,
-        status: 'pending' as const,
-      })),
-      ...AVAILABLE_SKINS.map((skin) => ({
-        id: `skin_${skin.id}`,
-        label: `Personnage · ${skin.label}`,
-        category: 'Personnage' as const,
-        status: 'pending' as const,
-      })),
+    ];
+    if (allowWatergun) {
+      items.push({ id: 'watergun', label: 'Pistolet à eau', category: 'Arme', status: 'pending' });
+    }
+    if (allowWoodgun) {
+      items.push({ id: 'woodgun', label: 'Pistolet cure-dents', category: 'Arme', status: 'pending' });
+      items.push({
+        id: 'toothpicks',
+        label: 'Projectiles cure-dents',
+        category: 'Système',
+        status: 'pending',
+      });
+    }
+    if (allowNerfgun) {
+      items.push({ id: 'nerfgun', label: 'Pistolet Nerf', category: 'Arme', status: 'pending' });
+      items.push({
+        id: 'nerf_darts',
+        label: 'Projectiles fléchettes Nerf',
+        category: 'Système',
+        status: 'pending',
+      });
+    }
+    if (allowBomb) {
+      items.push({
+        id: 'bomb',
+        label: this.isKamikazeMode() ? 'Grenades (×20 effets)' : 'Grenade',
+        category: 'Arme',
+        status: 'pending',
+      });
+    }
+    if (allowDart) {
+      items.push({ id: 'dart', label: 'Fléchette', category: 'Arme', status: 'pending' });
+    }
+    if (allowMinicar) {
+      items.push({ id: 'minicar', label: 'Mini voiture RC', category: 'Objet', status: 'pending' });
+    }
+    if (allowSheep) {
+      items.push({ id: 'sheep', label: 'Moutons montables', category: 'Objet', status: 'pending' });
+    }
+    if (allowKnife) {
+      items.push({ id: 'knife', label: 'Couteau', category: 'Arme', status: 'pending' });
+    }
+    if (allowRandomProps) {
+      for (const d of getRandomPropDescriptors(this.roomConfig.mapId)) {
+        items.push({
+          id: d.id,
+          label: d.label,
+          category: 'Objet',
+          status: 'pending',
+        });
+      }
+    }
+
+    const initialSkinIds = this.getInitialSkinIds();
+    for (const skinId of initialSkinIds) {
+      const label = AVAILABLE_SKINS.find((s) => s.id === skinId)?.label ?? skinId;
+      items.push({
+        id: `skin_${skinId}`,
+        label: `Personnage · ${label}`,
+        category: 'Personnage',
+        status: 'pending',
+      });
+    }
+
+    items.push(
       { id: 'audio', label: 'Effets sonores (cache web)', category: 'Audio', status: 'pending' },
       { id: 'shaders', label: 'Compilation des shaders & ombres', category: 'Système', status: 'pending' },
-    ];
+    );
+
     return {
       currentLabel: 'Initialisation du moteur 3D...',
       completedCount: 0,
@@ -511,39 +637,24 @@ export class GameEngine {
       const allowMinicar = allowed.has('minicar');
       const allowKnife = allowed.has('knife');
       const allowRandomProps = allowed.has('randomProps');
-      const allowSheep =
-        this.roomConfig.mapId === 'diningroom' && this.roomConfig.mode !== '1v1_knife';
-      const needToothpicks = allowWoodgun || allowBomb;
+      const allowSheep = this.isSheepEnabled();
+      const needToothpicks = allowWoodgun;
       const needNerfDarts = allowNerfgun;
+      const initialSkinIds = this.getInitialSkinIds();
 
       // Start independent downloads + browser Web Cache lookups IN PARALLEL alongside the map
       this.updateLoadingAsset('map', 'loading', 'Vérification du cache...');
       this.updateLoadingAsset('audio', 'loading');
       if (allowBomb) this.updateLoadingAsset('bomb', 'loading');
-      else this.updateLoadingAsset('bomb', 'done', 'Désactivé', false);
       if (allowMinicar) this.updateLoadingAsset('minicar', 'loading');
-      else this.updateLoadingAsset('minicar', 'done', 'Désactivé', false);
       if (allowSheep) this.updateLoadingAsset('sheep', 'loading');
-      else this.updateLoadingAsset('sheep', 'done', 'Désactivé', false);
       if (allowKnife) this.updateLoadingAsset('knife', 'loading');
-      else this.updateLoadingAsset('knife', 'done', 'Désactivé', false);
       if (needToothpicks) this.updateLoadingAsset('toothpicks', 'loading');
-      else this.updateLoadingAsset('toothpicks', 'done', 'Désactivé', false);
       if (needNerfDarts) this.updateLoadingAsset('nerf_darts', 'loading');
-      else this.updateLoadingAsset('nerf_darts', 'done', 'Désactivé', false);
       if (allowWatergun) this.updateLoadingAsset('watergun', 'loading');
-      else this.updateLoadingAsset('watergun', 'done', 'Désactivé', false);
       if (allowWoodgun) this.updateLoadingAsset('woodgun', 'loading');
-      else this.updateLoadingAsset('woodgun', 'done', 'Désactivé', false);
       if (allowNerfgun) this.updateLoadingAsset('nerfgun', 'loading');
-      else this.updateLoadingAsset('nerfgun', 'done', 'Désactivé', false);
       if (allowDart) this.updateLoadingAsset('dart', 'loading');
-      else this.updateLoadingAsset('dart', 'done', 'Désactivé', false);
-      if (!allowRandomProps) {
-        for (const d of getRandomPropDescriptors(this.roomConfig.mapId)) {
-          this.updateLoadingAsset(d.id, 'done', 'Désactivé', false);
-        }
-      }
 
       let lastMapEmit = 0;
       const mapPromise = loadGameMap(
@@ -569,17 +680,20 @@ export class GameEngine {
         this.roomConfig.mapId,
       );
 
-      // Prefetch weapon, dart, and prop bytes concurrently into Web Cache while map + prototypes parse
+      // Prefetch ONLY the enabled gun, dart, and prop bytes concurrently into Web Cache
+      const enabledGuns: GunKind[] = [];
+      if (allowWatergun) enabledGuns.push('watergun');
+      if (allowWoodgun) enabledGuns.push('woodgun');
+      if (allowNerfgun) enabledGuns.push('nerfgun');
+
       const weaponBytesPromise =
-        allowWatergun || allowWoodgun || allowNerfgun
-          ? Promise.all(prefetchWeaponAssets())
-          : Promise.resolve([]);
+        enabledGuns.length > 0 ? Promise.all(prefetchWeaponAssets(enabledGuns)) : Promise.resolve([]);
       const dartBytesPromise = allowDart ? prefetchDartAsset() : Promise.resolve(null);
       const propBytesPromise = allowRandomProps
         ? Promise.all(prefetchRandomPropAssets(this.roomConfig.mapId))
         : Promise.resolve([]);
 
-      // Load grenade model strictly ONCE (cloned across all 4 grenades later in <1ms)
+      // Load grenade model strictly ONCE (cloned across all grenades later in <1ms)
       const bombProtoPromise = allowBomb
         ? BombProp.preload(maxAniso, this.isSoftwareGl).then((res) => {
             if (!this.disposed) {
@@ -608,22 +722,31 @@ export class GameEngine {
         this.isSoftwareGl,
         allowSheep,
       ).then(async (mgr) => {
+        if (!mgr) {
+          this.sheepMgr = null;
+          return null;
+        }
         if (this.disposed) {
           mgr.dispose();
           return mgr;
         }
         this.sheepMgr = mgr;
-        if (allowSheep) {
-          this.sheepProto = await loadSheepPrototype(maxAniso, this.isSoftwareGl);
-          const rig = createSheepVisualRig(this.sheepProto, this.isSoftwareGl);
-          rig.root.visible = false;
-          rig.root.traverse((obj) => {
-            obj.raycast = () => {};
-          });
-          this.scene.add(rig.root);
-          this.localMountedSheepRig = rig;
-          this.updateLoadingAsset('sheep', 'done', mgr.loadedFromCache ? 'Cache web' : 'Prêt');
+        this.sheepProto = await loadSheepPrototype(maxAniso, this.isSoftwareGl);
+        const rig = createSheepVisualRig(this.sheepProto, this.isSoftwareGl);
+        rig.setModelPose(this.sheepModelPose);
+        rig.root.visible = false;
+        const rigStack: THREE.Object3D[] = [rig.root];
+        while (rigStack.length > 0) {
+          const node = rigStack.pop()!;
+          node.raycast = () => {};
+          for (let i = 0; i < node.children.length; i++) {
+            rigStack.push(node.children[i]);
+          }
         }
+        this.scene.add(rig.root);
+        this.localMountedSheepRig = rig;
+        mgr.setSheepModelPose(this.sheepModelPose);
+        this.updateLoadingAsset('sheep', 'done', mgr.loadedFromCache ? 'Cache web' : 'Prêt');
         return mgr;
       });
 
@@ -669,6 +792,7 @@ export class GameEngine {
         this.scene,
         maxAniso,
         this.isSoftwareGl,
+        { loadSheep: allowSheep, initialSkinIds },
         (skinId, _label, phase, fromCache) => {
           if (this.disposed) return;
           this.updateLoadingAsset(
@@ -679,15 +803,17 @@ export class GameEngine {
         },
       );
 
-      const sfxPromise = this.sound.preloadAllSfx().then(({ fromCacheCount, totalCount }) => {
-        if (!this.disposed) {
-          this.updateLoadingAsset(
-            'audio',
-            'done',
-            fromCacheCount === totalCount && totalCount > 0 ? 'Cache web' : 'En cache',
-          );
-        }
-      });
+      const sfxPromise = this.sound
+        .preloadRequiredSfx({ allowWatergun, allowWoodgun, allowNerfgun, allowBomb })
+        .then(({ fromCacheCount, totalCount }) => {
+          if (!this.disposed) {
+            this.updateLoadingAsset(
+              'audio',
+              'done',
+              fromCacheCount === totalCount && totalCount > 0 ? 'Cache web' : 'En cache',
+            );
+          }
+        });
 
       const loadedMap = await mapPromise;
       if (this.disposed) {
@@ -774,9 +900,9 @@ export class GameEngine {
         avoidSpots.push(new THREE.Vector3(w.x, w.y, w.z));
       }
 
-      // Clone 4 grenades near-instantaneously from the single cached grenade prototype
+      // Clone grenades near-instantaneously from the single cached grenade prototype
       if (allowBomb) {
-        const BOMB_COUNT = 4;
+        const BOMB_COUNT = this.isKamikazeMode() ? 6 : 4;
         for (let i = 0; i < BOMB_COUNT; i++) {
           const bomb = await BombProp.load(
             this.scene,
@@ -791,6 +917,9 @@ export class GameEngine {
           if (this.disposed) {
             bomb.dispose();
             return;
+          }
+          if (this.isKamikazeMode()) {
+            bomb.setVariant(pickRandomBombVariant(), true);
           }
           this.bombs.push(bomb);
           avoidSpots.push(new THREE.Vector3(bomb.x, bomb.y, bomb.z));
@@ -821,6 +950,8 @@ export class GameEngine {
       }
       this.remotePlayers = remoteMgr;
       this.remotePlayers.setCharacterPose(this.characterPose);
+      this.remotePlayers.setSheepRiderPose(this.sheepRiderPose);
+      this.remotePlayers.setSheepModelPose(this.sheepModelPose);
       this.remotePlayers.syncRoster(this.mpState.players, this.mpState.selfId);
       this.localPreviewRig = remoteMgr.createLocalRig(this.playerSkin);
 
@@ -836,6 +967,10 @@ export class GameEngine {
 
       if (this.mpState.roomCode && this.mpState.selfId && this.mpState.players.length >= 2) {
         this.positionLocalPlayerAtTable(this.mpState.players, this.mpState.selfId);
+      }
+
+      if (this.isKamikazeMode()) {
+        this.initKamikazeLoadout();
       }
 
       this.loaded = true;
@@ -998,8 +1133,9 @@ export class GameEngine {
       heldItemLabel = heldProp.label;
     }
 
+    const allBombs = [...this.bombs, ...this.thrownKamikazeBombs];
     const armedBomb =
-      this.bombs
+      allBombs
         .filter((b) => b.armed)
         .sort((a, b) => a.fuseTimer - b.fuseTimer)[0] ?? null;
 
@@ -1010,6 +1146,34 @@ export class GameEngine {
     if (this.killFeed.length > 0) {
       this.killFeed = this.killFeed.filter((k) => nowMs - k.timestamp <= 7500);
     }
+
+    const kamikazeRemSec =
+      this.mpState.roomCode && this.mpState.players.length >= 2
+        ? this.mpState.match.remainingSec
+        : this.kamikazeSoloRemainingSec;
+
+    const kamikazeHud: KamikazeHudState = {
+      enabled: this.isKamikazeMode(),
+      inventory: [...this.bombInventory],
+      activeIndex: Math.min(
+        Math.max(0, this.activeBombIndex),
+        Math.max(0, this.bombInventory.length - 1),
+      ),
+      supplyTimerSec: Math.max(0, this.kamikazeSupplyTimer),
+      supplyNextBatch: getKamikazeSupplyCount(kamikazeRemSec),
+    };
+
+    const activeStatusEffects: ActiveStatusEffects = {
+      flashAlpha: Math.min(1, this.flashEffectTimer / 1.4),
+      slimeAlpha: Math.min(1, this.slimeEffectTimer / 0.8),
+      cryoAlpha: Math.min(1, this.cryoEffectTimer / 0.8),
+      electricAlpha: Math.min(1, this.electricEffectTimer / 0.8),
+      speedAlpha: Math.min(1, this.speedEffectTimer / 1.2),
+      fireAlpha: Math.min(1, this.fireEffectTimer / 0.8),
+      toxicAlpha: Math.min(1, this.toxicEffectTimer / 0.8),
+      healAlpha: Math.min(1, this.healEffectTimer / 1.0),
+      chaosAlpha: Math.min(1, this.chaosEffectTimer / 0.9),
+    };
 
     this.callbacks.onStateChange({
       pointerLocked: this.pointerLocked,
@@ -1028,6 +1192,7 @@ export class GameEngine {
       calibratingGun: this.calibratingGun && Boolean(heldKind),
       calibratingProp: this.calibratingGun && Boolean(heldProp),
       calibratingCharacter: this.calibratingCharacter,
+      calibratingSheep: this.calibratingSheep,
       heldPropId: heldProp?.id ?? null,
       heldPropScale: heldProp?.scaleMultiplier ?? 1,
       heldPropSizeMeters: heldProp ? heldProp.baseTargetSize * heldProp.scaleMultiplier : 0,
@@ -1056,6 +1221,8 @@ export class GameEngine {
       replayInfo: this.replayInfo ? { ...this.replayInfo } : null,
       hitFeedback: this.hitFeedback,
       killFeed: [...this.killFeed],
+      kamikazeHud,
+      activeStatusEffects,
     });
   }
 
@@ -1086,18 +1253,27 @@ export class GameEngine {
           : this.settings.graphicsQuality === 'medium'
             ? Math.min(4, maxAniso)
             : maxAniso;
-      this.map.model.traverse((obj: THREE.Object3D) => {
-        if (!(obj instanceof THREE.Mesh)) return;
-        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-        for (const m of mats) {
-          if (m && 'map' in m && m.map instanceof THREE.Texture) {
-            if (m.map.anisotropy !== targetAniso) {
-              m.map.anisotropy = targetAniso;
-              m.map.needsUpdate = true;
+      const stack: THREE.Object3D[] = [this.map.model];
+      const visited = new Set<THREE.Object3D>();
+      while (stack.length > 0) {
+        const obj = stack.pop()!;
+        if (visited.has(obj)) continue;
+        visited.add(obj);
+        if (obj instanceof THREE.Mesh) {
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const m of mats) {
+            if (m && 'map' in m && m.map instanceof THREE.Texture) {
+              if (m.map.anisotropy !== targetAniso) {
+                m.map.anisotropy = targetAniso;
+                m.map.needsUpdate = true;
+              }
             }
           }
         }
-      });
+        for (let i = 0; i < obj.children.length; i++) {
+          stack.push(obj.children[i]);
+        }
+      }
     }
     this.splats.setExplosionSettings(
       this.settings.graphicsQuality,
@@ -1144,9 +1320,22 @@ export class GameEngine {
     this.playerSkin = normalized;
     this.multiplayer.setPlayerSkin(normalized);
     if (this.remotePlayers) {
-      this.localPreviewRig?.dispose();
-      this.localPreviewRig = this.remotePlayers.createLocalRig(normalized);
-      this.localPreviewRig?.setPose(this.characterPose);
+      const rp = this.remotePlayers;
+      const rebuildPreviewRig = () => {
+        if (this.disposed || this.playerSkin !== normalized || this.remotePlayers !== rp) {
+          return;
+        }
+        this.localPreviewRig?.dispose();
+        this.localPreviewRig = rp.createLocalRig(normalized);
+        this.localPreviewRig?.setPose(this.characterPose);
+        this.localPreviewRig?.setSheepRiderPose(this.sheepRiderPose);
+        this.localPreviewRig?.setSheepModelPose(this.sheepModelPose);
+      };
+      if (rp.hasSkin(normalized)) {
+        rebuildPreviewRig();
+      } else {
+        void rp.ensureSkinLoaded(normalized).then(rebuildPreviewRig);
+      }
     }
   }
 
@@ -1282,10 +1471,12 @@ export class GameEngine {
   private resetRoundArena(): void {
     this.calibratingGun = false;
     this.calibratingCharacter = false;
+    this.calibratingSheep = false;
     this.isOrbitingCharacter = false;
     if (this.localPreviewRig) {
       this.localPreviewRig.root.visible = false;
     }
+    this.clearStatusEffects();
     this.playerPain = 0;
     this.damageFlash = 0;
     this.cameraShake = 0;
@@ -1316,6 +1507,9 @@ export class GameEngine {
       for (let i = 0; i < this.bombs.length; i++) {
         this.bombs[i].randomizeSpawn(pools, this.map, avoidSpots, i < 2, tableBudget);
         this.bombs[i].resetToGround(this.scene);
+        if (this.isKamikazeMode()) {
+          this.bombs[i].setVariant(pickRandomBombVariant(), true);
+        }
         avoidSpots.push(new THREE.Vector3(this.bombs[i].x, this.bombs[i].y, this.bombs[i].z));
       }
       if (this.dart) {
@@ -1340,8 +1534,12 @@ export class GameEngine {
       w.root.visible = true;
     }
     this.slot2Item = null;
-    this.activeSlot = 1;
-    this.knife?.equip(this.camera);
+    if (this.isKamikazeMode()) {
+      this.initKamikazeLoadout();
+    } else {
+      this.activeSlot = 1;
+      this.knife?.equip(this.camera);
+    }
     this.setFirstPersonHandVisible(true);
     this.sound.stopMovement();
   }
@@ -1351,6 +1549,7 @@ export class GameEngine {
     const wasRiding = this.controller.ridingSheep || slot !== null;
     this.controller.ridingSheep = false;
     this.ridingSheepSlot = null;
+    this.calibratingSheep = false;
     if (this.localMountedSheepRig) {
       this.localMountedSheepRig.root.visible = false;
     }
@@ -1512,8 +1711,10 @@ export class GameEngine {
     } else if (ev.action === 'nerfgun') {
       this.nerfDarts?.spawnShot(origin, dir, true);
       this.sound.playNerfShoot();
-    } else if (ev.action === 'bomb_explode') {
-      this.handleBombExplosion(origin, undefined, true);
+    } else if (ev.action === 'bomb_explode' || ev.action.startsWith('bomb_explode:')) {
+      const rawVar = ev.action.includes(':') ? ev.action.split(':')[1] : 'classic';
+      const variantId: BombVariantId = isBombVariantId(rawVar) ? rawVar : 'classic';
+      this.handleBombExplosion(origin, undefined, true, variantId);
     } else if (ev.action === 'car_explode') {
       this.carExplosions.spawnExplosion(origin);
       if (this.map) {
@@ -1569,6 +1770,7 @@ export class GameEngine {
   private handleMultiplayerRespawned(playerId: string, pain: number): void {
     if (playerId !== this.mpState.selfId) return;
     this.dismountLocalSheep(false);
+    this.clearStatusEffects();
     this.controller.reset();
     this.currentEyeHeight = this.controller.getTargetEyeHeight();
     this.yaw = 0;
@@ -1577,9 +1779,22 @@ export class GameEngine {
     this.damageFlash = 0;
     this.cameraShake = 0;
     this.eliminatedTimer = 0;
+    if (this.slot2Item?.kind === 'bomb' && this.slot2Item.bomb.isOneShot) {
+      this.slot2Item.bomb.dispose();
+    }
     this.slot2Item = null;
-    this.activeSlot = 1;
-    this.knife?.equip(this.camera);
+    if (this.isKamikazeMode()) {
+      this.bombInventory = [
+        pickRandomBombVariant(),
+        pickRandomBombVariant(),
+        pickRandomBombVariant(),
+      ];
+      this.activeBombIndex = 0;
+      this.equipActiveKamikazeBomb(false);
+    } else {
+      this.activeSlot = 1;
+      this.knife?.equip(this.camera);
+    }
     this.setFirstPersonHandVisible(true);
     this.sound.updateCarMotorAudio(false, 0);
     this.emitState(true);
@@ -1638,8 +1853,12 @@ export class GameEngine {
       return;
     }
     if (kind === 'bomb') {
+      this.heldBombPose = { ...pose };
       for (const b of this.bombs) {
         b.setHeldPose(pose);
+      }
+      if (this.slot2Item?.kind === 'bomb') {
+        this.slot2Item.bomb.setHeldPose(pose);
       }
       return;
     }
@@ -1681,6 +1900,102 @@ export class GameEngine {
     this.localPreviewRig?.setPose(this.characterPose);
   }
 
+  public setSheepRiderPose(pose: HeldPose): void {
+    this.sheepRiderPose = { ...pose };
+    this.remotePlayers?.setSheepRiderPose(this.sheepRiderPose);
+    this.localPreviewRig?.setSheepRiderPose(this.sheepRiderPose);
+  }
+
+  public setSheepModelPose(pose: HeldPose): void {
+    this.sheepModelPose = { ...pose };
+    this.remotePlayers?.setSheepModelPose(this.sheepModelPose);
+    this.localPreviewRig?.setSheepModelPose(this.sheepModelPose);
+    this.localMountedSheepRig?.setModelPose(this.sheepModelPose);
+    this.sheepMgr?.setSheepModelPose(this.sheepModelPose);
+  }
+
+  private isKamikazeMode(): boolean {
+    return this.roomConfig.mode === 'kamikaze';
+  }
+
+  private clearStatusEffects(): void {
+    this.speedEffectTimer = 0;
+    this.slimeEffectTimer = 0;
+    this.cryoEffectTimer = 0;
+    this.electricEffectTimer = 0;
+    this.fireEffectTimer = 0;
+    this.toxicEffectTimer = 0;
+    this.flashEffectTimer = 0;
+    this.healEffectTimer = 0;
+    this.chaosEffectTimer = 0;
+    this.hazardTickAccum = 0;
+    this.healTickAccum = 0;
+  }
+
+  private equipActiveKamikazeBomb(playSound = false): void {
+    if (!this.isKamikazeMode()) return;
+    if (this.slot2Item?.kind === 'bomb' && this.slot2Item.bomb.armed) {
+      return;
+    }
+    if (this.slot2Item?.kind === 'bomb' && this.slot2Item.bomb.isOneShot) {
+      this.slot2Item.bomb.dispose();
+      this.slot2Item = null;
+    }
+    if (this.bombInventory.length === 0) {
+      this.slot2Item = null;
+      this.activeSlot = 2;
+      this.calibratingGun = false;
+      return;
+    }
+    this.activeBombIndex =
+      ((this.activeBombIndex % this.bombInventory.length) + this.bombInventory.length) %
+      this.bombInventory.length;
+    const variantId = this.bombInventory[this.activeBombIndex];
+    const bomb = BombProp.createDynamicSync(this.isSoftwareGl, variantId, true);
+    if (!bomb) return;
+    bomb.attachHeld(this.camera, this.heldBombPose ?? undefined);
+    this.slot2Item = { kind: 'bomb', bomb };
+    this.knife?.holster();
+    this.activeSlot = 2;
+    this.calibratingGun = false;
+    this.calibratingCharacter = false;
+    this.calibratingSheep = false;
+    if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
+    if (playSound) {
+      this.sound.playRecupe();
+    }
+  }
+
+  private initKamikazeLoadout(): void {
+    for (const tb of this.thrownKamikazeBombs) {
+      tb.dispose();
+    }
+    this.thrownKamikazeBombs = [];
+    if (this.slot2Item?.kind === 'bomb' && this.slot2Item.bomb.isOneShot) {
+      this.slot2Item.bomb.dispose();
+    }
+    this.slot2Item = null;
+    this.bombInventory = [
+      pickRandomBombVariant(),
+      pickRandomBombVariant(),
+      pickRandomBombVariant(),
+    ];
+    this.activeBombIndex = 0;
+    this.kamikazeSupplyTimer = 7.0;
+    this.kamikazeSoloRemainingSec = Math.max(60, this.roomConfig.roundDurationSec || 300);
+    this.clearStatusEffects();
+    this.equipActiveKamikazeBomb(false);
+  }
+
+  public cycleKamikazeBomb(delta: number): void {
+    if (!this.isKamikazeMode() || this.bombInventory.length <= 1) return;
+    if (this.slot2Item?.kind === 'bomb' && this.slot2Item.bomb.armed) return;
+    this.activeBombIndex =
+      (this.activeBombIndex + delta + this.bombInventory.length) % this.bombInventory.length;
+    this.equipActiveKamikazeBomb(true);
+    this.emitState(true);
+  }
+
   public setCalibratingGun(active: boolean): void {
     const hasHeld = Boolean(this.getHeldCalibratableKind()) ||
       (this.activeSlot === 2 && this.slot2Item?.kind === 'prop');
@@ -1688,6 +2003,7 @@ export class GameEngine {
     this.calibratingGun = next;
     if (next) {
       this.calibratingCharacter = false;
+      this.calibratingSheep = false;
       if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
       this.pendingPointerLock = false;
       this.clearInputs();
@@ -1703,14 +2019,43 @@ export class GameEngine {
     const hasHeld =
       Boolean(this.getHeldCalibratableKind()) ||
       (this.activeSlot === 2 && this.slot2Item?.kind === 'prop');
-    const next = active && !hasHeld;
+    const next = active && !hasHeld && !this.controller.ridingSheep;
     if (next === this.calibratingCharacter) return;
     this.calibratingCharacter = next;
     if (next) {
       this.calibratingGun = false;
+      this.calibratingSheep = false;
       this.previewOrbitYaw = this.yaw + Math.PI + 0.35;
       this.previewOrbitPitch = 0.18;
       this.previewOrbitDist = 2.85;
+      this.pendingPointerLock = false;
+      this.clearInputs();
+      this.exitPointerLock();
+    } else {
+      this.isOrbitingCharacter = false;
+      if (this.localPreviewRig) {
+        this.localPreviewRig.root.visible = false;
+      }
+      if (this.phase === 'playing') {
+        this.pendingPointerLock = true;
+        this.requestPointerLock();
+      }
+    }
+    this.emitState(true);
+  }
+
+  public setCalibratingSheep(active: boolean): void {
+    const canEditSheep =
+      this.controller.ridingSheep && this.activeSlot === 2 && !this.slot2Item;
+    const next = active && canEditSheep;
+    if (next === this.calibratingSheep) return;
+    this.calibratingSheep = next;
+    if (next) {
+      this.calibratingGun = false;
+      this.calibratingCharacter = false;
+      this.previewOrbitYaw = this.yaw + Math.PI + 0.48;
+      this.previewOrbitPitch = 0.22;
+      this.previewOrbitDist = 3.15;
       this.pendingPointerLock = false;
       this.clearInputs();
       this.exitPointerLock();
@@ -1733,7 +2078,7 @@ export class GameEngine {
       this.sound.setAmbientPlaying(true);
       this.sound.unlock();
       this.lastFrameTime = performance.now();
-      if (!this.calibratingGun && !this.calibratingCharacter) {
+      if (!this.calibratingGun && !this.calibratingCharacter && !this.calibratingSheep) {
         this.pendingPointerLock = true;
         this.requestPointerLock();
       }
@@ -1753,10 +2098,12 @@ export class GameEngine {
     this.pitch = -0.04;
     this.calibratingGun = false;
     this.calibratingCharacter = false;
+    this.calibratingSheep = false;
     this.isOrbitingCharacter = false;
     if (this.localPreviewRig) {
       this.localPreviewRig.root.visible = false;
     }
+    this.clearStatusEffects();
     this.playerPain = 0;
     this.damageFlash = 0;
     this.cameraShake = 0;
@@ -1786,6 +2133,9 @@ export class GameEngine {
       for (let i = 0; i < this.bombs.length; i++) {
         this.bombs[i].randomizeSpawn(pools, this.map, avoidSpots, i < 2, tableBudget);
         this.bombs[i].resetToGround(this.scene);
+        if (this.isKamikazeMode()) {
+          this.bombs[i].setVariant(pickRandomBombVariant(), true);
+        }
         avoidSpots.push(new THREE.Vector3(this.bombs[i].x, this.bombs[i].y, this.bombs[i].z));
       }
       if (this.dart) {
@@ -1810,8 +2160,12 @@ export class GameEngine {
       w.root.visible = true;
     }
     this.slot2Item = null;
-    this.activeSlot = 1;
-    this.knife?.equip(this.camera);
+    if (this.isKamikazeMode()) {
+      this.initKamikazeLoadout();
+    } else {
+      this.activeSlot = 1;
+      this.knife?.equip(this.camera);
+    }
     this.setFirstPersonHandVisible(true);
     this.sound.stopMovement();
     this.emitState(true);
@@ -1819,11 +2173,17 @@ export class GameEngine {
 
   private switchToSlot(slot: 1 | 2): void {
     if (this.isDrivingMiniCar()) return;
-    if (slot === this.activeSlot) return;
+    if (slot === this.activeSlot) {
+      if (slot === 2 && this.isKamikazeMode()) {
+        this.cycleKamikazeBomb(1);
+      }
+      return;
+    }
 
     this.rightMouseDown = false;
     this.calibratingGun = false;
     this.calibratingCharacter = false;
+    this.calibratingSheep = false;
     this.isOrbitingCharacter = false;
     if (this.localPreviewRig) {
       this.localPreviewRig.root.visible = false;
@@ -1840,6 +2200,8 @@ export class GameEngine {
       this.knife?.holster();
       if (this.slot2Item) {
         this.unstashSlot2Item();
+      } else if (this.isKamikazeMode() && this.bombInventory.length > 0) {
+        this.equipActiveKamikazeBomb(true);
       }
       this.activeSlot = 2;
     }
@@ -1988,6 +2350,7 @@ export class GameEngine {
       !this.pointerLocked &&
       !this.calibratingGun &&
       !this.calibratingCharacter &&
+      !this.calibratingSheep &&
       !e.repeat
     ) {
       this.requestPointerLock();
@@ -2024,7 +2387,7 @@ export class GameEngine {
       return;
     }
 
-    // Equipment slot switching: [1] Knife, [2] Picked-up weapon/item (or empty hands)
+    // Equipment slot switching: [1] Knife / empty hands, [2] Picked-up weapon/item (or bomb cycling in Kamikaze)
     if (this.matchesAction(e, 'slot1') && !e.repeat) {
       this.switchToSlot(1);
       return;
@@ -2041,14 +2404,16 @@ export class GameEngine {
       return;
     }
 
-    // Toggle held item calibration / size editor, or character 3D model calibration when empty-handed
+    // Toggle held item calibration / size editor, Sheep+Rider editor (Slot 2 empty-handed while riding sheep), or character 3D model calibration
     if (this.matchesAction(e, 'calibrate') && !e.repeat) {
       const hasCalibratable =
         Boolean(this.getHeldCalibratableKind()) ||
         (this.activeSlot === 2 && this.slot2Item?.kind === 'prop');
       if (hasCalibratable) {
         this.setCalibratingGun(!this.calibratingGun);
-      } else {
+      } else if (this.controller.ridingSheep && this.activeSlot === 2 && !this.slot2Item) {
+        this.setCalibratingSheep(!this.calibratingSheep);
+      } else if (!this.controller.ridingSheep) {
         this.setCalibratingCharacter(!this.calibratingCharacter);
       }
       return;
@@ -2082,6 +2447,7 @@ export class GameEngine {
         this.activeSlot = 2;
         this.calibratingGun = false;
         this.calibratingCharacter = false;
+        this.calibratingSheep = false;
         if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
         if (targetedWeapon.kind === 'watergun') {
           this.sound.playWatergunEquip();
@@ -2090,16 +2456,30 @@ export class GameEngine {
         }
         this.emitState(true);
       } else if (targetedBomb) {
-        if (this.slot2Item) this.dropSlot2Item();
-        this.knife?.holster();
-        targetedBomb.pickup(this.camera);
-        this.slot2Item = { kind: 'bomb', bomb: targetedBomb };
-        this.activeSlot = 2;
-        this.calibratingGun = false;
-        this.calibratingCharacter = false;
-        if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
-        this.sound.playRecupe();
-        this.emitState(true);
+        if (this.isKamikazeMode()) {
+          if (this.bombInventory.length < 12) {
+            this.bombInventory.push(targetedBomb.variantId);
+            if (!(this.slot2Item?.kind === 'bomb' && this.slot2Item.bomb.armed)) {
+              this.activeBombIndex = this.bombInventory.length - 1;
+              this.equipActiveKamikazeBomb(false);
+            }
+            targetedBomb.consumeToRespawn(6.0);
+            this.sound.playRecupe();
+            this.emitState(true);
+          }
+        } else {
+          if (this.slot2Item) this.dropSlot2Item();
+          this.knife?.holster();
+          targetedBomb.pickup(this.camera);
+          this.slot2Item = { kind: 'bomb', bomb: targetedBomb };
+          this.activeSlot = 2;
+          this.calibratingGun = false;
+          this.calibratingCharacter = false;
+          this.calibratingSheep = false;
+          if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
+          this.sound.playRecupe();
+          this.emitState(true);
+        }
       } else if (targetedDart) {
         if (this.slot2Item) this.dropSlot2Item();
         this.knife?.holster();
@@ -2108,6 +2488,7 @@ export class GameEngine {
         this.activeSlot = 2;
         this.calibratingGun = false;
         this.calibratingCharacter = false;
+        this.calibratingSheep = false;
         if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
         this.sound.playRecupe();
         this.emitState(true);
@@ -2126,6 +2507,7 @@ export class GameEngine {
         this.activeSlot = 2;
         this.calibratingGun = false;
         this.calibratingCharacter = false;
+        this.calibratingSheep = false;
         if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
         this.sound.playRecupe();
         this.emitState(true);
@@ -2137,6 +2519,7 @@ export class GameEngine {
         this.activeSlot = 1;
         this.calibratingGun = false;
         this.calibratingCharacter = false;
+        this.calibratingSheep = false;
         if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
         this.sound.playRecupe();
         this.emitState(true);
@@ -2149,6 +2532,7 @@ export class GameEngine {
           this.activeSlot = 2;
           this.calibratingGun = false;
           this.calibratingCharacter = false;
+          this.calibratingSheep = false;
           if (this.localPreviewRig) this.localPreviewRig.root.visible = false;
           this.sound.playRecupe();
           this.emitState(true);
@@ -2188,6 +2572,9 @@ export class GameEngine {
         }
         this.emitState(true);
       } else if (this.activeSlot === 2 && this.slot2Item) {
+        if (this.isKamikazeMode()) {
+          return;
+        }
         this.calibratingGun = false;
         this.dropSlot2Item();
         this.activeSlot = 1;
@@ -2201,6 +2588,10 @@ export class GameEngine {
     }
 
     if (this.matchesAction(e, 'reload') && !e.repeat) {
+      if (this.isKamikazeMode()) {
+        this.cycleKamikazeBomb(1);
+        return;
+      }
       const heldWeapon = this.getHeldWeapon();
       if (heldWeapon && heldWeapon.startReload()) {
         if (heldWeapon.kind === 'watergun') {
@@ -2293,6 +2684,7 @@ export class GameEngine {
         this.phase === 'playing' &&
         !this.calibratingGun &&
         !this.calibratingCharacter &&
+        !this.calibratingSheep &&
         !inMatchIntermission &&
         this.loaded
       ) {
@@ -2427,16 +2819,34 @@ export class GameEngine {
     if (this.slot2Item.kind === 'bomb') {
       const b = this.slot2Item.bomb;
       if (!b.armed) {
-        if (b.arm()) {
+        const fuseSec = this.isKamikazeMode() ? getBombVariant(b.variantId).fuseSec : undefined;
+        if (b.arm(fuseSec)) {
           this.sound.playBombArm();
           this.emitState(true);
         }
       } else {
         b.throwArmed(this.scene, this.camera, this.controller, this.yaw, this.pitch, this.map ?? undefined);
         this.slot2Item = null;
-        this.activeSlot = 1;
-        if (this.knife?.isOwned()) this.knife.equip(this.camera);
         this.calibratingGun = false;
+        if (this.isKamikazeMode()) {
+          if (b.isOneShot) {
+            this.thrownKamikazeBombs.push(b);
+          }
+          if (this.bombInventory.length > 0) {
+            this.bombInventory.splice(this.activeBombIndex, 1);
+            if (this.activeBombIndex >= this.bombInventory.length) {
+              this.activeBombIndex = Math.max(0, this.bombInventory.length - 1);
+            }
+          }
+          if (this.bombInventory.length > 0) {
+            this.equipActiveKamikazeBomb(false);
+          } else {
+            this.activeSlot = 2;
+          }
+        } else {
+          this.activeSlot = 1;
+          if (this.knife?.isOwned()) this.knife.equip(this.camera);
+        }
         this.emitState(true);
       }
       return;
@@ -2801,8 +3211,12 @@ export class GameEngine {
     origin: THREE.Vector3,
     explodedBomb?: BombProp,
     fromRemote = false,
+    remoteVariantId?: BombVariantId,
   ): void {
     if (!this.map) return;
+
+    const variantId: BombVariantId = remoteVariantId ?? explodedBomb?.variantId ?? 'classic';
+    const def = getBombVariant(variantId);
 
     if (
       !fromRemote &&
@@ -2810,26 +3224,41 @@ export class GameEngine {
       (!explodedBomb || this.slot2Item.bomb === explodedBomb)
     ) {
       this.slot2Item = null;
-      if (this.activeSlot === 2) {
+      this.calibratingGun = false;
+      if (this.isKamikazeMode()) {
+        if (this.bombInventory.length > 0) {
+          this.bombInventory.splice(this.activeBombIndex, 1);
+          if (this.activeBombIndex >= this.bombInventory.length) {
+            this.activeBombIndex = Math.max(0, this.bombInventory.length - 1);
+          }
+        }
+        if (this.bombInventory.length > 0) {
+          this.equipActiveKamikazeBomb(false);
+        } else {
+          this.activeSlot = 2;
+        }
+      } else if (this.activeSlot === 2) {
         this.activeSlot = 1;
         if (this.knife?.isOwned()) this.knife.equip(this.camera);
       }
-      this.calibratingGun = false;
     }
 
     if (!fromRemote) {
-      this.recordLocalReplayAction('bomb_explode', origin, new THREE.Vector3(0, 1, 0));
-      this.multiplayer.sendAction('bomb_explode', [origin.x, origin.y, origin.z], [0, 1, 0]);
+      const actionName = variantId === 'classic' ? 'bomb_explode' : `bomb_explode:${variantId}`;
+      this.recordLocalReplayAction(actionName, origin, new THREE.Vector3(0, 1, 0));
+      this.multiplayer.sendAction(actionName, [origin.x, origin.y, origin.z], [0, 1, 0]);
     }
 
-    this.splats.spawnExplosion(origin, this.map, this.randomProps);
-    const effectiveGrenadeTier =
-      this.settings.graphicsQuality === 'low' ? 'low' : this.settings.grenadeQuality;
-    const burstCount =
-      effectiveGrenadeTier === 'low' ? 14 : effectiveGrenadeTier === 'medium' ? 26 : 42;
-    this.toothpicks?.spawnExplosionBurst(origin, burstCount, fromRemote);
+    this.splats.spawnVariantExplosion(variantId, origin, this.map, this.randomProps, fromRemote);
+    if (variantId === 'classic' || variantId === 'mega' || variantId === 'sticky') {
+      const effectiveGrenadeTier =
+        this.settings.graphicsQuality === 'low' ? 'low' : this.settings.grenadeQuality;
+      const burstCount =
+        effectiveGrenadeTier === 'low' ? 14 : effectiveGrenadeTier === 'medium' ? 26 : 42;
+      this.toothpicks?.spawnExplosionBurst(origin, burstCount, fromRemote);
+    }
     this.enforceImpactLimit();
-    this.sound.playBombExplosion();
+    this.sound.playBombVariantExplosion(variantId);
 
     // During replay or intermission, only show visuals/audio without real damage or knockback
     if (this.activeReplay || (this.mpState.roomCode && this.mpState.match.roundPhase !== 'playing')) {
@@ -2837,8 +3266,29 @@ export class GameEngine {
       return;
     }
 
+    // Cluster bomb scatters 4 secondary mini-bombs outward
+    if (variantId === 'cluster' && !fromRemote) {
+      for (let i = 0; i < 4; i++) {
+        const sub = BombProp.createDynamicSync(this.isSoftwareGl, 'classic', true);
+        if (!sub) continue;
+        const ang = (i / 4) * Math.PI * 2 + Math.random() * 0.45;
+        const launchOrigin = origin.clone().add(new THREE.Vector3(0, 0.25, 0));
+        sub.launchFromWorld(
+          this.scene,
+          launchOrigin,
+          Math.cos(ang) * (5.2 + Math.random() * 2.5),
+          4.8 + Math.random() * 2.2,
+          Math.sin(ang) * (5.2 + Math.random() * 2.5),
+          0.75 + i * 0.12,
+        );
+        this.thrownKamikazeBombs.push(sub);
+      }
+    }
+
     // Blast impulse on nearby loose props, ground weapons & other grenades
-    const blastRadius = 6.8;
+    const blastRadius = this.isKamikazeMode() || variantId !== 'classic' ? def.radius : 6.8;
+    const impulseMult = variantId === 'vortex' ? -1 : 1;
+    const impulseScale = def.impulse / 11.5;
     const tmpDir = new THREE.Vector3();
     if (this.randomProps) {
       for (const p of this.randomProps.props) {
@@ -2846,8 +3296,8 @@ export class GameEngine {
         tmpDir.set(p.x - origin.x, p.y - origin.y + 0.25, p.z - origin.z);
         const dist = tmpDir.length();
         if (dist < blastRadius && dist > 1e-4) {
-          tmpDir.divideScalar(dist);
-          const strength = (1 - dist / blastRadius) * 13.5;
+          tmpDir.divideScalar(dist).multiplyScalar(impulseMult);
+          const strength = (1 - dist / blastRadius) * 13.5 * impulseScale;
           p.applyProjectileImpact(tmpDir, strength);
         }
       }
@@ -2857,8 +3307,8 @@ export class GameEngine {
       tmpDir.set(w.x - origin.x, w.y - origin.y + 0.25, w.z - origin.z);
       const dist = tmpDir.length();
       if (dist < blastRadius && dist > 1e-4) {
-        tmpDir.divideScalar(dist);
-        w.applyBlastImpulse(tmpDir, (1 - dist / blastRadius) * 10.5);
+        tmpDir.divideScalar(dist).multiplyScalar(impulseMult);
+        w.applyBlastImpulse(tmpDir, (1 - dist / blastRadius) * 10.5 * impulseScale);
       }
     }
     for (const b of this.bombs) {
@@ -2866,21 +3316,23 @@ export class GameEngine {
       tmpDir.set(b.x - origin.x, b.y - origin.y + 0.25, b.z - origin.z);
       const dist = tmpDir.length();
       if (dist < blastRadius && dist > 1e-4) {
-        tmpDir.divideScalar(dist);
-        b.applyProjectileImpact(tmpDir, (1 - dist / blastRadius) * 12.0);
+        tmpDir.divideScalar(dist).multiplyScalar(impulseMult);
+        b.applyProjectileImpact(tmpDir, (1 - dist / blastRadius) * 12.0 * impulseScale);
       }
     }
     if (this.knife && this.knife.state === 'ground') {
       tmpDir.set(this.knife.x - origin.x, this.knife.y - origin.y + 0.25, this.knife.z - origin.z);
       const dist = tmpDir.length();
       if (dist < blastRadius && dist > 1e-4) {
-        tmpDir.divideScalar(dist);
-        this.knife.applyBlastImpulse(tmpDir, (1 - dist / blastRadius) * 10.5);
+        tmpDir.divideScalar(dist).multiplyScalar(impulseMult);
+        this.knife.applyBlastImpulse(tmpDir, (1 - dist / blastRadius) * 10.5 * impulseScale);
       }
     }
 
     // Report splash damage against remote players (authoritative thrower check)
-    if (!fromRemote && this.remotePlayers && this.mpState.roomCode) {
+    const maxPain = this.getPlayerMaxPain();
+    const weaponKindTag = variantId === 'classic' ? 'bomb' : `bomb:${variantId}`;
+    if (!fromRemote && def.damage > 0 && this.remotePlayers && this.mpState.roomCode) {
       const losOrigin = origin.clone();
       losOrigin.y += 0.12;
       for (const rp of this.remotePlayers.getRemoteSnapshots()) {
@@ -2904,17 +3356,22 @@ export class GameEngine {
           }
         }
         const falloff = Math.max(0, 1 - distToRemote / blastRadius);
-        const lethalClose = Math.max(200, this.getPlayerMaxPain());
+        const lethalClose = Math.max(200, maxPain);
         const dmg =
-          distToRemote <= 1.35 && occ > 0.8
-            ? lethalClose
-            : Math.max(12, Math.round(195 * Math.pow(falloff, 1.3) * occ));
+          !this.isKamikazeMode() && variantId === 'classic'
+            ? distToRemote <= 1.35 && occ > 0.8
+              ? lethalClose
+              : Math.max(12, Math.round(195 * Math.pow(falloff, 1.3) * occ))
+            : Math.max(
+                4,
+                Math.round(def.damage * (0.45 + 1.15 * falloff) * occ * (maxPain / 100)),
+              );
         this.remotePlayers.spawnImpactBurst(rpCenter, false);
-        this.multiplayer.sendHit(rp.id, dmg, false, 'bomb');
+        this.multiplayer.sendHit(rp.id, dmg, false, weaponKindTag);
       }
     }
 
-    // Damage, camera shake & knockback on local player (immune while inside mini car!)
+    // Status effects, camera shake & knockback on local player (immune while inside mini car!)
     if (!this.isDrivingMiniCar()) {
       const playerCenter = new THREE.Vector3(
         this.controller.x,
@@ -2924,9 +3381,11 @@ export class GameEngine {
       const toPlayer = playerCenter.clone().sub(origin);
       const distToPlayer = toPlayer.length();
       if (distToPlayer < blastRadius * 1.45) {
-        const shakePower = Math.max(0, 1 - distToPlayer / (blastRadius * 1.45)) * 0.14;
+        const shakeBase = variantId === 'seismic' ? 0.34 : variantId === 'mega' ? 0.24 : 0.14;
+        const shakePower = Math.max(0, 1 - distToPlayer / (blastRadius * 1.45)) * shakeBase;
         this.cameraShake = Math.max(this.cameraShake, shakePower);
       }
+
       if (distToPlayer < blastRadius) {
         const losOrigin = origin.clone();
         losOrigin.y += 0.12;
@@ -2943,37 +3402,127 @@ export class GameEngine {
         }
 
         const falloff = Math.max(0, 1 - distToPlayer / blastRadius);
-        const maxPain = this.getPlayerMaxPain();
-        const lethalClose = Math.max(200, maxPain);
-        const damage =
-          distToPlayer <= 1.35 && occlusionFactor > 0.8
-            ? lethalClose
-            : Math.max(12, Math.round(195 * Math.pow(falloff, 1.3) * occlusionFactor));
-        this.damageFlash = 1.0;
+
+        // Apply variant status effects
+        switch (variantId) {
+          case 'speed':
+            this.speedEffectTimer = Math.max(this.speedEffectTimer, 6.0);
+            break;
+          case 'slime':
+            this.slimeEffectTimer = Math.max(this.slimeEffectTimer, 2.4);
+            break;
+          case 'cryo':
+            this.cryoEffectTimer = Math.max(this.cryoEffectTimer, 2.8);
+            break;
+          case 'electric':
+            this.electricEffectTimer = Math.max(this.electricEffectTimer, 2.6);
+            break;
+          case 'fire':
+            this.fireEffectTimer = Math.max(this.fireEffectTimer, 2.2);
+            break;
+          case 'toxic':
+            this.toxicEffectTimer = Math.max(this.toxicEffectTimer, 2.6);
+            break;
+          case 'flash':
+            this.flashEffectTimer = Math.max(
+              this.flashEffectTimer,
+              2.5 * (0.45 + 0.55 * falloff) * occlusionFactor,
+            );
+            break;
+          case 'chaos':
+            this.chaosEffectTimer = Math.max(this.chaosEffectTimer, 3.5);
+            break;
+          case 'heal': {
+            this.healEffectTimer = Math.max(this.healEffectTimer, 3.0);
+            const healAmount = Math.max(20, Math.round(maxPain * 0.26));
+            if (this.mpState.roomCode) {
+              if (!fromRemote) {
+                this.multiplayer.sendSelfHeal(healAmount);
+              }
+            } else {
+              this.playerPain = Math.max(0, this.playerPain - healAmount);
+            }
+            break;
+          }
+          default:
+            break;
+        }
 
         if (distToPlayer > 1e-4) {
           toPlayer.divideScalar(distToPlayer);
         } else {
           toPlayer.set(0, 1, 0);
         }
-        const knock = (4.8 + 9.2 * falloff) * occlusionFactor;
-        this.controller.vx += toPlayer.x * knock;
-        this.controller.vz += toPlayer.z * knock;
-        this.controller.vy = Math.max(this.controller.vy, (2.6 + 4.4 * falloff) * occlusionFactor);
-        this.controller.grounded = false;
-        this.controller.triggerMicroStun(0.35);
 
-        if (this.mpState.roomCode) {
-          if (!fromRemote) {
-            this.multiplayer.sendSelfDamage(damage);
+        if (variantId === 'bounce') {
+          this.controller.vx += toPlayer.x * 4.5 * falloff;
+          this.controller.vz += toPlayer.z * 4.5 * falloff;
+          this.controller.vy = Math.max(this.controller.vy, 11.5 + 9.5 * falloff);
+          this.controller.grounded = false;
+        } else if (variantId === 'repulse') {
+          const push = (11.0 + 18.0 * falloff) * occlusionFactor;
+          this.controller.applyImpulse(
+            toPlayer.x * push,
+            Math.max(4.5, 6.2 * falloff),
+            toPlayer.z * push,
+          );
+          this.controller.triggerMicroStun(0.25);
+        } else if (variantId === 'seismic') {
+          const knock = (6.5 + 10.5 * falloff) * occlusionFactor;
+          this.controller.applyImpulse(
+            toPlayer.x * knock,
+            Math.max(5.5, 8.2 * falloff),
+            toPlayer.z * knock,
+          );
+          this.controller.triggerMicroStun(0.45);
+        } else if (variantId === 'vortex') {
+          const yank = (5.0 + 7.5 * falloff) * occlusionFactor;
+          this.controller.applyImpulse(-toPlayer.x * yank, 2.5, -toPlayer.z * yank);
+        } else if (def.impulse > 2.5) {
+          const knock = (3.6 + def.impulse * 0.8 * falloff) * occlusionFactor;
+          this.controller.vx += toPlayer.x * knock;
+          this.controller.vz += toPlayer.z * knock;
+          this.controller.vy = Math.max(
+            this.controller.vy,
+            (2.0 + Math.min(5.5, def.impulse * 0.36) * falloff) * occlusionFactor,
+          );
+          this.controller.grounded = false;
+          if (def.damage >= 18) {
+            this.controller.triggerMicroStun(0.32);
           }
-        } else {
-          this.playerPain = Math.min(maxPain, this.playerPain + damage);
-          if (this.playerPain >= maxPain) {
-            this.eliminatedTimer = 1.8;
-            this.dismountLocalSheep(false);
-            this.clearInputs();
-            this.sound.stopMovement();
+        }
+
+        if (def.damage > 0 && def.selfDamageFactor > 0) {
+          const lethalClose = Math.max(200, maxPain);
+          const rawDmg =
+            !this.isKamikazeMode() && variantId === 'classic'
+              ? distToPlayer <= 1.35 && occlusionFactor > 0.8
+                ? lethalClose
+                : Math.max(12, Math.round(195 * Math.pow(falloff, 1.3) * occlusionFactor))
+              : Math.max(
+                  4,
+                  Math.round(
+                    def.damage *
+                      def.selfDamageFactor *
+                      (0.45 + 1.15 * falloff) *
+                      occlusionFactor *
+                      (maxPain / 100),
+                  ),
+                );
+          this.damageFlash = Math.max(this.damageFlash, 0.85);
+
+          if (this.mpState.roomCode) {
+            if (!fromRemote) {
+              this.multiplayer.sendSelfDamage(rawDmg, weaponKindTag);
+            }
+          } else {
+            this.playerPain = Math.min(maxPain, this.playerPain + rawDmg);
+            if (this.playerPain >= maxPain) {
+              this.eliminatedTimer = 1.8;
+              this.dismountLocalSheep(false);
+              this.clearInputs();
+              this.sound.stopMovement();
+            }
           }
         }
       }
@@ -3002,7 +3551,7 @@ export class GameEngine {
       return;
     }
 
-    if (this.calibratingCharacter) {
+    if (this.calibratingCharacter || this.calibratingSheep) {
       if (e.button === 0) {
         this.isOrbitingCharacter = true;
         this.lastPointerX = e.clientX;
@@ -3031,7 +3580,7 @@ export class GameEngine {
     if (this.phase !== 'playing') return;
     if (this.mpState.roomCode && this.mpState.match.roundPhase !== 'playing') return;
 
-    if (this.calibratingCharacter) {
+    if (this.calibratingCharacter || this.calibratingSheep) {
       if (this.isOrbitingCharacter) {
         const dx = e.clientX - this.lastPointerX;
         const dy = e.clientY - this.lastPointerY;
@@ -3091,6 +3640,7 @@ export class GameEngine {
       !this.pointerLocked &&
       !this.calibratingGun &&
       !this.calibratingCharacter &&
+      !this.calibratingSheep &&
       this.phase === 'playing' &&
       e.button === 0
     ) {
@@ -3105,13 +3655,20 @@ export class GameEngine {
   };
 
   private onCanvasWheel = (e: WheelEvent): void => {
-    if (this.phase !== 'playing' || !this.calibratingCharacter) return;
-    e.preventDefault();
-    this.previewOrbitDist = THREE.MathUtils.clamp(
-      this.previewOrbitDist + e.deltaY * 0.0022,
-      1.35,
-      5.5,
-    );
+    if (this.phase !== 'playing') return;
+    if (this.calibratingCharacter || this.calibratingSheep) {
+      e.preventDefault();
+      this.previewOrbitDist = THREE.MathUtils.clamp(
+        this.previewOrbitDist + e.deltaY * 0.0022,
+        1.35,
+        5.5,
+      );
+      return;
+    }
+    if (this.isKamikazeMode() && !this.calibratingGun && this.eliminatedTimer === 0) {
+      e.preventDefault();
+      this.cycleKamikazeBomb(e.deltaY > 0 ? 1 : -1);
+    }
   };
 
   private onResize = (): void => {
@@ -3282,6 +3839,7 @@ export class GameEngine {
         w.setCursorTargeted(false);
       }
       for (const b of this.bombs) {
+        const prevState = b.state;
         const ev = b.update(
           dt,
           this.scene,
@@ -3292,7 +3850,27 @@ export class GameEngine {
           false,
         );
         b.setCursorTargeted(false);
+        if (prevState === 'respawning' && b.state === 'ground' && this.isKamikazeMode()) {
+          b.setVariant(pickRandomBombVariant(), true);
+        }
         if (ev.explodedAt) this.handleBombExplosion(ev.explodedAt, b);
+      }
+      for (let i = this.thrownKamikazeBombs.length - 1; i >= 0; i--) {
+        const kb = this.thrownKamikazeBombs[i];
+        const ev = kb.update(
+          dt,
+          this.scene,
+          this.camera,
+          this.controller,
+          this.map,
+          this.controller.walkCycle,
+          false,
+        );
+        if (ev.explodedAt) this.handleBombExplosion(ev.explodedAt, kb);
+        if (kb.state === 'spent') {
+          kb.dispose();
+          this.thrownKamikazeBombs.splice(i, 1);
+        }
       }
       if (this.dart) {
         const dartEv = this.dart.update(
@@ -3394,6 +3972,125 @@ export class GameEngine {
       return;
     }
 
+    const isDead = this.eliminatedTimer > 0;
+    const drivingCarNow = this.isDrivingMiniCar();
+
+    // Decay status effect timers and sample active hazard zones
+    this.speedEffectTimer = Math.max(0, this.speedEffectTimer - dt);
+    this.slimeEffectTimer = Math.max(0, this.slimeEffectTimer - dt);
+    this.cryoEffectTimer = Math.max(0, this.cryoEffectTimer - dt);
+    this.electricEffectTimer = Math.max(0, this.electricEffectTimer - dt);
+    this.fireEffectTimer = Math.max(0, this.fireEffectTimer - dt);
+    this.toxicEffectTimer = Math.max(0, this.toxicEffectTimer - dt);
+    this.flashEffectTimer = Math.max(0, this.flashEffectTimer - dt);
+    this.healEffectTimer = Math.max(0, this.healEffectTimer - dt);
+    this.chaosEffectTimer = Math.max(0, this.chaosEffectTimer - dt);
+
+    const hazards = this.splats.sampleHazardZones(
+      this.controller.x,
+      this.controller.y,
+      this.controller.z,
+    );
+    if (hazards.inSlime) this.slimeEffectTimer = Math.max(this.slimeEffectTimer, 0.25);
+    if (hazards.inCryo) this.cryoEffectTimer = Math.max(this.cryoEffectTimer, 0.25);
+    if (hazards.inElectric) this.electricEffectTimer = Math.max(this.electricEffectTimer, 0.35);
+    if (hazards.inFire) this.fireEffectTimer = Math.max(this.fireEffectTimer, 0.35);
+    if (hazards.inToxic) this.toxicEffectTimer = Math.max(this.toxicEffectTimer, 0.35);
+    if (hazards.inHeal) this.healEffectTimer = Math.max(this.healEffectTimer, 0.35);
+
+    if (hazards.vortexPull && !isDead && !drivingCarNow) {
+      this.controller.applyImpulse(hazards.vortexPull.x * dt, 0, hazards.vortexPull.z * dt);
+    }
+    if (this.electricEffectTimer > 0 && !isDead) {
+      this.cameraShake = Math.max(this.cameraShake, 0.045);
+    }
+
+    if (!isDead && !drivingCarNow) {
+      const hasDotHazard =
+        hazards.inFire || hazards.inToxic || hazards.inElectric || this.fireEffectTimer > 0 || this.toxicEffectTimer > 0;
+      if (hasDotHazard) {
+        this.hazardTickAccum += dt;
+        if (this.hazardTickAccum >= 0.5) {
+          this.hazardTickAccum -= 0.5;
+          const dotDmg =
+            (hazards.inFire || this.fireEffectTimer > 0 ? 7 : 0) +
+            (hazards.inToxic || this.toxicEffectTimer > 0 ? 6 : 0) +
+            (hazards.inElectric ? 5 : 0);
+          if (dotDmg > 0) {
+            const dotTag = hazards.inFire
+              ? 'bomb:fire'
+              : hazards.inToxic
+                ? 'bomb:toxic'
+                : 'bomb:electric';
+            this.damageFlash = Math.max(this.damageFlash, 0.45);
+            if (this.mpState.roomCode) {
+              this.multiplayer.sendSelfDamage(dotDmg, dotTag);
+            } else {
+              const maxPain = this.getPlayerMaxPain();
+              this.playerPain = Math.min(maxPain, this.playerPain + dotDmg);
+              if (this.playerPain >= maxPain) {
+                this.eliminatedTimer = 1.8;
+                this.dismountLocalSheep(false);
+                this.clearInputs();
+                this.sound.stopMovement();
+              }
+            }
+          }
+        }
+      } else {
+        this.hazardTickAccum = 0;
+      }
+
+      if (hazards.inHeal && this.playerPain > 0) {
+        this.healTickAccum += dt;
+        if (this.healTickAccum >= 0.45) {
+          this.healTickAccum -= 0.45;
+          const healStep = 12;
+          if (this.mpState.roomCode) {
+            this.multiplayer.sendSelfHeal(healStep);
+          } else {
+            this.playerPain = Math.max(0, this.playerPain - healStep);
+          }
+        }
+      } else {
+        this.healTickAccum = 0;
+      }
+    }
+
+    // Kamikaze 7s escalating bomb supply
+    if (this.isKamikazeMode() && !isDead) {
+      if (!(this.mpState.roomCode && this.mpState.players.length >= 2)) {
+        this.kamikazeSoloRemainingSec -= dt;
+        if (this.kamikazeSoloRemainingSec <= 0) {
+          this.kamikazeSoloRemainingSec = Math.max(60, this.roomConfig.roundDurationSec || 300);
+        }
+      }
+      this.kamikazeSupplyTimer -= dt;
+      if (this.kamikazeSupplyTimer <= 0) {
+        this.kamikazeSupplyTimer += 7.0;
+        const remSec =
+          this.mpState.roomCode && this.mpState.players.length >= 2
+            ? this.mpState.match.remainingSec
+            : this.kamikazeSoloRemainingSec;
+        const batch = getKamikazeSupplyCount(remSec);
+        let added = 0;
+        for (let i = 0; i < batch; i++) {
+          if (this.bombInventory.length < 12) {
+            this.bombInventory.push(pickRandomBombVariant());
+            added++;
+          }
+        }
+        if (added > 0) {
+          this.sound.playSupplyDropChime();
+          if (!this.slot2Item && this.bombInventory.length > 0) {
+            this.activeBombIndex = this.bombInventory.length - added;
+            this.equipActiveKamikazeBomb(false);
+          }
+          this.emitState(true);
+        }
+      }
+    }
+
     if (this.eliminatedTimer > 0) {
       this.eliminatedTimer = Math.max(0, this.eliminatedTimer - dt);
       if (this.eliminatedTimer === 0 && !this.mpState.roomCode) {
@@ -3404,25 +4101,46 @@ export class GameEngine {
         this.playerPain = 0;
         this.damageFlash = 0;
         this.cameraShake = 0;
+        this.clearStatusEffects();
+        if (this.slot2Item?.kind === 'bomb' && this.slot2Item.bomb.isOneShot) {
+          this.slot2Item.bomb.dispose();
+        }
         this.slot2Item = null;
-        this.activeSlot = 1;
-        this.knife?.equip(this.camera);
+        if (this.isKamikazeMode()) {
+          this.initKamikazeLoadout();
+        } else {
+          this.activeSlot = 1;
+          this.knife?.equip(this.camera);
+        }
         this.emitState(true);
       }
     }
 
-    const isDead = this.eliminatedTimer > 0;
-    const drivingCarNow = this.isDrivingMiniCar();
-    const axes = isDead
+    const isDeadNow = this.eliminatedTimer > 0;
+    const drivingCarNow2 = this.isDrivingMiniCar();
+    const rawAxes = isDeadNow
       ? { forward: 0, right: 0, vertical: 0, sprint: false, crouch: false, jumpHeld: false }
       : this.readMovementAxes();
-    const jumpJustPressed = !isDead && this.jumpQueued;
+    const axes =
+      this.chaosEffectTimer > 0 && !isDeadNow
+        ? { ...rawAxes, forward: -rawAxes.forward, right: -rawAxes.right }
+        : rawAxes;
+    const jumpJustPressed = !isDeadNow && this.jumpQueued;
     this.jumpQueued = false;
+
+    const speedMultiplier = THREE.MathUtils.clamp(
+      (this.speedEffectTimer > 0 ? 1.55 : 1.0) *
+        (this.slimeEffectTimer > 0 ? 0.42 : 1.0) *
+        (this.cryoEffectTimer > 0 ? 0.58 : 1.0) *
+        (this.electricEffectTimer > 0 ? 0.55 : 1.0),
+      0.35,
+      1.85,
+    );
 
     this.stepEvents.length = 0;
     let isMovingHoriz = false;
 
-    if (drivingCarNow && this.miniCar) {
+    if (drivingCarNow2 && this.miniCar) {
       if (axes.right !== 0) {
         this.yaw -= axes.right * 2.55 * dt;
       }
@@ -3444,6 +4162,7 @@ export class GameEngine {
           jumpHeld: axes.jumpHeld,
           jumpJustPressed,
           yaw: this.yaw,
+          speedMultiplier,
         },
         this.map,
         this.stepEvents,
@@ -3459,7 +4178,7 @@ export class GameEngine {
       }
 
       isMovingHoriz =
-        !isDead &&
+        !isDeadNow &&
         (axes.forward !== 0 || axes.right !== 0) &&
         Math.hypot(this.controller.vx, this.controller.vz) > 0.4;
       const onGroundOrNoclip = this.controller.grounded || this.controller.noclip;
@@ -3490,7 +4209,27 @@ export class GameEngine {
     }
 
     for (const b of this.bombs) {
+      const prevState = b.state;
       const ev = b.update(
+        dt,
+        this.scene,
+        this.camera,
+        this.controller,
+        this.map,
+        this.controller.walkCycle,
+        isMovingHoriz,
+      );
+      if (prevState === 'respawning' && b.state === 'ground' && this.isKamikazeMode()) {
+        b.setVariant(pickRandomBombVariant(), true);
+      }
+      if (ev.urgentTick) this.sound.playBombTick(true);
+      else if (ev.tick) this.sound.playBombTick(false);
+      if (ev.explodedAt) this.handleBombExplosion(ev.explodedAt, b);
+    }
+
+    for (let i = this.thrownKamikazeBombs.length - 1; i >= 0; i--) {
+      const kb = this.thrownKamikazeBombs[i];
+      const ev = kb.update(
         dt,
         this.scene,
         this.camera,
@@ -3501,7 +4240,27 @@ export class GameEngine {
       );
       if (ev.urgentTick) this.sound.playBombTick(true);
       else if (ev.tick) this.sound.playBombTick(false);
-      if (ev.explodedAt) this.handleBombExplosion(ev.explodedAt, b);
+      if (ev.explodedAt) this.handleBombExplosion(ev.explodedAt, kb);
+      if (kb.state === 'spent') {
+        kb.dispose();
+        this.thrownKamikazeBombs.splice(i, 1);
+      }
+    }
+
+    if (this.slot2Item?.kind === 'bomb' && this.slot2Item.bomb.isOneShot) {
+      const hb = this.slot2Item.bomb;
+      const ev = hb.update(
+        dt,
+        this.scene,
+        this.camera,
+        this.controller,
+        this.map,
+        this.controller.walkCycle,
+        isMovingHoriz,
+      );
+      if (ev.urgentTick) this.sound.playBombTick(true);
+      else if (ev.tick) this.sound.playBombTick(false);
+      if (ev.explodedAt) this.handleBombExplosion(ev.explodedAt, hb);
     }
 
     if (this.dart) {
@@ -3632,6 +4391,7 @@ export class GameEngine {
       const showLocalSheep =
         this.controller.ridingSheep &&
         !this.calibratingCharacter &&
+        !this.calibratingSheep &&
         this.eliminatedTimer === 0 &&
         !this.isDrivingMiniCar();
       this.localMountedSheepRig.root.visible = showLocalSheep;
@@ -3654,7 +4414,7 @@ export class GameEngine {
 
     if (this.localPreviewRig) {
       const showPreview =
-        this.calibratingCharacter &&
+        (this.calibratingCharacter || this.calibratingSheep) &&
         this.phase === 'playing' &&
         this.eliminatedTimer === 0 &&
         !this.isDrivingMiniCar();
@@ -3718,7 +4478,11 @@ export class GameEngine {
 
     // Raycast ground pickups with proximity cone across all weapons, bombs, dart, miniCar, knife, props, and sheep
     const canScanPickups =
-      !this.calibratingGun && !this.calibratingCharacter && !isDead && !this.isDrivingMiniCar();
+      !this.calibratingGun &&
+      !this.calibratingCharacter &&
+      !this.calibratingSheep &&
+      !isDead &&
+      !this.isDrivingMiniCar();
     let bestKind: 'weapon' | 'bomb' | 'dart' | 'minicar' | 'knife' | 'prop' | 'sheep' | null = null;
     let bestWeapon: WaterGunProp | null = null;
     let bestBomb: BombProp | null = null;
@@ -3940,16 +4704,17 @@ export class GameEngine {
       this.camera.updateProjectionMatrix();
     }
 
-    if (this.calibratingCharacter) {
-      const targetY =
-        this.controller.y +
-        (this.controller.ridingSheep
-          ? 1.24
-          : this.controller.crouching
-            ? 0.62
-            : 0.96) *
-          this.characterPose.scale +
-        this.characterPose.posY;
+    if (this.calibratingCharacter || this.calibratingSheep) {
+      const targetY = this.calibratingSheep
+        ? this.controller.y + 0.76
+        : this.controller.y +
+          (this.controller.ridingSheep
+            ? 1.24
+            : this.controller.crouching
+              ? 0.62
+              : 0.96) *
+            this.characterPose.scale +
+          this.characterPose.posY;
       const target = new THREE.Vector3(this.controller.x, targetY, this.controller.z);
       const cosP = Math.cos(this.previewOrbitPitch);
       const offsetDir = new THREE.Vector3(
@@ -4062,6 +4827,14 @@ export class GameEngine {
       b.dispose();
     }
     this.bombs = [];
+    for (const kb of this.thrownKamikazeBombs) {
+      kb.dispose();
+    }
+    this.thrownKamikazeBombs = [];
+    if (this.slot2Item?.kind === 'bomb' && this.slot2Item.bomb.isOneShot) {
+      this.slot2Item.bomb.dispose();
+      this.slot2Item = null;
+    }
     this.dart?.dispose();
     this.dart = null;
     this.miniCar?.dispose();

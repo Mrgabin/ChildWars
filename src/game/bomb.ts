@@ -11,6 +11,7 @@ import {
 import type { HeldPose } from './types';
 import type { LoadedMap } from './world';
 import bombUrl from './Objet/utiliter/bomb.glb?url';
+import { getBombVariant, type BombVariantId } from './bombVariants';
 
 export const DEFAULT_BOMB_HELD_POSE: HeldPose = {
   posX: 0.25,
@@ -22,7 +23,7 @@ export const DEFAULT_BOMB_HELD_POSE: HeldPose = {
   scale: 0.95,
 };
 
-export type BombState = 'ground' | 'held' | 'stashed' | 'thrown' | 'respawning';
+export type BombState = 'ground' | 'held' | 'stashed' | 'thrown' | 'respawning' | 'spent';
 
 const _capsuleSeg = new THREE.Line3();
 const _capsuleBox = new THREE.Box3();
@@ -47,8 +48,11 @@ export interface BombUpdateEvents {
 
 export class BombProp {
   public readonly kind = 'bomb' as const;
-  public readonly label = 'Grenade';
-  public readonly promptLabel = 'la grenade';
+  public label = 'Grenade';
+  public promptLabel = 'la grenade';
+  public variantId: BombVariantId = 'classic';
+  public isOneShot = false;
+  public stickyAttached = false;
 
   public state: BombState = 'ground';
   public root = new THREE.Group();
@@ -112,6 +116,11 @@ export class BombProp {
   }
 
   public loadedFromCache = false;
+  private static resolvedProtoCache: {
+    templateScene: THREE.Group;
+    outlineMat: THREE.ShaderMaterial;
+    fromCache: boolean;
+  } | null = null;
   private static prototypeCache = new Map<
     string,
     Promise<{
@@ -196,7 +205,9 @@ export class BombProp {
         depthWrite: false,
       });
 
-      return { templateScene: raw, outlineMat, fromCache };
+      const result = { templateScene: raw, outlineMat, fromCache };
+      BombProp.resolvedProtoCache = result;
+      return result;
     })().catch((err) => {
       BombProp.prototypeCache.delete(key);
       throw err;
@@ -212,6 +223,119 @@ export class BombProp {
   ): Promise<{ fromCache: boolean }> {
     const proto = await BombProp.getOrLoadPrototype(maxAnisotropy, isSoftwareGl);
     return { fromCache: proto.fromCache };
+  }
+
+  public static createDynamicSync(
+    isSoftwareGl: boolean,
+    variantId: BombVariantId = 'classic',
+    showVariantName = true,
+  ): BombProp | null {
+    const proto = BombProp.resolvedProtoCache;
+    if (!proto) return null;
+    const bomb = new BombProp();
+    bomb.isOneShot = true;
+    bomb.loadedFromCache = proto.fromCache;
+    bomb.populateFromProto(proto, isSoftwareGl);
+    bomb.setVariant(variantId, showVariantName);
+    return bomb;
+  }
+
+  private populateFromProto(
+    proto: { templateScene: THREE.Group; outlineMat: THREE.ShaderMaterial; fromCache: boolean },
+    isSoftwareGl: boolean,
+  ): void {
+    const raw = proto.templateScene.clone(true);
+    const outlineCandidates: THREE.Mesh[] = [];
+    raw.traverse((child) => {
+      if ((child as THREE.Mesh).isMesh) {
+        const mesh = child as THREE.Mesh;
+        mesh.castShadow = !isSoftwareGl;
+        mesh.receiveShadow = true;
+        if (!mesh.userData.__isToonOutline) {
+          outlineCandidates.push(mesh);
+        }
+      }
+    });
+
+    this.meshPivot.add(raw);
+
+    for (const mesh of outlineCandidates) {
+      const outlineMesh = new THREE.Mesh(mesh.geometry, proto.outlineMat);
+      outlineMesh.visible = false;
+      outlineMesh.castShadow = false;
+      outlineMesh.receiveShadow = false;
+      outlineMesh.raycast = () => {};
+      mesh.add(outlineMesh);
+      this.outlineMeshes.push(outlineMesh);
+    }
+  }
+
+  public setVariant(variantId: BombVariantId, showVariantName = true): void {
+    this.variantId = variantId;
+    const def = getBombVariant(variantId);
+    this.fuseLight.color.setHex(def.lightColor);
+    this.fuseGlowMat.color.setHex(def.lightColor);
+    if (showVariantName) {
+      this.label = def.name;
+      this.promptLabel = def.name;
+    } else {
+      this.label = 'Grenade';
+      this.promptLabel = 'la grenade';
+    }
+  }
+
+  public attachHeld(camera: THREE.Camera, pose?: HeldPose): void {
+    if (pose) {
+      this.heldPose = { ...pose };
+    }
+    this.state = 'held';
+    this.armed = false;
+    this.stickyAttached = false;
+    this.fuseTimer = 0;
+    this.tickAccumulator = 0;
+    this.setCursorTargeted(false);
+    this.vx = 0;
+    this.vy = 0;
+    this.vz = 0;
+    this.currentPose = {
+      ...this.heldPose,
+      posY: this.heldPose.posY - 0.12,
+      rotX: this.heldPose.rotX + 14,
+    };
+    this.root.removeFromParent();
+    camera.add(this.root);
+    this.root.visible = true;
+    this.applyHeldTransform(0, 0);
+  }
+
+  public launchFromWorld(
+    scene: THREE.Scene,
+    origin: THREE.Vector3,
+    vx: number,
+    vy: number,
+    vz: number,
+    fuseSec: number,
+  ): void {
+    this.state = 'thrown';
+    this.armed = true;
+    this.stickyAttached = false;
+    this.fuseTimer = fuseSec;
+    this.tickAccumulator = 0;
+    this.x = origin.x;
+    this.y = origin.y;
+    this.z = origin.z;
+    this.vx = vx;
+    this.vy = vy;
+    this.vz = vz;
+    this.rotVelX = (Math.random() - 0.5) * 16;
+    this.rotVelY = (Math.random() - 0.5) * 14;
+    this.rotVelZ = (Math.random() - 0.5) * 16;
+    this.grounded = false;
+    this.root.removeFromParent();
+    scene.add(this.root);
+    this.root.visible = true;
+    this.root.position.set(this.x, this.y, this.z);
+    this.meshPivot.scale.setScalar(0.75);
   }
 
   public static async load(
@@ -286,6 +410,7 @@ export class BombProp {
   public resetToGround(scene: THREE.Scene): void {
     this.state = 'ground';
     this.armed = false;
+    this.stickyAttached = false;
     this.fuseTimer = 0;
     this.tickAccumulator = 0;
     this.respawnTimer = 0;
@@ -375,6 +500,19 @@ export class BombProp {
     this.applyHeldTransform(0, 0);
   }
 
+  public consumeToRespawn(delaySec = 6.0): void {
+    this.armed = false;
+    this.stickyAttached = false;
+    this.fuseTimer = 0;
+    this.tickAccumulator = 0;
+    this.setCursorTargeted(false);
+    this.fuseLight.intensity = 0;
+    this.fuseGlowMat.opacity = 0;
+    this.root.removeFromParent();
+    this.state = 'respawning';
+    this.respawnTimer = delaySec;
+  }
+
   public stash(): void {
     if (this.state !== 'held') return;
     this.state = 'stashed';
@@ -395,10 +533,11 @@ export class BombProp {
     this.applyHeldTransform(0, 0);
   }
 
-  public arm(): boolean {
+  public arm(customFuseSec?: number): boolean {
     if (this.state !== 'held' || this.armed) return false;
     this.armed = true;
-    this.fuseTimer = BombProp.FUSE_DURATION;
+    this.stickyAttached = false;
+    this.fuseTimer = customFuseSec ?? BombProp.FUSE_DURATION;
     this.tickAccumulator = 0;
     return true;
   }
@@ -541,11 +680,16 @@ export class BombProp {
           boomPos.set(this.x, this.y, this.z);
         }
         this.armed = false;
+        this.stickyAttached = false;
         this.fuseLight.intensity = 0;
         this.fuseGlowMat.opacity = 0;
         this.root.removeFromParent();
-        this.state = 'respawning';
-        this.respawnTimer = BombProp.RESPAWN_DURATION;
+        if (this.isOneShot) {
+          this.state = 'spent';
+        } else {
+          this.state = 'respawning';
+          this.respawnTimer = BombProp.RESPAWN_DURATION;
+        }
         events.explodedAt = boomPos;
         return events;
       }
@@ -554,7 +698,7 @@ export class BombProp {
       this.fuseGlowMat.opacity = 0;
     }
 
-    if (this.state === 'stashed') {
+    if (this.state === 'stashed' || this.state === 'spent') {
       return events;
     }
 
@@ -574,16 +718,24 @@ export class BombProp {
       return events;
     }
 
+    if (this.stickyAttached && this.state === 'thrown') {
+      this.root.position.set(this.x, this.y, this.z);
+      return events;
+    }
+
     // Player bumping/walking against ground grenades pushes them off tables/surfaces
     if (this.state === 'ground') {
       this.resolvePlayerPush(player);
     }
+
+    const isSticky = this.state === 'thrown' && Boolean(getBombVariant(this.variantId).sticky);
 
     // Ground or Thrown physics
     const subSteps = Math.min(4, Math.max(1, Math.ceil(dt / (1 / 120))));
     const subDt = dt / subSteps;
 
     for (let s = 0; s < subSteps; s++) {
+      if (this.stickyAttached) break;
       const prevX = this.x;
       const prevZ = this.z;
 
@@ -604,11 +756,13 @@ export class BombProp {
       _capsuleBox.expandByScalar(r + 0.15);
 
       let hitFloor = false;
+      let hitSurface = false;
       map.bvh.shapecast({
         intersectsBounds: (box) => _capsuleBox.intersectsBox(box),
         intersectsTriangle: (tri) => {
           const dist = tri.closestPointToSegment(_capsuleSeg, _triPoint, _segPoint);
           if (dist >= r) return false;
+          hitSurface = true;
 
           _delta.subVectors(_segPoint, _triPoint);
           const d = _delta.length();
@@ -644,6 +798,17 @@ export class BombProp {
       this.y = _capsuleSeg.start.y;
       this.z = _capsuleSeg.start.z;
       this.grounded = hitFloor;
+
+      if (isSticky && hitSurface) {
+        this.vx = 0;
+        this.vy = 0;
+        this.vz = 0;
+        this.rotVelX = 0;
+        this.rotVelY = 0;
+        this.rotVelZ = 0;
+        this.stickyAttached = true;
+        break;
+      }
 
       const damp = this.grounded ? 3.2 : 0.35;
       const alpha = Math.exp(-damp * subDt);

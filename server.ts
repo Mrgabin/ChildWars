@@ -10,7 +10,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const MAX_ROOM_PLAYERS = 6;
+const MAX_ROOM_PLAYERS = 10;
 const DEFAULT_MAX_PAIN = 200;
 const RESPAWN_DELAY_MS = 2000;
 const TARGET_SCORE = 5;
@@ -23,10 +23,20 @@ const ELIM_RESOLUTION_WINDOW_MS = 280;
 const SIMULTANEOUS_ATTACK_GRACE_MS = 350;
 
 type RoundPhase = 'playing' | 'replay' | 'scoreboard' | 'match_end';
-type MatchMode = '1v1' | '2v2' | '3v3' | '1v1_knife' | 'ffa';
-type QueueMode = '1v1' | '2v2' | '3v3' | '1v1_knife';
+type MatchMode = '1v1' | '2v2' | '3v3' | '1v1_knife' | 'ffa' | 'kamikaze';
+type KamikazeTeamSize = 1 | 2 | 3 | 4 | 5;
+type QueueMode =
+  | '1v1'
+  | '2v2'
+  | '3v3'
+  | '1v1_knife'
+  | 'kamikaze_1v1'
+  | 'kamikaze_2v2'
+  | 'kamikaze_3v3'
+  | 'kamikaze_4v4'
+  | 'kamikaze_5v5';
 type TeamId = 'blue' | 'red';
-type MapId = 'diningroom' | 'basketball';
+type MapId = 'diningroom' | 'basketball' | 'squidgamemap';
 type LobbyStatus = 'waiting' | 'in_game';
 type RoomItemId =
   | 'watergun'
@@ -51,6 +61,7 @@ const ALL_ROOM_ITEMS: RoomItemId[] = [
 
 interface RoomConfig {
   mode: MatchMode;
+  kamikazeTeamSize?: KamikazeTeamSize;
   maxPlayers: number;
   roundDurationSec: number;
   maxPain: number;
@@ -60,7 +71,10 @@ interface RoomConfig {
   activeItems: RoomItemId[];
 }
 
-function getMaxPlayersForMode(mode: MatchMode): number {
+function getMaxPlayersForMode(
+  mode: MatchMode,
+  kamikazeTeamSize: KamikazeTeamSize = 5,
+): number {
   switch (mode) {
     case '1v1':
     case '1v1_knife':
@@ -71,10 +85,48 @@ function getMaxPlayersForMode(mode: MatchMode): number {
       return 6;
     case 'ffa':
       return 6;
+    case 'kamikaze':
+      return Math.max(2, Math.min(10, kamikazeTeamSize * 2));
   }
 }
 
-function createDefaultRoomConfig(mode: MatchMode = 'ffa'): RoomConfig {
+function getMaxPlayersForQueue(queueMode: QueueMode): number {
+  if (queueMode.startsWith('kamikaze_')) {
+    const n = Number(queueMode.split('_')[1]?.[0] ?? 5);
+    return Math.max(2, Math.min(10, n * 2));
+  }
+  return getMaxPlayersForMode(queueMode as MatchMode);
+}
+
+function resolveModeAndSizeFromQueue(queueMode: QueueMode): {
+  mode: MatchMode;
+  kamikazeTeamSize?: KamikazeTeamSize;
+} {
+  if (queueMode.startsWith('kamikaze_')) {
+    const n = Math.max(1, Math.min(5, Number(queueMode.split('_')[1]?.[0] ?? 5))) as KamikazeTeamSize;
+    return { mode: 'kamikaze', kamikazeTeamSize: n };
+  }
+  return { mode: queueMode as MatchMode };
+}
+
+function isValidQueueMode(raw: unknown): raw is QueueMode {
+  return (
+    raw === '1v1' ||
+    raw === '2v2' ||
+    raw === '3v3' ||
+    raw === '1v1_knife' ||
+    raw === 'kamikaze_1v1' ||
+    raw === 'kamikaze_2v2' ||
+    raw === 'kamikaze_3v3' ||
+    raw === 'kamikaze_4v4' ||
+    raw === 'kamikaze_5v5'
+  );
+}
+
+function createDefaultRoomConfig(
+  mode: MatchMode = 'ffa',
+  kamikazeTeamSize: KamikazeTeamSize = 5,
+): RoomConfig {
   if (mode === '1v1_knife') {
     return {
       mode,
@@ -85,6 +137,20 @@ function createDefaultRoomConfig(mode: MatchMode = 'ffa'): RoomConfig {
       randomItemsMode: false,
       allowedItems: ['knife'],
       activeItems: ['knife'],
+    };
+  }
+  if (mode === 'kamikaze') {
+    const clampedSize = Math.max(1, Math.min(5, kamikazeTeamSize)) as KamikazeTeamSize;
+    return {
+      mode,
+      kamikazeTeamSize: clampedSize,
+      maxPlayers: clampedSize * 2,
+      roundDurationSec: DEFAULT_ROUND_DURATION_SEC,
+      maxPain: DEFAULT_MAX_PAIN,
+      mapId: 'squidgamemap',
+      randomItemsMode: false,
+      allowedItems: ['bomb'],
+      activeItems: ['bomb'],
     };
   }
   return {
@@ -100,14 +166,29 @@ function createDefaultRoomConfig(mode: MatchMode = 'ffa'): RoomConfig {
 }
 
 function sanitizeMatchMode(raw: unknown, fallback: MatchMode = 'ffa'): MatchMode {
-  if (raw === '1v1' || raw === '2v2' || raw === '3v3' || raw === '1v1_knife' || raw === 'ffa') {
+  if (
+    raw === '1v1' ||
+    raw === '2v2' ||
+    raw === '3v3' ||
+    raw === '1v1_knife' ||
+    raw === 'ffa' ||
+    raw === 'kamikaze'
+  ) {
     return raw;
   }
   return fallback;
 }
 
+function sanitizeKamikazeTeamSize(raw: unknown, fallback: KamikazeTeamSize = 5): KamikazeTeamSize {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const n = Math.round(raw);
+    if (n >= 1 && n <= 5) return n as KamikazeTeamSize;
+  }
+  return fallback;
+}
+
 function sanitizeMapId(raw: unknown, fallback: MapId = 'diningroom'): MapId {
-  if (raw === 'diningroom' || raw === 'basketball') return raw;
+  if (raw === 'diningroom' || raw === 'basketball' || raw === 'squidgamemap') return raw;
   return fallback;
 }
 
@@ -126,6 +207,9 @@ function sanitizeItemList(raw: unknown, fallback: RoomItemId[]): RoomItemId[] {
 function resolveActiveItems(config: RoomConfig): RoomItemId[] {
   if (config.mode === '1v1_knife') {
     return ['knife'];
+  }
+  if (config.mode === 'kamikaze') {
+    return ['bomb'];
   }
   if (!config.randomItemsMode) {
     return [...config.allowedItems];
@@ -152,7 +236,11 @@ function sanitizeRoomConfig(raw: unknown, prev?: RoomConfig): RoomConfig {
   }
   const r = raw as Partial<RoomConfig>;
   const mode = sanitizeMatchMode(r.mode, base.mode);
-  const maxPlayers = getMaxPlayersForMode(mode);
+  const kamikazeTeamSize =
+    mode === 'kamikaze'
+      ? sanitizeKamikazeTeamSize(r.kamikazeTeamSize, base.kamikazeTeamSize ?? 5)
+      : undefined;
+  const maxPlayers = getMaxPlayersForMode(mode, kamikazeTeamSize ?? 5);
   const roundDurationSec = Math.round(
     clampFinite(r.roundDurationSec, 30, 900, base.roundDurationSec),
   );
@@ -169,7 +257,24 @@ function sanitizeRoomConfig(raw: unknown, prev?: RoomConfig): RoomConfig {
       activeItems: ['knife'],
     };
   }
-  const mapId = sanitizeMapId(r.mapId, base.mapId);
+  if (mode === 'kamikaze') {
+    const mapId = sanitizeMapId(
+      r.mapId,
+      base.mode === 'kamikaze' ? base.mapId : 'squidgamemap',
+    );
+    return {
+      mode,
+      kamikazeTeamSize,
+      maxPlayers,
+      roundDurationSec,
+      maxPain,
+      mapId,
+      randomItemsMode: false,
+      allowedItems: ['bomb'],
+      activeItems: ['bomb'],
+    };
+  }
+  const mapId = sanitizeMapId(r.mapId, base.mapId === 'squidgamemap' ? 'diningroom' : base.mapId);
   const randomItemsMode =
     typeof r.randomItemsMode === 'boolean' ? r.randomItemsMode : base.randomItemsMode;
   const allowedItems =
@@ -324,6 +429,11 @@ const matchmakingQueues = new Map<QueueMode, MatchmakingEntry[]>([
   ['2v2', []],
   ['3v3', []],
   ['1v1_knife', []],
+  ['kamikaze_1v1', []],
+  ['kamikaze_2v2', []],
+  ['kamikaze_3v3', []],
+  ['kamikaze_4v4', []],
+  ['kamikaze_5v5', []],
 ]);
 const socketToMeta = new WeakMap<WebSocket, { playerId: string; roomCode: string | null }>();
 
@@ -413,7 +523,7 @@ function serializeMatchState(room: Room) {
 }
 
 function isTeamMode(mode: MatchMode): boolean {
-  return mode === '2v2' || mode === '3v3';
+  return mode === '2v2' || mode === '3v3' || mode === 'kamikaze';
 }
 
 function syncRoomTeams(room: Room): void {
@@ -497,7 +607,7 @@ function broadcastRoom(room: Room, payload: unknown, exceptId?: string): void {
 function broadcastQueueStatus(mode: QueueMode): void {
   const queue = matchmakingQueues.get(mode);
   if (!queue) return;
-  const requiredCount = getMaxPlayersForMode(mode);
+  const requiredCount = getMaxPlayersForQueue(mode);
   const payload = {
     type: 'matchmaking:status',
     searching: true,
@@ -1122,12 +1232,7 @@ async function startServer(): Promise<void> {
 
       if (msg.type === 'matchmaking:join') {
         const modeRaw = msg.mode;
-        if (
-          modeRaw !== '1v1' &&
-          modeRaw !== '2v2' &&
-          modeRaw !== '3v3' &&
-          modeRaw !== '1v1_knife'
-        ) {
+        if (!isValidQueueMode(modeRaw)) {
           sendJson(ws, { type: 'room:error', message: 'Mode de matchmaking invalide.' });
           return;
         }
@@ -1140,7 +1245,7 @@ async function startServer(): Promise<void> {
         const skin = sanitizeSkin(msg.skin);
         queue.push({ ws, playerId: meta.playerId, name, skin });
 
-        const requiredCount = getMaxPlayersForMode(qMode);
+        const requiredCount = getMaxPlayersForQueue(qMode);
         broadcastQueueStatus(qMode);
 
         if (queue.length >= requiredCount) {
@@ -1148,7 +1253,8 @@ async function startServer(): Promise<void> {
           broadcastQueueStatus(qMode);
 
           const code = generateRoomCode();
-          const config = createDefaultRoomConfig(qMode);
+          const resolved = resolveModeAndSizeFromQueue(qMode);
+          const config = createDefaultRoomConfig(resolved.mode, resolved.kamikazeTeamSize);
           const room: Room = {
             code,
             hostId: matchedEntries[0].playerId,
@@ -1170,7 +1276,7 @@ async function startServer(): Promise<void> {
           };
 
           matchedEntries.forEach((entry, idx) => {
-            const team: TeamId | null = isTeamMode(qMode)
+            const team: TeamId | null = isTeamMode(resolved.mode)
               ? idx % 2 === 0
                 ? 'blue'
                 : 'red'
@@ -1819,6 +1925,19 @@ async function startServer(): Promise<void> {
             }, RESPAWN_DELAY_MS);
           }
         }
+        return;
+      }
+
+      if (msg.type === 'player:heal') {
+        if (room.lobbyStatus !== 'in_game' || room.roundPhase !== 'playing') return;
+        if (sender.eliminated) return;
+        const amount = Math.round(clampFinite(msg.amount, 1, room.config.maxPain, 25));
+        sender.pain = Math.max(0, sender.pain - amount);
+        broadcastRoom(room, {
+          type: 'player:healed',
+          playerId: sender.id,
+          pain: sender.pain,
+        });
       }
     });
 

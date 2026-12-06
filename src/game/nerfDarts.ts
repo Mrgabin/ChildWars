@@ -4,7 +4,11 @@ import type { BombProp } from './bomb';
 import type { RandomProp, RandomPropManager } from './props';
 import type { RemotePlayerHit, RemotePlayerManager } from './remotePlayers';
 import type { LoadedMap } from './world';
-import nerfDartUrl from './Objet/utiliter/nerf_dartbullet.glb?url';
+const nerfDartGlob = import.meta.glob('./Objet/utiliter/nerf_dartbullet.{glb,GLB}', {
+  eager: true,
+  query: '?url',
+  import: 'default',
+}) as Record<string, string>;
 
 interface FlyingNerfDart {
   mesh: THREE.Group;
@@ -55,6 +59,57 @@ export class NerfDartSystem {
     maxAnisotropy: number,
     isSoftwareGl: boolean,
   ): Promise<NerfDartSystem> {
+    const nerfDartUrl = Object.values(nerfDartGlob)[0];
+    if (!nerfDartUrl) {
+      const prototype = new THREE.Group();
+      const foamGeo = new THREE.CylinderGeometry(0.0085, 0.0085, 0.088, 12);
+      foamGeo.rotateX(Math.PI / 2);
+      const foamMat = new THREE.MeshStandardMaterial({
+        color: 0x1d4ed8,
+        roughness: 0.72,
+        metalness: 0.04,
+      });
+      const foamMesh = new THREE.Mesh(foamGeo, foamMat);
+      foamMesh.position.z = -0.011;
+      foamMesh.castShadow = !isSoftwareGl;
+      foamMesh.receiveShadow = true;
+      foamMesh.raycast = () => {};
+
+      const tipGeo = new THREE.CylinderGeometry(0.0055, 0.0088, 0.022, 12);
+      tipGeo.rotateX(Math.PI / 2);
+      const tipMat = new THREE.MeshStandardMaterial({
+        color: 0xf97316,
+        roughness: 0.45,
+        metalness: 0.05,
+      });
+      const tipMesh = new THREE.Mesh(tipGeo, tipMat);
+      tipMesh.position.z = 0.044;
+      tipMesh.castShadow = !isSoftwareGl;
+      tipMesh.receiveShadow = true;
+      tipMesh.raycast = () => {};
+
+      const capGeo = new THREE.SphereGeometry(0.0055, 10, 8);
+      const capMesh = new THREE.Mesh(capGeo, tipMat);
+      capMesh.position.z = 0.055;
+      capMesh.castShadow = !isSoftwareGl;
+      capMesh.receiveShadow = true;
+      capMesh.raycast = () => {};
+
+      prototype.add(foamMesh, tipMesh, capMesh);
+      const disposables: { dispose: () => void }[] = [
+        {
+          dispose: () => {
+            foamGeo.dispose();
+            tipGeo.dispose();
+            capGeo.dispose();
+            foamMat.dispose();
+            tipMat.dispose();
+          },
+        },
+      ];
+      return new NerfDartSystem(scene, prototype, disposables);
+    }
+
     const { gltf, fromCache } = await loadCachedGltf(nerfDartUrl);
     const raw = gltf.scene;
     const disposables: { dispose: () => void }[] = [];

@@ -3,10 +3,11 @@ import {
   getCachedMediaUrl,
   warmWebCacheUrls,
 } from './assetCache';
-import type { AudioVolumes } from './types';
+import type { BombVariantId } from './bombVariants';
+import type { AudioVolumes, MapId } from './types';
 import accroupieUrl from './song/DiningRoom/AccroupieDiningRoom.wav?url';
 import courirUrl from './song/DiningRoom/CourirDiningRoom.wav?url';
-import familyDinnerUrl from './song/DiningRoom/familydinner.wav?url';
+import familyDinnerUrl from './song/DiningRoom/Parents.DiningRoom.wav?url';
 import marcheUrl from './song/DiningRoom/MarcheDiningRoom.wav?url';
 import sautDecollageUrl from './song/DiningRoom/sautDiningRoom/saut décollage.mp4?url';
 import land1Url from './song/DiningRoom/sautDiningRoom/Untitled Project (1).mp4?url';
@@ -46,7 +47,7 @@ export const DEFAULT_AUDIO_VOLUMES: AudioVolumes = {
   mouvements: 1.0,
 };
 
-const ALL_SFX_URLS = [
+const CORE_SFX_URLS = [
   marcheUrl,
   courirUrl,
   accroupieUrl,
@@ -56,22 +57,22 @@ const ALL_SFX_URLS = [
   land3Url,
   land4Url,
   land5Url,
-  watergunEquipUrl,
-  watergunReloadUrl,
-  watergunShootUrl,
-  woodgunReloadUrl,
-  woodgunShootUrl,
+  whistleblowUrl,
+  dropUrl,
+  recupeUrl,
+];
+
+const WATERGUN_SFX_URLS = [watergunEquipUrl, watergunReloadUrl, watergunShootUrl];
+const WOODGUN_SFX_URLS = [woodgunReloadUrl, woodgunShootUrl];
+const NERFGUN_SFX_URLS = [
   nerfReloadUrl,
   nerfShoot1Url,
   nerfShoot2Url,
   nerfShoot3Url,
   nerfShoot4Url,
   nerfShoot5Url,
-  bombExplosionUrl,
-  whistleblowUrl,
-  dropUrl,
-  recupeUrl,
 ];
+const BOMB_SFX_URLS = [bombExplosionUrl];
 
 /**
  * Manages ambient loop, movement loops, jump/landing clips, and item/weapon SFX.
@@ -107,6 +108,8 @@ export class SoundEngine {
   private decodingUrls = new Set<string>();
   private musicCached = false;
 
+  private activeSfxUrls: string[] = [...CORE_SFX_URLS];
+
   private activeMoveSource: AudioBufferSourceNode | null = null;
   private activeMoveGain: GainNode | null = null;
   private activeMoveMode: MovementAudioMode = 'idle';
@@ -132,21 +135,27 @@ export class SoundEngine {
       this.fallbackWalkAudio = this.createTrack(marcheUrl, true, this.volumes.mouvements);
       this.fallbackSprintAudio = this.createTrack(courirUrl, true, this.volumes.mouvements);
       this.fallbackCrouchAudio = this.createTrack(accroupieUrl, true, this.volumes.mouvements);
-
-      // Eagerly fetch SFX bytes immediately so WebAudio decode is instant on first user gesture
-      for (const url of ALL_SFX_URLS) {
-        void this.prefetchRawBytes(url);
-      }
     }
   }
 
-  public async preloadAllSfx(): Promise<{ fromCacheCount: number; totalCount: number }> {
-    const results = await Promise.all(ALL_SFX_URLS.map((url) => this.prefetchRawBytes(url)));
+  public async preloadRequiredSfx(opts?: {
+    allowWatergun?: boolean;
+    allowWoodgun?: boolean;
+    allowNerfgun?: boolean;
+    allowBomb?: boolean;
+  }): Promise<{ fromCacheCount: number; totalCount: number }> {
+    const urls = [...CORE_SFX_URLS];
+    if (opts?.allowWatergun) urls.push(...WATERGUN_SFX_URLS);
+    if (opts?.allowWoodgun) urls.push(...WOODGUN_SFX_URLS);
+    if (opts?.allowNerfgun) urls.push(...NERFGUN_SFX_URLS);
+    if (opts?.allowBomb) urls.push(...BOMB_SFX_URLS);
+    this.activeSfxUrls = urls;
+    const results = await Promise.all(urls.map((url) => this.prefetchRawBytes(url)));
     let fromCacheCount = 0;
     for (const hit of results) {
       if (hit) fromCacheCount++;
     }
-    return { fromCacheCount, totalCount: ALL_SFX_URLS.length };
+    return { fromCacheCount, totalCount: urls.length };
   }
 
   public warmMusicCacheInBackground(): void {
@@ -301,7 +310,7 @@ export class SoundEngine {
 
     const ctx = this.ensureSfxContext();
     if (ctx) {
-      for (const url of ALL_SFX_URLS) {
+      for (const url of this.activeSfxUrls) {
         if (!this.decodedBuffers.has(url)) {
           void this.decodeCachedUrl(url);
         }
@@ -328,7 +337,7 @@ export class SoundEngine {
         data[i] = Math.random() * 2 - 1;
       }
       this.noiseBuffer = buffer;
-      for (const url of ALL_SFX_URLS) {
+      for (const url of this.activeSfxUrls) {
         void this.decodeCachedUrl(url);
       }
     }
@@ -815,6 +824,123 @@ export class SoundEngine {
     gain.connect(ctx.destination);
     osc.start(now);
     osc.stop(now + (isHeadshot ? 0.17 : 0.07));
+  }
+
+  public playSupplyDropChime(): void {
+    const ctx = this.ensureSfxContext();
+    if (!ctx) return;
+    const vol = Math.max(0, Math.min(1, this.volumes.objets));
+    if (vol <= 0.001) return;
+
+    const now = ctx.currentTime;
+    const notes = [587.33, 880];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const start = now + idx * 0.07;
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.18 * vol, start);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.22);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + 0.24);
+    });
+  }
+
+  public playBombVariantExplosion(variantId: BombVariantId): void {
+    if (
+      variantId === 'classic' ||
+      variantId === 'mega' ||
+      variantId === 'cluster' ||
+      variantId === 'seismic' ||
+      variantId === 'sticky' ||
+      variantId === 'fire'
+    ) {
+      this.playBombExplosion();
+    }
+
+    const ctx = this.ensureSfxContext();
+    if (!ctx) return;
+    const vol = Math.max(0, Math.min(1, this.volumes.armes));
+    if (vol <= 0.001) return;
+    const now = ctx.currentTime;
+
+    const tone = (
+      type: OscillatorType,
+      f1: number,
+      f2: number,
+      dur: number,
+      amp: number,
+      delay = 0,
+    ) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(f1, now + delay);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(25, f2), now + delay + dur);
+      gain.gain.setValueAtTime(amp * vol, now + delay);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + delay + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + delay);
+      osc.stop(now + delay + dur + 0.02);
+    };
+
+    switch (variantId) {
+      case 'smoke':
+        tone('sine', 240, 80, 0.45, 0.22);
+        break;
+      case 'paint':
+        tone('sine', 420, 140, 0.22, 0.28);
+        tone('triangle', 680, 260, 0.18, 0.18, 0.04);
+        break;
+      case 'speed':
+        tone('triangle', 440, 1320, 0.32, 0.24);
+        break;
+      case 'slime':
+        tone('sine', 310, 95, 0.28, 0.3);
+        tone('sine', 190, 420, 0.2, 0.2, 0.06);
+        break;
+      case 'electric':
+        tone('sawtooth', 1400, 320, 0.25, 0.24);
+        tone('square', 920, 220, 0.22, 0.16, 0.05);
+        break;
+      case 'cryo':
+        tone('sine', 1650, 920, 0.35, 0.22);
+        tone('triangle', 2200, 1400, 0.28, 0.14, 0.05);
+        break;
+      case 'vortex':
+        tone('sawtooth', 140, 42, 0.6, 0.32);
+        break;
+      case 'bounce':
+        tone('sine', 210, 980, 0.32, 0.3);
+        break;
+      case 'repulse':
+        tone('triangle', 280, 55, 0.38, 0.34);
+        break;
+      case 'flash':
+        tone('sine', 2600, 2450, 0.55, 0.18);
+        break;
+      case 'toxic':
+        tone('sawtooth', 360, 130, 0.4, 0.22);
+        break;
+      case 'heal':
+        tone('sine', 523.25, 783.99, 0.35, 0.24);
+        tone('sine', 783.99, 1046.5, 0.32, 0.2, 0.08);
+        break;
+      case 'confetti':
+        tone('triangle', 523, 1046, 0.22, 0.25);
+        tone('triangle', 659, 1318, 0.22, 0.22, 0.06);
+        break;
+      case 'chaos':
+        tone('sawtooth', 620, 180, 0.3, 0.22);
+        tone('square', 240, 880, 0.3, 0.18, 0.08);
+        break;
+      default:
+        break;
+    }
   }
 
   public stopMovement(): void {

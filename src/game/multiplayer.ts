@@ -5,12 +5,15 @@ import {
   ALL_ROOM_ITEMS,
   createDefaultRoomConfig,
   getMaxPlayersForMode,
+  getMaxPlayersForQueue,
+  type KamikazeTeamSize,
   type LobbyStatus,
   type MapId,
   type MatchMode,
   type MatchmakingState,
   type MultiplayerMatchState,
   type MultiplayerRoomState,
+  type QueueMode,
   type RemotePlayerSnapshot,
   type RoomConfig,
   type RoomItemId,
@@ -86,6 +89,7 @@ export interface MultiplayerCallbacks {
   onSheepEvent?: (ev: MultiplayerSheepEvent) => void;
   onPlayerHit: (ev: MultiplayerHitEvent) => void;
   onPlayerRespawned: (playerId: string, pain: number) => void;
+  onPlayerHealed?: (playerId: string, pain: number) => void;
   onRoundStart: (
     players: RemotePlayerSnapshot[],
     selfId: string | null,
@@ -114,7 +118,7 @@ export interface MultiplayerCallbacks {
 
 type TransportMode = 'unknown' | 'ws' | 'webrtc';
 
-const MAX_ROOM_PLAYERS = 6;
+const MAX_ROOM_PLAYERS = 10;
 const MAX_PLAYER_PAIN = 200;
 const RESPAWN_DELAY_MS = 2000;
 const TARGET_SCORE = 5;
@@ -149,7 +153,7 @@ export function createDefaultMatchState(): MultiplayerMatchState {
 }
 
 function isTeamMode(mode: MatchMode): boolean {
-  return mode === '2v2' || mode === '3v3';
+  return mode === '2v2' || mode === '3v3' || mode === 'kamikaze';
 }
 
 function normalizeRoomConfig(raw: unknown, fallback?: RoomConfig): RoomConfig {
@@ -167,10 +171,17 @@ function normalizeRoomConfig(raw: unknown, fallback?: RoomConfig): RoomConfig {
     r.mode === '2v2' ||
     r.mode === '3v3' ||
     r.mode === '1v1_knife' ||
-    r.mode === 'ffa'
+    r.mode === 'ffa' ||
+    r.mode === 'kamikaze'
       ? r.mode
       : base.mode;
-  const maxPlayers = getMaxPlayersForMode(mode);
+  const kamikazeTeamSize: KamikazeTeamSize | undefined =
+    mode === 'kamikaze'
+      ? ((typeof r.kamikazeTeamSize === 'number' && Number.isFinite(r.kamikazeTeamSize)
+          ? Math.max(1, Math.min(5, Math.round(r.kamikazeTeamSize)))
+          : base.kamikazeTeamSize ?? 5) as KamikazeTeamSize)
+      : undefined;
+  const maxPlayers = getMaxPlayersForMode(mode, kamikazeTeamSize ?? 5);
   const roundDurationSec = Math.round(clampFinite(r.roundDurationSec, 30, 900, base.roundDurationSec));
   const maxPain = Math.round(clampFinite(r.maxPain, 50, 500, base.maxPain));
   if (mode === '1v1_knife') {
@@ -185,8 +196,31 @@ function normalizeRoomConfig(raw: unknown, fallback?: RoomConfig): RoomConfig {
       activeItems: ['knife'],
     };
   }
+  if (mode === 'kamikaze') {
+    const mapId: MapId =
+      r.mapId === 'diningroom' || r.mapId === 'basketball' || r.mapId === 'squidgamemap'
+        ? r.mapId
+        : base.mode === 'kamikaze'
+          ? base.mapId
+          : 'squidgamemap';
+    return {
+      mode,
+      kamikazeTeamSize,
+      maxPlayers,
+      roundDurationSec,
+      maxPain,
+      mapId,
+      randomItemsMode: false,
+      allowedItems: ['bomb'],
+      activeItems: ['bomb'],
+    };
+  }
   const mapId: MapId =
-    r.mapId === 'diningroom' || r.mapId === 'basketball' ? r.mapId : base.mapId;
+    r.mapId === 'diningroom' || r.mapId === 'basketball' || r.mapId === 'squidgamemap'
+      ? r.mapId
+      : base.mapId === 'squidgamemap'
+        ? 'diningroom'
+        : base.mapId;
   const randomItemsMode =
     typeof r.randomItemsMode === 'boolean' ? r.randomItemsMode : base.randomItemsMode;
   const validSet = new Set<RoomItemId>(ALL_ROOM_ITEMS);
@@ -212,6 +246,7 @@ function normalizeRoomConfig(raw: unknown, fallback?: RoomConfig): RoomConfig {
 
 function resolveHostActiveItems(config: RoomConfig): RoomItemId[] {
   if (config.mode === '1v1_knife') return ['knife'];
+  if (config.mode === 'kamikaze') return ['bomb'];
   if (!config.randomItemsMode) return [...config.allowedItems];
   const pool = [...ALL_ROOM_ITEMS];
   for (let i = pool.length - 1; i > 0; i--) {
@@ -403,7 +438,7 @@ export class MultiplayerClient {
     | { type: 'join'; code: string; name: string; skin: string }
     | {
         type: 'matchmaking';
-        mode: '1v1' | '2v2' | '3v3' | '1v1_knife';
+        mode: QueueMode;
         name: string;
         skin: string;
       }
@@ -495,7 +530,7 @@ export class MultiplayerClient {
   }
 
   public joinMatchmaking(
-    mode: '1v1' | '2v2' | '3v3' | '1v1_knife',
+    mode: QueueMode,
     name: string,
     skin?: string,
   ): void {
@@ -511,7 +546,7 @@ export class MultiplayerClient {
       searching: true,
       mode,
       foundCount: 1,
-      requiredCount: getMaxPlayersForMode(mode),
+      requiredCount: getMaxPlayersForQueue(mode),
       error: null,
     };
     this.state = { ...this.state, matchmaking: mm, error: null };
@@ -2012,6 +2047,19 @@ export class MultiplayerClient {
           this.scheduleHostRespawn(sender);
         }
       }
+      return;
+    }
+
+    if (msg.type === 'player:heal') {
+      if (this.hostLobbyStatus !== 'in_game' || this.hostMatch.roundPhase !== 'playing') return;
+      if (sender.eliminated) return;
+      const amount = Math.round(clampFinite(msg.amount, 1, this.hostConfig.maxPain, 25));
+      sender.pain = Math.max(0, sender.pain - amount);
+      this.broadcastHost({
+        type: 'player:healed',
+        playerId: sender.id,
+        pain: sender.pain,
+      });
     }
   }
 
@@ -2164,16 +2212,22 @@ export class MultiplayerClient {
 
   private handleMessage(msg: Record<string, unknown>): void {
     if (msg.type === 'matchmaking:status') {
+      const m = msg.mode;
+      const parsedMode: QueueMode | null =
+        m === '1v1' ||
+        m === '2v2' ||
+        m === '3v3' ||
+        m === '1v1_knife' ||
+        m === 'kamikaze_1v1' ||
+        m === 'kamikaze_2v2' ||
+        m === 'kamikaze_3v3' ||
+        m === 'kamikaze_4v4' ||
+        m === 'kamikaze_5v5'
+          ? m
+          : null;
       const mm: MatchmakingState = {
         searching: Boolean(msg.searching),
-        mode:
-          msg.mode === '1v1' ||
-          msg.mode === '2v2' ||
-          msg.mode === '3v3' ||
-          msg.mode === '1v1_knife' ||
-          msg.mode === 'ffa'
-            ? msg.mode
-            : null,
+        mode: parsedMode,
         foundCount: Math.max(0, Math.round(Number(msg.foundCount ?? 0))),
         requiredCount: Math.max(0, Math.round(Number(msg.requiredCount ?? 0))),
         error: typeof msg.error === 'string' ? msg.error : null,
@@ -2540,6 +2594,22 @@ export class MultiplayerClient {
       return;
     }
 
+    if (msg.type === 'player:healed') {
+      const playerId = String(msg.playerId ?? '');
+      const pain = Math.max(0, Number(msg.pain ?? 0));
+      this.state = {
+        ...this.state,
+        players: this.state.players.map((p) => (p.id === playerId ? { ...p, pain } : p)),
+      };
+      const found = this.state.players.find((p) => p.id === playerId);
+      if (found && found.id !== this.state.selfId) {
+        this.callbacks.onRemoteState(found);
+      }
+      this.callbacks.onPlayerHealed?.(playerId, pain);
+      this.callbacks.onStateChange({ ...this.state });
+      return;
+    }
+
     if (msg.type === 'match:timer') {
       const remainingSec = Math.max(0, Math.round(Number(msg.remainingSec ?? 0)));
       this.state = {
@@ -2696,9 +2766,14 @@ export class MultiplayerClient {
     this.send({ type: 'player:hit', victimId, damage, isHeadshot, weaponKind });
   }
 
-  public sendSelfDamage(damage: number, weaponKind: 'bomb' | 'minicar' = 'bomb'): void {
+  public sendSelfDamage(damage: number, weaponKind = 'bomb'): void {
     if (!this.state.roomCode) return;
     this.send({ type: 'player:self_damage', damage, weaponKind });
+  }
+
+  public sendSelfHeal(amount: number): void {
+    if (!this.state.roomCode) return;
+    this.send({ type: 'player:heal', amount });
   }
 
   private send(data: Record<string, unknown>): void {

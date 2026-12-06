@@ -1,3 +1,5 @@
+import type { BombVariantId } from './bombVariants';
+
 export type GamePhase = 'playing' | 'paused';
 
 export type AimMode = 'hold' | 'toggle';
@@ -92,11 +94,24 @@ export interface HeldPose {
 
 export type WeaponKind = 'watergun' | 'woodgun' | 'nerfgun' | 'knife' | 'bomb' | 'dart' | 'minicar';
 
-export type MatchMode = '1v1' | '2v2' | '3v3' | '1v1_knife' | 'ffa';
+export type MatchMode = '1v1' | '2v2' | '3v3' | '1v1_knife' | 'ffa' | 'kamikaze';
+
+export type KamikazeTeamSize = 1 | 2 | 3 | 4 | 5;
+
+export type QueueMode =
+  | '1v1'
+  | '2v2'
+  | '3v3'
+  | '1v1_knife'
+  | 'kamikaze_1v1'
+  | 'kamikaze_2v2'
+  | 'kamikaze_3v3'
+  | 'kamikaze_4v4'
+  | 'kamikaze_5v5';
 
 export type TeamId = 'blue' | 'red';
 
-export type MapId = 'diningroom' | 'basketball';
+export type MapId = 'diningroom' | 'basketball' | 'squidgamemap';
 
 export type RoomItemId =
   | 'watergun'
@@ -132,6 +147,7 @@ export const ROOM_ITEM_LABELS: Record<RoomItemId, string> = {
 
 export interface RoomConfig {
   mode: MatchMode;
+  kamikazeTeamSize?: KamikazeTeamSize;
   maxPlayers: number;
   roundDurationSec: number;
   maxPain: number;
@@ -141,7 +157,10 @@ export interface RoomConfig {
   activeItems: RoomItemId[];
 }
 
-export function getMaxPlayersForMode(mode: MatchMode): number {
+export function getMaxPlayersForMode(
+  mode: MatchMode,
+  kamikazeTeamSize: KamikazeTeamSize = 5,
+): number {
   switch (mode) {
     case '1v1':
     case '1v1_knife':
@@ -152,10 +171,34 @@ export function getMaxPlayersForMode(mode: MatchMode): number {
       return 6;
     case 'ffa':
       return 6;
+    case 'kamikaze':
+      return Math.max(2, Math.min(10, kamikazeTeamSize * 2));
   }
 }
 
-export function createDefaultRoomConfig(mode: MatchMode = 'ffa'): RoomConfig {
+export function getMaxPlayersForQueue(queueMode: QueueMode): number {
+  if (queueMode.startsWith('kamikaze_')) {
+    const n = Number(queueMode.split('_')[1]?.[0] ?? 5);
+    return Math.max(2, Math.min(10, n * 2));
+  }
+  return getMaxPlayersForMode(queueMode as MatchMode);
+}
+
+export function resolveModeAndSizeFromQueue(queueMode: QueueMode): {
+  mode: MatchMode;
+  kamikazeTeamSize?: KamikazeTeamSize;
+} {
+  if (queueMode.startsWith('kamikaze_')) {
+    const n = Math.max(1, Math.min(5, Number(queueMode.split('_')[1]?.[0] ?? 5))) as KamikazeTeamSize;
+    return { mode: 'kamikaze', kamikazeTeamSize: n };
+  }
+  return { mode: queueMode as MatchMode };
+}
+
+export function createDefaultRoomConfig(
+  mode: MatchMode = 'ffa',
+  kamikazeTeamSize: KamikazeTeamSize = 5,
+): RoomConfig {
   if (mode === '1v1_knife') {
     return {
       mode,
@@ -166,6 +209,20 @@ export function createDefaultRoomConfig(mode: MatchMode = 'ffa'): RoomConfig {
       randomItemsMode: false,
       allowedItems: ['knife'],
       activeItems: ['knife'],
+    };
+  }
+  if (mode === 'kamikaze') {
+    const clampedSize = Math.max(1, Math.min(5, kamikazeTeamSize)) as KamikazeTeamSize;
+    return {
+      mode,
+      kamikazeTeamSize: clampedSize,
+      maxPlayers: clampedSize * 2,
+      roundDurationSec: 300,
+      maxPain: 200,
+      mapId: 'squidgamemap',
+      randomItemsMode: false,
+      allowedItems: ['bomb'],
+      activeItems: ['bomb'],
     };
   }
   return {
@@ -184,7 +241,7 @@ export type LobbyStatus = 'waiting' | 'in_game';
 
 export interface MatchmakingState {
   searching: boolean;
-  mode: MatchMode | null;
+  mode: QueueMode | null;
   foundCount: number;
   requiredCount: number;
   error: string | null;
@@ -305,6 +362,26 @@ export interface LoadingProgress {
   items: LoadingAssetItem[];
 }
 
+export interface KamikazeHudState {
+  enabled: boolean;
+  inventory: BombVariantId[];
+  activeIndex: number;
+  supplyTimerSec: number;
+  supplyNextBatch: number;
+}
+
+export interface ActiveStatusEffects {
+  flashAlpha: number;
+  slimeAlpha: number;
+  cryoAlpha: number;
+  electricAlpha: number;
+  speedAlpha: number;
+  fireAlpha: number;
+  toxicAlpha: number;
+  healAlpha: number;
+  chaosAlpha: number;
+}
+
 export interface HudState {
   pointerLocked: boolean;
   loaded: boolean;
@@ -322,6 +399,7 @@ export interface HudState {
   calibratingGun: boolean;
   calibratingProp: boolean;
   calibratingCharacter: boolean;
+  calibratingSheep: boolean;
   heldPropId: string | null;
   heldPropScale: number;
   heldPropSizeMeters: number;
@@ -348,4 +426,7 @@ export interface HudState {
   replayInfo: ReplayHudInfo | null;
   hitFeedback: HitFeedback | null;
   killFeed: KillFeedEntry[];
+  kamikazeHud: KamikazeHudState;
+  activeStatusEffects: ActiveStatusEffects;
 }
+

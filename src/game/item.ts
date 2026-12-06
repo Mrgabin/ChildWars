@@ -15,12 +15,18 @@ import watergunUrl from './Objet/utiliter/watergun.glb?url';
 import woodgunUrl from './Objet/utiliter/woodgun.glb?url';
 import nerfgunUrl from './Objet/utiliter/nerf_jolt_pistol.glb?url';
 
-export function prefetchWeaponAssets(): Promise<unknown>[] {
-  return [
-    fetchCachedAssetBytes(watergunUrl),
-    fetchCachedAssetBytes(woodgunUrl),
-    fetchCachedAssetBytes(nerfgunUrl),
-  ];
+export type GunKind = 'watergun' | 'woodgun' | 'nerfgun';
+
+const GUN_ASSET_URLS: Record<GunKind, string> = {
+  watergun: watergunUrl,
+  woodgun: woodgunUrl,
+  nerfgun: nerfgunUrl,
+};
+
+export function prefetchWeaponAssets(
+  kinds: GunKind[] = ['watergun', 'woodgun', 'nerfgun'],
+): Promise<unknown>[] {
+  return kinds.map((kind) => fetchCachedAssetBytes(GUN_ASSET_URLS[kind]));
 }
 
 export const DEFAULT_HELD_POSE: HeldPose = {
@@ -96,8 +102,6 @@ interface WeaponSpec {
   defaultHeldPose: HeldPose;
   defaultAimPose: HeldPose;
 }
-
-type GunKind = 'watergun' | 'woodgun' | 'nerfgun';
 
 const WEAPON_SPECS: Record<GunKind, WeaponSpec> = {
   watergun: {

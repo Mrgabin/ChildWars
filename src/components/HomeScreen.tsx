@@ -23,14 +23,17 @@ import { AVAILABLE_SKINS, getSkinOption } from '../game/playerModel';
 import {
   ALL_ROOM_ITEMS,
   getMaxPlayersForMode,
+  getMaxPlayersForQueue,
   ROOM_ITEM_LABELS,
   type AudioVolumes,
   type GameSettings,
+  type KamikazeTeamSize,
   type KeyAction,
   type KeyBindings,
   type MapId,
   type MatchMode,
   type MultiplayerRoomState,
+  type QueueMode,
   type RoomConfig,
   type RoomItemId,
   type TeamId,
@@ -62,8 +65,9 @@ interface HomeScreenProps {
   onStartRebind: (action: KeyAction | null) => void;
   onResetKeyBindings: () => void;
   onStartSolo: () => void;
+  onStartSoloKamikaze: () => void;
   onStartGuest: () => void;
-  onStartMatchmaking: (mode: '1v1' | '2v2' | '3v3' | '1v1_knife') => void;
+  onStartMatchmaking: (mode: QueueMode) => void;
   onCancelMatchmaking: () => void;
   onCreateWaitingRoom: () => void;
   onJoinRoom: (roomCode: string) => void;
@@ -81,7 +85,20 @@ const MODE_LABELS: Record<MatchMode, string> = {
   '2v2': '2v2 Équipes',
   '3v3': '3v3 Équipes',
   '1v1_knife': '1v1 Couteau',
+  kamikaze: 'Kamikaze',
   ffa: 'Chacun pour soi',
+};
+
+const QUEUE_LABELS: Record<QueueMode, string> = {
+  '1v1': '1v1 Duel',
+  '2v2': '2v2 Équipes',
+  '3v3': '3v3 Équipes',
+  '1v1_knife': '1v1 Couteau',
+  kamikaze_1v1: 'Kamikaze 1v1',
+  kamikaze_2v2: 'Kamikaze 2v2',
+  kamikaze_3v3: 'Kamikaze 3v3',
+  kamikaze_4v4: 'Kamikaze 4v4',
+  kamikaze_5v5: 'Kamikaze 5v5',
 };
 
 const DURATION_OPTIONS = [
@@ -98,6 +115,7 @@ const PAIN_OPTIONS = [100, 150, 200, 300, 500] as const;
 const MAP_OPTIONS: { id: MapId; label: string; subtitle: string }[] = [
   { id: 'diningroom', label: 'Salle à manger', subtitle: 'Tables, chaises et cachettes' },
   { id: 'basketball', label: 'Terrain Basketball', subtitle: 'Grand terrain ouvert & paniers' },
+  { id: 'squidgamemap', label: 'Squid Game', subtitle: 'Arène Kamikaze · 20 bombes' },
 ];
 
 export function HomeScreen({
@@ -120,6 +138,7 @@ export function HomeScreen({
   onStartRebind,
   onResetKeyBindings,
   onStartSolo,
+  onStartSoloKamikaze,
   onStartGuest,
   onStartMatchmaking,
   onCancelMatchmaking,
@@ -131,6 +150,7 @@ export function HomeScreen({
   onLeaveLobby,
 }: HomeScreenProps) {
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
+  const [arenaExpandedMode, setArenaExpandedMode] = useState<'classic' | 'kamikaze' | null>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('audio');
   const [copiedLobby, setCopiedLobby] = useState<'code' | 'link' | null>(null);
 
@@ -138,7 +158,9 @@ export function HomeScreen({
   const inWaitingLobby = Boolean(mpState.roomCode && mpState.lobbyStatus === 'waiting');
   const isMatchmakingModalOpen = Boolean(mpState.matchmaking.searching || mpState.matchmaking.error);
   const isLobbyHost = Boolean(mpState.selfId && mpState.hostId === mpState.selfId);
-  const isTeamMatchMode = mpState.config.mode === '2v2' || mpState.config.mode === '3v3';
+  const isKamikazeMode = mpState.config.mode === 'kamikaze';
+  const isTeamMatchMode =
+    mpState.config.mode === '2v2' || mpState.config.mode === '3v3' || isKamikazeMode;
   const isKnifeOnlyMode = mpState.config.mode === '1v1_knife';
 
   const copyLobbyValue = async (value: string, kind: 'code' | 'link') => {
@@ -162,6 +184,7 @@ export function HomeScreen({
 
   const closeModal = () => {
     onStartRebind(null);
+    setArenaExpandedMode(null);
     setActiveModal(null);
   };
 
@@ -258,7 +281,10 @@ export function HomeScreen({
           {/* Primary Enter Arena (Matchmaking 1v1 / 2v2 / 3v3 + Solo) */}
           <button
             type="button"
-            onClick={() => setActiveModal('arena')}
+            onClick={() => {
+              setArenaExpandedMode(null);
+              setActiveModal('arena');
+            }}
             className="sm:col-span-2 group relative text-left px-5 py-4 rounded-2xl bg-gradient-to-b from-[#ffca3a] to-[#ff8c1a] hover:from-[#ffd65c] hover:to-[#ff9c33] text-[#111827] border-[3px] border-[#0a1326] shadow-[0_8px_0_#9b4400,inset_0_3px_0_rgba(255,255,255,0.55)] hover:-translate-y-0.5 active:translate-y-1 active:shadow-[0_3px_0_#9b4400] cursor-pointer transition-all duration-150 flex items-center justify-between gap-4"
           >
             <div className="flex items-center gap-3.5">
@@ -270,7 +296,7 @@ export function HomeScreen({
                   ENTRER DANS L’ARÈNE
                 </div>
                 <div className="text-xs sm:text-sm font-bold text-[#4a2100] mt-1">
-                  Matchmaking 1v1 · 2v2 · 3v3 · 1v1 Couteau ou Solo · {playerName || 'Joueur'}
+                  Classique (2/4/6 joueurs) · 1v1 Couteau · Kamikaze ou Solo · {playerName || 'Joueur'}
                 </div>
               </div>
             </div>
@@ -530,10 +556,13 @@ export function HomeScreen({
                     <Users className="w-3.5 h-3.5 text-[#38bdf8]" />
                     <span>Format & équipes</span>
                   </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
-                    {(['1v1', '2v2', '3v3', '1v1_knife', 'ffa'] as MatchMode[]).map((mode) => {
+                  <div className="grid grid-cols-2 sm:grid-cols-6 gap-1.5">
+                    {(['1v1', '2v2', '3v3', '1v1_knife', 'kamikaze', 'ffa'] as MatchMode[]).map((mode) => {
                       const active = mpState.config.mode === mode;
-                      const maxP = getMaxPlayersForMode(mode);
+                      const maxP =
+                        mode === 'kamikaze'
+                          ? (mpState.config.kamikazeTeamSize ?? 5) * 2
+                          : getMaxPlayersForMode(mode);
                       return (
                         <button
                           key={mode}
@@ -548,21 +577,36 @@ export function HomeScreen({
                                 randomItemsMode: false,
                                 allowedItems: ['knife'],
                               });
+                            } else if (mode === 'kamikaze') {
+                              const teamSize = mpState.config.kamikazeTeamSize ?? 5;
+                              onUpdateRoomConfig({
+                                mode: 'kamikaze',
+                                kamikazeTeamSize: teamSize,
+                                maxPlayers: teamSize * 2,
+                                mapId: 'squidgamemap',
+                                roundDurationSec: 300,
+                                randomItemsMode: false,
+                                allowedItems: ['bomb'],
+                              });
                             } else {
                               const restoreItems =
-                                isKnifeOnlyMode &&
-                                mpState.config.allowedItems.length === 1 &&
-                                mpState.config.allowedItems[0] === 'knife';
+                                isKnifeOnlyMode ||
+                                isKamikazeMode ||
+                                (mpState.config.allowedItems.length === 1 &&
+                                  (mpState.config.allowedItems[0] === 'knife' ||
+                                    mpState.config.allowedItems[0] === 'bomb'));
                               onUpdateRoomConfig({
                                 mode,
-                                maxPlayers: maxP,
+                                maxPlayers: getMaxPlayersForMode(mode),
                                 ...(restoreItems ? { allowedItems: [...ALL_ROOM_ITEMS] } : {}),
                               });
                             }
                           }}
                           className={`px-2 py-2 rounded-xl border-2 text-xs font-bold transition-colors ${
                             active
-                              ? 'bg-[#38bdf8] text-[#07162b] border-[#0a1326]'
+                              ? mode === 'kamikaze'
+                                ? 'bg-[#fb7185] text-[#280712] border-[#0a1326]'
+                                : 'bg-[#38bdf8] text-[#07162b] border-[#0a1326]'
                               : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
                           } disabled:opacity-70 disabled:cursor-not-allowed cursor-pointer`}
                         >
@@ -572,6 +616,39 @@ export function HomeScreen({
                       );
                     })}
                   </div>
+
+                  {isKamikazeMode && (
+                    <div className="pt-1.5 space-y-1">
+                      <div className="text-[11px] font-bold text-rose-200">
+                        Format d’équipe Kamikaze (1v1 à 5v5)
+                      </div>
+                      <div className="grid grid-cols-5 gap-1.5">
+                        {([1, 2, 3, 4, 5] as KamikazeTeamSize[]).map((size) => {
+                          const active = (mpState.config.kamikazeTeamSize ?? 5) === size;
+                          return (
+                            <button
+                              key={size}
+                              type="button"
+                              disabled={!isLobbyHost}
+                              onClick={() =>
+                                onUpdateRoomConfig({
+                                  kamikazeTeamSize: size,
+                                  maxPlayers: size * 2,
+                                })
+                              }
+                              className={`py-1.5 rounded-xl border-2 text-xs font-bold transition-colors ${
+                                active
+                                  ? 'bg-[#fb7185] text-[#280712] border-[#0a1326]'
+                                  : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
+                              } disabled:opacity-70 disabled:cursor-not-allowed cursor-pointer`}
+                            >
+                              {size}v{size}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Map + Duration + Max Pain */}
@@ -581,7 +658,7 @@ export function HomeScreen({
                       <MapPin className="w-3.5 h-3.5 text-[#34d399]" />
                       <span>Carte{isKnifeOnlyMode ? ' (verrouillée)' : ''}</span>
                     </div>
-                    <div className="grid grid-cols-2 gap-1.5">
+                    <div className="grid grid-cols-3 gap-1.5">
                       {MAP_OPTIONS.map((m) => {
                         const active = mpState.config.mapId === m.id;
                         return (
@@ -590,7 +667,7 @@ export function HomeScreen({
                             type="button"
                             disabled={!isLobbyHost || isKnifeOnlyMode}
                             onClick={() => onUpdateRoomConfig({ mapId: m.id })}
-                            className={`px-2.5 py-2 rounded-xl border-2 text-left text-xs font-bold transition-colors ${
+                            className={`px-2 py-2 rounded-xl border-2 text-left text-xs font-bold transition-colors ${
                               active
                                 ? 'bg-[#34d399] text-[#05241a] border-[#0a1326]'
                                 : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
@@ -666,7 +743,7 @@ export function HomeScreen({
                       <Swords className="w-3.5 h-3.5 text-[#a78bfa]" />
                       <span>Objets & armes autorisés</span>
                     </div>
-                    {isLobbyHost && !isKnifeOnlyMode && (
+                    {isLobbyHost && !isKnifeOnlyMode && !isKamikazeMode && (
                       <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
@@ -715,6 +792,10 @@ export function HomeScreen({
                   {isKnifeOnlyMode ? (
                     <div className="px-3 py-2.5 rounded-xl bg-[#271645] border border-[#a78bfa] text-xs font-semibold text-violet-100">
                       Mode 1v1 Couteau : carte Terrain Basketball et couteau uniquement pour les deux joueurs.
+                    </div>
+                  ) : isKamikazeMode ? (
+                    <div className="px-3 py-2.5 rounded-xl bg-[#3d1426] border border-[#fb7185] text-xs font-semibold text-rose-100 leading-relaxed">
+                      Mode Kamikaze (20 bombes spéciales) : 3 bombes aléatoires au départ + largage toutes les 7s qui s’accélère vers la fin des 5 min (+2, +3, +4 bombes) !
                     </div>
                   ) : mpState.config.randomItemsMode ? (
                     <div className="px-3 py-2.5 rounded-xl bg-[#1b163d] border border-[#7c3aed] text-xs font-semibold text-violet-100">
@@ -798,7 +879,7 @@ export function HomeScreen({
                 </div>
                 <h2 className="font-display font-bold text-2xl text-white mt-0.5">
                   {mpState.matchmaking.mode
-                    ? `File ${MODE_LABELS[mpState.matchmaking.mode]}`
+                    ? `File ${QUEUE_LABELS[mpState.matchmaking.mode]}`
                     : 'Recherche de joueurs'}
                 </h2>
               </div>
@@ -821,17 +902,20 @@ export function HomeScreen({
                 <div className="flex items-center justify-between text-xs font-bold">
                   <span className="text-slate-200">Recherche d’adversaires...</span>
                   <span className="font-mono text-[#ffd166] text-sm">
-                    {mpState.matchmaking.foundCount} / {mpState.matchmaking.requiredCount} joueurs
+                    {mpState.matchmaking.foundCount} /{' '}
+                    {mpState.matchmaking.requiredCount ||
+                      (mpState.matchmaking.mode ? getMaxPlayersForQueue(mpState.matchmaking.mode) : 2)}{' '}
+                    joueurs
                   </span>
                 </div>
-                <div className="grid grid-cols-6 gap-1.5">
+                <div className="flex items-center gap-1.5">
                   {Array.from({ length: Math.max(2, mpState.matchmaking.requiredCount) }).map(
                     (_, idx) => {
                       const filled = idx < mpState.matchmaking.foundCount;
                       return (
                         <div
                           key={idx}
-                          className={`h-3 rounded-md border ${
+                          className={`flex-1 h-3 rounded-md border ${
                             filled
                               ? 'bg-[#34d399] border-[#0a1326]'
                               : 'bg-[#17284b] border-[#294170]'
@@ -861,14 +945,14 @@ export function HomeScreen({
       {/* MODAL: ARENA MODE SELECTOR */}
       {!inWaitingLobby && !isMatchmakingModalOpen && activeModal === 'arena' && (
         <div className="fixed inset-0 z-40 bg-[#070e1d]/80 flex items-center justify-center p-4 pointer-events-auto">
-          <div className="w-full max-w-lg bg-[#142342] border-[4px] border-[#0a1326] rounded-3xl shadow-[0_12px_0_#070d1b] p-6 space-y-4 text-white">
+          <div className="w-full max-w-xl max-h-[92vh] overflow-y-auto bg-[#142342] border-[4px] border-[#0a1326] rounded-3xl shadow-[0_12px_0_#070d1b] p-5 sm:p-6 space-y-4 text-white">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h2 className="font-display font-bold text-2xl text-[#ffd166]">
                   Entrer dans l’arène
                 </h2>
                 <p className="text-xs text-slate-300 mt-0.5">
-                  Choisissez un format de matchmaking rapide ou lancez l’entraînement solo.
+                  Choisissez un format de matchmaking rapide, le mode Kamikaze (20 bombes) ou l’entraînement solo.
                 </p>
               </div>
               <button
@@ -881,58 +965,145 @@ export function HomeScreen({
               </button>
             </div>
 
-            <div className="space-y-2.5">
-              {(
-                [
-                  {
-                    mode: '1v1' as const,
-                    title: 'Matchmaking 1v1',
-                    desc: '2 joueurs · Duel direct dans l’arène',
-                    colors:
-                      'from-[#ffca3a] to-[#ff8c1a] text-[#111827] shadow-[0_6px_0_#9b4400]',
-                  },
-                  {
-                    mode: '2v2' as const,
-                    title: 'Matchmaking 2v2',
-                    desc: '4 joueurs · Équipe Bleue contre Équipe Rouge',
-                    colors:
-                      'from-[#38bdf8] to-[#0284c7] text-white shadow-[0_6px_0_#074f78]',
-                  },
-                  {
-                    mode: '3v3' as const,
-                    title: 'Matchmaking 3v3',
-                    desc: '6 joueurs · Bataille d’équipes 3 contre 3',
-                    colors:
-                      'from-[#fb7185] to-[#e11d48] text-white shadow-[0_6px_0_#881337]',
-                  },
-                  {
-                    mode: '1v1_knife' as const,
-                    title: 'Matchmaking 1v1 Couteau',
-                    desc: '2 joueurs · Terrain Basketball · Couteau uniquement',
-                    colors:
-                      'from-[#a78bfa] to-[#7c3aed] text-white shadow-[0_6px_0_#4c1d95]',
-                  },
-                ] as const
-              ).map((opt) => (
+            <div className="space-y-3">
+              {/* 1. Mode Classique (1 seul bouton, choix 2 / 4 / 6 joueurs au clic) */}
+              <div className="rounded-2xl bg-[#0e1930] border-[3px] border-[#0a1326] overflow-hidden shadow-[0_6px_0_#070d1b]">
                 <button
-                  key={opt.mode}
                   type="button"
-                  onClick={() => {
-                    closeModal();
-                    onStartMatchmaking(opt.mode);
-                  }}
-                  className={`w-full px-4 py-3.5 rounded-2xl bg-gradient-to-b ${opt.colors} border-[3px] border-[#0a1326] hover:-translate-y-0.5 active:translate-y-0.5 cursor-pointer transition-all text-left flex items-center justify-between gap-3`}
+                  onClick={() =>
+                    setArenaExpandedMode((prev) => (prev === 'classic' ? null : 'classic'))
+                  }
+                  className="w-full px-4 py-3.5 bg-gradient-to-b from-[#ffca3a] to-[#ff8c1a] hover:from-[#ffd65c] hover:to-[#ff9c33] text-[#111827] cursor-pointer transition-all text-left flex items-center justify-between gap-3"
                 >
                   <div>
-                    <div className="font-display font-bold text-lg leading-tight">{opt.title}</div>
-                    <div className="text-xs font-bold opacity-85 mt-0.5">{opt.desc}</div>
+                    <div className="font-display font-bold text-lg leading-tight">
+                      Mode Classique
+                    </div>
+                    <div className="text-xs font-bold opacity-85 mt-0.5">
+                      Toutes armes &amp; objets · Cliquez pour choisir 2, 4 ou 6 joueurs
+                    </div>
                   </div>
-                  <ArrowRight className="w-5 h-5 shrink-0" />
+                  <ArrowRight
+                    className={`w-5 h-5 shrink-0 transition-transform duration-150 ${
+                      arenaExpandedMode === 'classic' ? 'rotate-90' : ''
+                    }`}
+                  />
                 </button>
-              ))}
+
+                {arenaExpandedMode === 'classic' && (
+                  <div className="p-3 bg-[#0e1930] border-t-2 border-[#0a1326] space-y-2">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-[#ffd166]">
+                      Nombre de joueurs (Matchmaking Classique)
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      {(
+                        [
+                          { queue: '1v1' as const, players: '2 joueurs', format: '1v1 Duel' },
+                          { queue: '2v2' as const, players: '4 joueurs', format: '2v2 Équipes' },
+                          { queue: '3v3' as const, players: '6 joueurs', format: '3v3 Équipes' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.queue}
+                          type="button"
+                          onClick={() => {
+                            closeModal();
+                            onStartMatchmaking(opt.queue);
+                          }}
+                          className="px-3 py-2.5 rounded-xl bg-[#182c54] hover:bg-[#ffca3a] hover:text-[#111827] text-white border-2 border-[#2c4a82] hover:border-[#0a1326] cursor-pointer transition-colors text-center"
+                        >
+                          <div className="font-display font-bold text-sm">{opt.players}</div>
+                          <div className="text-[11px] font-semibold opacity-80">{opt.format}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* 2. Mode 1v1 Couteau */}
+              <button
+                type="button"
+                onClick={() => {
+                  closeModal();
+                  onStartMatchmaking('1v1_knife');
+                }}
+                className="w-full px-4 py-3.5 rounded-2xl bg-gradient-to-b from-[#a78bfa] to-[#7c3aed] hover:from-[#b8a1fc] hover:to-[#8b5cf6] text-white shadow-[0_6px_0_#4c1d95] border-[3px] border-[#0a1326] hover:-translate-y-0.5 active:translate-y-0.5 cursor-pointer transition-all text-left flex items-center justify-between gap-3"
+              >
+                <div>
+                  <div className="font-display font-bold text-lg leading-tight">
+                    Mode 1v1 Couteau
+                  </div>
+                  <div className="text-xs font-bold opacity-90 mt-0.5">
+                    2 joueurs · Terrain Basketball · Couteau uniquement
+                  </div>
+                </div>
+                <ArrowRight className="w-5 h-5 shrink-0" />
+              </button>
+
+              {/* 3. Mode Kamikaze (1 seul bouton, choix 2 à 10 joueurs au clic) */}
+              <div className="rounded-2xl bg-[#0e1930] border-[3px] border-[#0a1326] overflow-hidden shadow-[0_6px_0_#070d1b]">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setArenaExpandedMode((prev) => (prev === 'kamikaze' ? null : 'kamikaze'))
+                  }
+                  className="w-full px-4 py-3.5 bg-gradient-to-b from-[#fb7185] to-[#e11d48] hover:from-[#fda4af] hover:to-[#f43f5e] text-white cursor-pointer transition-all text-left flex items-center justify-between gap-3"
+                >
+                  <div>
+                    <div className="font-display font-bold text-lg leading-tight">
+                      Mode Kamikaze · 20 Bombes Spéciales
+                    </div>
+                    <div className="text-xs font-bold opacity-90 mt-0.5">
+                      Squid Game · 3 bombes au départ + largage 7s · Cliquez pour choisir (1v1 à 5v5)
+                    </div>
+                  </div>
+                  <ArrowRight
+                    className={`w-5 h-5 shrink-0 transition-transform duration-150 ${
+                      arenaExpandedMode === 'kamikaze' ? 'rotate-90' : ''
+                    }`}
+                  />
+                </button>
+
+                {arenaExpandedMode === 'kamikaze' && (
+                  <div className="p-3 bg-[#0e1930] border-t-2 border-[#0a1326] space-y-2">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-[#fb7185]">
+                      Nombre de joueurs (Matchmaking Kamikaze)
+                    </div>
+                    <div className="grid grid-cols-5 gap-1.5">
+                      {(
+                        [
+                          ['kamikaze_1v1', '2 j.', '1v1'],
+                          ['kamikaze_2v2', '4 j.', '2v2'],
+                          ['kamikaze_3v3', '6 j.', '3v3'],
+                          ['kamikaze_4v4', '8 j.', '4v4'],
+                          ['kamikaze_5v5', '10 j.', '5v5'],
+                        ] as const
+                      ).map(([queueMode, playersLabel, formatLabel]) => (
+                        <button
+                          key={queueMode}
+                          type="button"
+                          onClick={() => {
+                            closeModal();
+                            onStartMatchmaking(queueMode);
+                          }}
+                          className="py-2 rounded-xl bg-[#182c54] hover:bg-[#fb7185] hover:text-white text-slate-100 border-2 border-[#2c4a82] hover:border-[#0a1326] cursor-pointer transition-colors text-center"
+                        >
+                          <div className="font-display font-bold text-xs sm:text-sm">
+                            {playersLabel}
+                          </div>
+                          <div className="text-[10px] font-semibold opacity-80">
+                            {formatLabel}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
 
-            <div className="pt-2 border-t-2 border-[#233a66]">
+            <div className="pt-2 border-t-2 border-[#233a66] grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <button
                 type="button"
                 onClick={() => {
@@ -941,7 +1112,17 @@ export function HomeScreen({
                 }}
                 className="w-full py-3 rounded-2xl bg-[#34d399] hover:bg-[#5ee7b5] text-[#05241a] font-display font-bold text-sm border-[3px] border-[#0a1326] shadow-[0_5px_0_#065f46] cursor-pointer transition-all"
               >
-                Entraînement Solo (exploration libre)
+                Entraînement Solo (libre)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  closeModal();
+                  onStartSoloKamikaze();
+                }}
+                className="w-full py-3 rounded-2xl bg-[#ff4d6d] hover:bg-[#ff708a] text-white font-display font-bold text-sm border-[3px] border-[#0a1326] shadow-[0_5px_0_#8f1130] cursor-pointer transition-all"
+              >
+                Kamikaze Solo (Test 20 bombes)
               </button>
             </div>
           </div>
@@ -958,7 +1139,7 @@ export function HomeScreen({
                   Salon Multijoueur
                 </h2>
                 <p className="text-xs text-slate-300 mt-0.5">
-                  Créez un salon personnalisable (1v1, 2v2, 3v3, 1v1 Couteau ou chacun pour soi) ou rejoignez des amis.
+                  Créez un salon personnalisable (1v1, 2v2, 3v3, 1v1 Couteau, Kamikaze 1v1-5v5 ou chacun pour soi) ou rejoignez des amis.
                 </p>
               </div>
               <button

@@ -114,6 +114,16 @@ export const DEFAULT_CHARACTER_POSE: HeldPose = {
   scale: 1.08,
 };
 
+export const DEFAULT_SHEEP_RIDER_POSE: HeldPose = {
+  posX: 0,
+  posY: 0.42,
+  posZ: 0,
+  rotX: 0,
+  rotY: 0,
+  rotZ: 0,
+  scale: 1,
+};
+
 export interface RigBoneLayout {
   hipsPos: [number, number, number];
   spinePos: [number, number, number];
@@ -198,6 +208,8 @@ export interface PlayerRigInstance {
     outBodyEnd: THREE.Vector3,
   ) => { headRadius: number; bodyRadius: number };
   setPose: (pose: HeldPose) => void;
+  setSheepRiderPose: (pose: HeldPose) => void;
+  setSheepModelPose: (pose: HeldPose) => void;
   dispose: () => void;
 }
 
@@ -319,8 +331,22 @@ export async function loadCharacterPrototype(
     const raw = gltf.scene;
     raw.updateMatrixWorld(true);
 
+const traverseIterative = (root: THREE.Object3D, visit: (obj: THREE.Object3D) => void) => {
+      const stack: THREE.Object3D[] = [root];
+      const visited = new Set<THREE.Object3D>();
+      while (stack.length > 0) {
+        const node = stack.pop()!;
+        if (visited.has(node)) continue;
+        visited.add(node);
+        visit(node);
+        for (let i = node.children.length - 1; i >= 0; i--) {
+          stack.push(node.children[i]);
+        }
+      }
+    };
+
     // Update any embedded SkinnedMesh skeletons before sampling rest pose
-    raw.traverse((child) => {
+    traverseIterative(raw, (child) => {
       const sm = child as THREE.SkinnedMesh;
       if (sm.isSkinnedMesh && sm.skeleton) {
         sm.skeleton.update();
@@ -338,7 +364,7 @@ export async function loadCharacterPrototype(
     const jointWorldPositions = new Map<number, THREE.Vector3>();
     const _tmpPos = new THREE.Vector3();
 
-    raw.traverse((child) => {
+    traverseIterative(raw, (child) => {
       const mapped = mapNameToRigBone(child.name);
       if (mapped >= 0) {
         child.getWorldPosition(_tmpPos);
@@ -409,7 +435,7 @@ export async function loadCharacterPrototype(
     let anyLowerArmWeights = false;
     let anyShinWeights = false;
 
-    raw.traverse((child) => {
+    traverseIterative(raw, (child) => {
       if (!(child as THREE.Mesh).isMesh) return;
       const mesh = child as THREE.Mesh;
       const isSkinned = Boolean((mesh as THREE.SkinnedMesh).isSkinnedMesh);
@@ -907,17 +933,19 @@ export function createPlayerRigInstance(
   // Normalized character model already faces -Z (camera yaw=0 forward direction)
   const modelPivot = new THREE.Group();
   let currentPose: HeldPose = { ...DEFAULT_CHARACTER_POSE };
-  const applyModelPivotPose = () => {
-    modelPivot.position.set(currentPose.posX, currentPose.posY, currentPose.posZ);
+  let sheepRiderPose: HeldPose = { ...DEFAULT_SHEEP_RIDER_POSE };
+  let lastRidingSheep = false;
+  const applyModelPivotPose = (pose: HeldPose) => {
+    modelPivot.position.set(pose.posX, pose.posY, pose.posZ);
     modelPivot.rotation.set(
-      THREE.MathUtils.degToRad(currentPose.rotX),
-      THREE.MathUtils.degToRad(currentPose.rotY),
-      THREE.MathUtils.degToRad(currentPose.rotZ),
+      THREE.MathUtils.degToRad(pose.rotX),
+      THREE.MathUtils.degToRad(pose.rotY),
+      THREE.MathUtils.degToRad(pose.rotZ),
       'YXZ',
     );
-    modelPivot.scale.setScalar(currentPose.scale);
+    modelPivot.scale.setScalar(pose.scale);
   };
-  applyModelPivotPose();
+  applyModelPivotPose(currentPose);
   modelPivot.add(skinnedMesh);
   root.add(modelPivot);
 
@@ -1058,8 +1086,9 @@ export function createPlayerRigInstance(
       speedBlend *
       (1 - airBlend);
 
-    const mountYOffset = ridingSheep ? 0.42 : 0;
-    modelPivot.position.y = currentPose.posY + mountYOffset;
+    lastRidingSheep = ridingSheep;
+    const activePose = ridingSheep ? sheepRiderPose : currentPose;
+    applyModelPivotPose(activePose);
 
     // Hips height & crouch squat (articulated knees squat cleanly without burying shins)
     const crouchDropFrac = layout.hasShins ? 0.36 : 0.52;
@@ -1085,7 +1114,7 @@ export function createPlayerRigInstance(
     head.rotation.x = THREE.MathUtils.clamp(pitch * 0.68, -0.75, 0.75) - spine.rotation.x * 0.45;
     head.rotation.y = -hipTwist * 0.25;
     nameSprite.position.y =
-      (2.02 - crouchBlend * 0.60) * currentPose.scale + currentPose.posY + mountYOffset;
+      (2.02 - crouchBlend * 0.60) * activePose.scale + activePose.posY;
 
     // Legs (seated straddle on sheep, or walk/sprint/crouch stride)
     if (ridingSheep) {
@@ -1181,11 +1210,12 @@ export function createPlayerRigInstance(
     outBodyStart: THREE.Vector3,
     outBodyEnd: THREE.Vector3,
   ) => {
+    const activeScale = lastRidingSheep ? sheepRiderPose.scale : currentPose.scale;
     root.updateMatrixWorld(true);
     head.getWorldPosition(_headWorld);
     outHeadCenter.set(
       _headWorld.x,
-      _headWorld.y + layout.headHitOffset * currentPose.scale,
+      _headWorld.y + layout.headHitOffset * activeScale,
       _headWorld.z,
     );
 
@@ -1198,15 +1228,30 @@ export function createPlayerRigInstance(
     );
 
     return {
-      headRadius: layout.headHitRadius * currentPose.scale,
-      bodyRadius: layout.bodyHitRadius * currentPose.scale,
+      headRadius: layout.headHitRadius * activeScale,
+      bodyRadius: layout.bodyHitRadius * activeScale,
     };
   };
 
   const setPose = (pose: HeldPose) => {
     currentPose = { ...pose };
-    applyModelPivotPose();
-    nameSprite.position.y = (2.02 - crouchBlend * 0.60) * currentPose.scale + currentPose.posY;
+    if (!lastRidingSheep) {
+      applyModelPivotPose(currentPose);
+      nameSprite.position.y = (2.02 - crouchBlend * 0.60) * currentPose.scale + currentPose.posY;
+    }
+  };
+
+  const setSheepRiderPose = (pose: HeldPose) => {
+    sheepRiderPose = { ...pose };
+    if (lastRidingSheep) {
+      applyModelPivotPose(sheepRiderPose);
+      nameSprite.position.y =
+        (2.02 - crouchBlend * 0.60) * sheepRiderPose.scale + sheepRiderPose.posY;
+    }
+  };
+
+  const setSheepModelPose = (pose: HeldPose) => {
+    sheepRig?.setModelPose(pose);
   };
 
   const dispose = () => {
@@ -1241,6 +1286,8 @@ export function createPlayerRigInstance(
     updateAnimation,
     getHitVolumes,
     setPose,
+    setSheepRiderPose,
+    setSheepModelPose,
     dispose,
   };
 }

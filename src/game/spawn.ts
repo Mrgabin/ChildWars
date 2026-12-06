@@ -355,15 +355,21 @@ export function computeTableSpawnSpot(
     return hit.point.y + 0.06;
   };
 
-  // Team-based opposite ends (2v2 / 3v3)
+  // Team-based opposite ends (1v1 through 5v5)
   if (team === 'blue' || team === 'red') {
     const baseEnd = team === 'blue' ? twoPlayerSpots[0] : twoPlayerSpots[1];
-    const teamSpread = ((idx % 3) - 1) * 1.45;
+    const dirToCenter = team === 'blue' ? 1 : -1;
+    const memberOrder = Math.floor(idx / 2) % 5;
+    const lateralOffsets = [0, -1.45, 1.45, -2.85, 2.85];
+    const teamSpread = lateralOffsets[memberOrder] ?? 0;
+    const depthStep = memberOrder >= 3 ? dirToCenter * 1.35 : 0;
     const candidates: [number, number][] = [
+      [baseEnd.x + depthStep, baseEnd.z + teamSpread],
       [baseEnd.x, baseEnd.z + teamSpread],
-      [baseEnd.x, baseEnd.z - teamSpread],
+      [baseEnd.x + dirToCenter * 1.4, baseEnd.z - teamSpread],
       [baseEnd.x, baseEnd.z],
       [cx + (team === 'blue' ? -4.5 : 4.5), cz + teamSpread],
+      [cx + (team === 'blue' ? -3.0 : 3.0), cz - teamSpread],
     ];
     for (const [px, pz] of candidates) {
       const floorY = isClearFloorSpot(px, pz);
