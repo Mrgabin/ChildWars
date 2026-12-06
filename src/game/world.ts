@@ -1,9 +1,12 @@
 import * as THREE from 'three';
 import { MeshBVH, StaticGeometryGenerator } from 'three-mesh-bvh';
 import { loadCachedGltf } from './assetCache';
-import mapUrl from './map/DiningRoom.glb?url';
+import basketballMapUrl from './map/Basketball.glb?url';
+import diningRoomMapUrl from './map/DiningRoom.glb?url';
+import type { MapId } from './types';
 
 export interface LoadedMap {
+  mapId: MapId;
   model: THREE.Object3D;
   bvh: MeshBVH;
   colliderGeometry: THREE.BufferGeometry;
@@ -110,16 +113,17 @@ export async function loadGameMap(
   maxAnisotropy: number,
   isSoftwareGl: boolean,
   onProgress?: (loadedBytes: number, totalBytes: number, fromCache: boolean) => void,
+  mapId: MapId = 'diningroom',
 ): Promise<LoadedMap> {
-  const skyColor = new THREE.Color(0xc7d9e8);
+  const skyColor = new THREE.Color(mapId === 'basketball' ? 0x9bd2f5 : 0xc7d9e8);
   scene.background = skyColor;
-  scene.fog = new THREE.FogExp2(0xc7d9e8, 0.0032);
+  scene.fog = new THREE.FogExp2(skyColor.getHex(), mapId === 'basketball' ? 0.0022 : 0.0032);
 
-  const hemi = new THREE.HemisphereLight(0xd8e8f8, 0x6a645a, 1.15);
+  const hemi = new THREE.HemisphereLight(0xd8e8f8, 0x6a645a, mapId === 'basketball' ? 1.3 : 1.15);
   hemi.position.set(0, 60, 0);
   scene.add(hemi);
 
-  const sun = new THREE.DirectionalLight(0xfff3d8, 1.85);
+  const sun = new THREE.DirectionalLight(0xfff3d8, mapId === 'basketball' ? 2.0 : 1.85);
   sun.position.set(48, 68, 38);
   scene.add(sun);
   scene.add(sun.target);
@@ -128,7 +132,8 @@ export async function loadGameMap(
   fillLight.position.set(-40, 28, -42);
   scene.add(fillLight);
 
-  const { gltf, fromCache } = await loadCachedGltf(mapUrl, { onProgress });
+  const selectedMapUrl = mapId === 'basketball' ? basketballMapUrl : diningRoomMapUrl;
+  const { gltf, fromCache } = await loadCachedGltf(selectedMapUrl, { onProgress });
   const model = gltf.scene;
 
   const collisionRoots: THREE.Object3D[] = [];
@@ -160,6 +165,19 @@ export async function loadGameMap(
       }
     }
   });
+
+  if (mapId === 'basketball') {
+    model.updateMatrixWorld(true);
+    const rawBounds = new THREE.Box3().setFromObject(model);
+    const rawCenter = rawBounds.getCenter(new THREE.Vector3());
+    const scaleFactor = 2.15;
+    model.scale.setScalar(scaleFactor);
+    model.position.set(
+      -rawCenter.x * scaleFactor,
+      -rawBounds.min.y * scaleFactor - 0.5,
+      -rawCenter.z * scaleFactor,
+    );
+  }
 
   scene.add(model);
   model.updateMatrixWorld(true);
@@ -222,6 +240,7 @@ export async function loadGameMap(
   };
 
   return {
+    mapId,
     model,
     bvh,
     colliderGeometry,

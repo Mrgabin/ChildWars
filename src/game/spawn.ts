@@ -30,12 +30,12 @@ export function scanRoomSpawnPools(map: LoadedMap): RoomSpawnPools {
   const floorSpots: THREE.Vector3[] = [];
   const tableSpots: THREE.Vector3[] = [];
 
-  const minX = Math.max(map.bounds.min.x + 0.55, sp.x - 7.5);
-  const maxX = Math.min(map.bounds.max.x - 0.55, sp.x + 7.5);
-  const minZ = Math.max(map.bounds.min.z + 0.55, sp.z - 7.5);
-  const maxZ = Math.min(map.bounds.max.z - 0.55, sp.z + 7.5);
+  const minX = Math.max(map.bounds.min.x + 0.55, sp.x - 10.0);
+  const maxX = Math.min(map.bounds.max.x - 0.55, sp.x + 10.0);
+  const minZ = Math.max(map.bounds.min.z + 0.55, sp.z - 10.0);
+  const maxZ = Math.min(map.bounds.max.z - 0.55, sp.z + 10.0);
 
-  const step = 0.52;
+  const step = map.mapId === 'basketball' ? 0.65 : 0.52;
   const probeY = sp.y + 1.6;
   const cornerChecks = [
     [0.14, 0.14],
@@ -147,71 +147,70 @@ export interface TableSpawnSpot {
 }
 
 /**
- * Computes a floor-level multiplayer spawn position around the dining table
- * (never on top of the table):
- * - 2 players: exact calibrated opposite ends of the table facing each other
- * - 3+ players: evenly dispersed around the table perimeter facing the center
+ * Computes a floor-level multiplayer spawn position for the active map:
+ * - DiningRoom: opposite ends of the dining table (or perimeter for 3+ players)
+ * - Basketball: opposite sides of the court (blue vs red, or ring for FFA)
  */
 export function computeTableSpawnSpot(
   map: LoadedMap,
   slotIndex: number,
   totalPlayers: number,
+  team?: 'blue' | 'red' | null,
 ): TableSpawnSpot {
   const count = Math.max(1, totalPlayers);
   const idx = ((slotIndex % count) + count) % count;
 
-  const twoPlayerSpots = [
-    { x: 2.0, y: -3.0, z: -5.1 },
-    { x: -9.3, y: -3.0, z: -4.8 },
-  ] as const;
+  const isDining = map.mapId === 'diningroom';
+  const twoPlayerSpots = isDining
+    ? ([
+        { x: 2.0, y: -3.0, z: -5.1 },
+        { x: -9.3, y: -3.0, z: -4.8 },
+      ] as const)
+    : ([
+        {
+          x: Math.max(map.bounds.min.x + 2.2, map.spawnPoint.x - 6.5),
+          y: map.spawnPoint.y,
+          z: map.spawnPoint.z,
+        },
+        {
+          x: Math.min(map.bounds.max.x - 2.2, map.spawnPoint.x + 6.5),
+          y: map.spawnPoint.y,
+          z: map.spawnPoint.z,
+        },
+      ] as const);
+
+  const cx = isDining
+    ? (twoPlayerSpots[0].x + twoPlayerSpots[1].x) * 0.5
+    : (map.bounds.min.x + map.bounds.max.x) * 0.5;
+  const cz = isDining
+    ? (twoPlayerSpots[0].z + twoPlayerSpots[1].z) * 0.5
+    : (map.bounds.min.z + map.bounds.max.z) * 0.5;
+  const refFloorY = isDining ? -3.0 : map.spawnPoint.y;
 
   const snapFloorNear = (px: number, pz: number, targetY: number): number => {
-    _ray.set(new THREE.Vector3(px, targetY + 0.65, pz), _down);
+    _ray.set(new THREE.Vector3(px, targetY + 0.9, pz), _down);
     const hit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
-    if (hit && Math.abs(hit.point.y - targetY) <= 0.45) {
+    if (hit && Math.abs(hit.point.y - targetY) <= 0.7) {
       return hit.point.y + 0.04;
     }
     return targetY;
   };
 
-  if (count <= 2) {
-    const spot = twoPlayerSpots[idx % 2];
-    const other = twoPlayerSpots[(idx + 1) % 2];
-    const yaw = Math.atan2(-(other.x - spot.x), -(other.z - spot.z));
-    return {
-      x: spot.x,
-      y: snapFloorNear(spot.x, spot.z, spot.y),
-      z: spot.z,
-      yaw,
-    };
-  }
-
-  // 3+ players: perimeter around the dining table centered between the two calibrated ends
-  const cx = (twoPlayerSpots[0].x + twoPlayerSpots[1].x) * 0.5;
-  const cz = (twoPlayerSpots[0].z + twoPlayerSpots[1].z) * 0.5;
-  const refFloorY = -3.0;
-  const angle = (idx / count) * Math.PI * 2;
-
-  const baseRx = 5.65;
-  const baseRz = 3.25;
-  const radialScaleOffsets = [1.0, 1.08, 0.92, 1.15];
-  const angleOffsets = [0, 0.14, -0.14, 0.28, -0.28];
-
   const isClearFloorSpot = (px: number, pz: number): number | null => {
     if (
-      px < map.bounds.min.x + 0.55 ||
-      px > map.bounds.max.x - 0.55 ||
-      pz < map.bounds.min.z + 0.55 ||
-      pz > map.bounds.max.z - 0.55
+      px < map.bounds.min.x + 0.65 ||
+      px > map.bounds.max.x - 0.65 ||
+      pz < map.bounds.min.z + 0.65 ||
+      pz > map.bounds.max.z - 0.65
     ) {
       return null;
     }
 
-    const probeY = refFloorY + 1.35;
+    const probeY = refFloorY + 1.4;
     _ray.set(new THREE.Vector3(px, probeY, pz), _down);
     const hit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
     if (!hit) return null;
-    if (Math.abs(hit.point.y - refFloorY) > 0.65) return null;
+    if (Math.abs(hit.point.y - refFloorY) > 0.75) return null;
 
     _ray.set(new THREE.Vector3(px, hit.point.y + 0.15, pz), _up);
     const ceilHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
@@ -226,13 +225,59 @@ export function computeTableSpawnSpot(
     for (const [ox, oz] of checkOffsets) {
       _ray.set(new THREE.Vector3(px + ox, hit.point.y + 1.25, pz + oz), _down);
       const cHit = map.bvh.raycastFirst(_ray, THREE.DoubleSide);
-      if (!cHit || Math.abs(cHit.point.y - hit.point.y) > 0.35) {
+      if (!cHit || Math.abs(cHit.point.y - hit.point.y) > 0.38) {
         return null;
       }
     }
 
     return hit.point.y + 0.06;
   };
+
+  // Team-based opposite ends (2v2 / 3v3)
+  if (team === 'blue' || team === 'red') {
+    const baseEnd = team === 'blue' ? twoPlayerSpots[0] : twoPlayerSpots[1];
+    const teamSpread = ((idx % 3) - 1) * 1.45;
+    const candidates: [number, number][] = [
+      [baseEnd.x, baseEnd.z + teamSpread],
+      [baseEnd.x, baseEnd.z - teamSpread],
+      [baseEnd.x, baseEnd.z],
+      [cx + (team === 'blue' ? -4.5 : 4.5), cz + teamSpread],
+    ];
+    for (const [px, pz] of candidates) {
+      const floorY = isClearFloorSpot(px, pz);
+      if (floorY !== null) {
+        return {
+          x: px,
+          y: floorY,
+          z: pz,
+          yaw: Math.atan2(-(cx - px), -(cz - pz)),
+        };
+      }
+    }
+  }
+
+  if (count <= 2) {
+    const spot = twoPlayerSpots[idx % 2];
+    const other = twoPlayerSpots[(idx + 1) % 2];
+    const floorY = isClearFloorSpot(spot.x, spot.z) ?? snapFloorNear(spot.x, spot.z, spot.y);
+    const yaw = Math.atan2(-(other.x - spot.x), -(other.z - spot.z));
+    return {
+      x: spot.x,
+      y: floorY,
+      z: spot.z,
+      yaw,
+    };
+  }
+
+  const angle = (idx / count) * Math.PI * 2;
+  const baseRx = isDining
+    ? 5.65
+    : Math.min(7.2, Math.max(3.5, (map.bounds.max.x - map.bounds.min.x) * 0.3));
+  const baseRz = isDining
+    ? 3.25
+    : Math.min(5.2, Math.max(2.8, (map.bounds.max.z - map.bounds.min.z) * 0.28));
+  const radialScaleOffsets = [1.0, 1.08, 0.92, 0.78, 1.15];
+  const angleOffsets = [0, 0.16, -0.16, 0.32, -0.32];
 
   for (const dA of angleOffsets) {
     for (const rScale of radialScaleOffsets) {

@@ -1,10 +1,29 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type User } from 'firebase/auth';
 import { AnimatePresence, motion } from 'motion/react';
+import { BasketballBackdrop3D } from './components/BasketballBackdrop3D';
+import {
+  HomeScreen,
+  type CloudSyncStatus,
+} from './components/HomeScreen';
+import {
+  loadOrCreateUserProfile,
+  sanitizeAudioVolumes,
+  sanitizeKeyBindings,
+  sanitizePseudo,
+  sanitizeSkinId,
+  saveUserProfileUpdate,
+  subscribeToAuth,
+} from './firebase';
 import { DEFAULT_AUDIO_VOLUMES } from './game/audio';
 import { DEFAULT_BOMB_HELD_POSE } from './game/bomb';
 import { DEFAULT_DART_HELD_POSE } from './game/dart';
 import { GameEngine } from './game/engine';
-import { createDefaultMatchState } from './game/multiplayer';
+import {
+  createDefaultMatchmakingState,
+  createDefaultMatchState,
+  MultiplayerClient,
+} from './game/multiplayer';
 import {
   DEFAULT_AIM_POSE,
   DEFAULT_HELD_POSE,
@@ -22,6 +41,7 @@ import {
   normalizeSkinId,
 } from './game/playerModel';
 import {
+  createDefaultRoomConfig,
   DEFAULT_GAME_SETTINGS,
   DEFAULT_KEY_BINDINGS,
   type AudioVolumes,
@@ -31,11 +51,15 @@ import {
   type HudState,
   type KeyAction,
   type KeyBindings,
+  type MultiplayerRoomState,
+  type RoomConfig,
+  type TeamId,
   type WeaponKind,
 } from './game/types';
 
 const KEYBIND_STORAGE_KEY = 'childwars_keybinds_v1';
 const GAME_SETTINGS_STORAGE_KEY = 'childwars_settings_v1';
+const AUDIO_VOLUMES_STORAGE_KEY = 'childwars_audio_volumes_v1';
 const PLAYER_NAME_STORAGE_KEY = 'childwars_player_name_v1';
 const PLAYER_SKIN_STORAGE_KEY = 'childwars_player_skin_v1';
 
@@ -167,26 +191,36 @@ function loadSavedPlayerSkin(): string {
   }
 }
 
-function wrapDeg(deg: number): number {
-  let d = ((deg + 180) % 360 + 360) % 360 - 180;
-  if (d === -180 && deg > 0) d = 180;
-  return Math.round(d);
+function loadSavedAudioVolumes(): AudioVolumes {
+  try {
+    const raw = localStorage.getItem(AUDIO_VOLUMES_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_AUDIO_VOLUMES };
+    return sanitizeAudioVolumes(JSON.parse(raw) as Partial<AudioVolumes>);
+  } catch {
+    return { ...DEFAULT_AUDIO_VOLUMES };
+  }
 }
 
-function formatCountdown(totalSec: number): string {
-  const clamped = Math.max(0, Math.round(totalSec));
-  const mins = Math.floor(clamped / 60);
-  const secs = clamped % 60;
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+function createInitialMultiplayerState(): MultiplayerRoomState {
+  return {
+    connected: false,
+    connecting: false,
+    roomCode: null,
+    selfId: null,
+    hostId: null,
+    maxPlayers: 6,
+    lobbyStatus: 'waiting',
+    config: createDefaultRoomConfig('ffa'),
+    matchmaking: createDefaultMatchmakingState(),
+    players: [],
+    match: createDefaultMatchState(),
+    error: null,
+  };
 }
 
-export default function App() {
-  const mountRef = useRef<HTMLDivElement | null>(null);
-  const engineRef = useRef<GameEngine | null>(null);
-
-  const [phase, setPhase] = useState<GamePhase>('playing');
-  const [pauseTab, setPauseTab] = useState<'general' | 'keys' | 'multiplayer'>('general');
-  const [hudState, setHudState] = useState<HudState>({
+function createInitialHudState(roomConfig?: RoomConfig): HudState {
+  const cfg = roomConfig ?? createDefaultRoomConfig('ffa');
+  return {
     pointerLocked: false,
     loaded: false,
     loadingProgress: {
@@ -223,27 +257,57 @@ export default function App() {
     carFuseRemaining: 0,
     carSpeed: 0,
     playerPain: 0,
-    playerMaxPain: 200,
+    playerMaxPain: cfg.maxPain,
     damageFlash: 0,
     eliminated: false,
     x: 0,
     y: 0,
     z: 0,
     multiplayer: {
-      connected: false,
-      connecting: false,
-      roomCode: null,
-      selfId: null,
-      hostId: null,
-      maxPlayers: 5,
-      players: [],
-      match: createDefaultMatchState(),
-      error: null,
+      ...createInitialMultiplayerState(),
+      maxPlayers: cfg.maxPlayers,
+      config: cfg,
     },
     replayInfo: null,
     hitFeedback: null,
     killFeed: [],
-  });
+  };
+}
+
+function wrapDeg(deg: number): number {
+  let d = ((deg + 180) % 360 + 360) % 360 - 180;
+  if (d === -180 && deg > 0) d = 180;
+  return Math.round(d);
+}
+
+function formatCountdown(totalSec: number): string {
+  const clamped = Math.max(0, Math.round(totalSec));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export default function App() {
+  const mountRef = useRef<HTMLDivElement | null>(null);
+  const engineRef = useRef<GameEngine | null>(null);
+  const mpClientRef = useRef<MultiplayerClient | null>(null);
+
+  const [appScreen, setAppScreen] = useState<'home' | 'game'>('home');
+  const [phase, setPhase] = useState<GamePhase>('playing');
+  const [pauseTab, setPauseTab] = useState<'general' | 'keys' | 'multiplayer'>('general');
+  const [mpRoomState, setMpRoomState] = useState<MultiplayerRoomState>(() =>
+    createInitialMultiplayerState(),
+  );
+  const [activeRoomConfig, setActiveRoomConfig] = useState<RoomConfig>(() =>
+    createDefaultRoomConfig('ffa'),
+  );
+  const [hudState, setHudState] = useState<HudState>(() => createInitialHudState());
+
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<CloudSyncStatus>('guest');
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [fatalFirestoreError, setFatalFirestoreError] = useState<Error | null>(null);
 
   const [weaponPoses, setWeaponPoses] = useState<
     Record<WeaponKind, { held: HeldPose; aim: HeldPose }>
@@ -256,9 +320,7 @@ export default function App() {
     dart: { held: { ...DEFAULT_DART_HELD_POSE }, aim: { ...DEFAULT_DART_HELD_POSE } },
     minicar: { held: { ...DEFAULT_MINICAR_HELD_POSE }, aim: { ...DEFAULT_MINICAR_HELD_POSE } },
   }));
-  const [audioVolumes, setAudioVolumes] = useState<AudioVolumes>(() => ({
-    ...DEFAULT_AUDIO_VOLUMES,
-  }));
+  const [audioVolumes, setAudioVolumes] = useState<AudioVolumes>(() => loadSavedAudioVolumes());
   const [gameSettings, setGameSettings] = useState<GameSettings>(() => loadSavedGameSettings());
   const [keyBindings, setKeyBindings] = useState<KeyBindings>(() => loadSavedKeyBindings());
   const [rebindingAction, setRebindingAction] = useState<KeyAction | null>(null);
@@ -281,6 +343,8 @@ export default function App() {
   const [copiedSettings, setCopiedSettings] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState<'code' | 'link' | null>(null);
 
+  const audioVolumesRef = useRef(audioVolumes);
+  audioVolumesRef.current = audioVolumes;
   const gameSettingsRef = useRef(gameSettings);
   gameSettingsRef.current = gameSettings;
   const keyBindingsRef = useRef(keyBindings);
@@ -289,6 +353,14 @@ export default function App() {
   playerNameRef.current = playerName;
   const playerSkinRef = useRef(playerSkin);
   playerSkinRef.current = playerSkin;
+  const appScreenRef = useRef(appScreen);
+  appScreenRef.current = appScreen;
+  const activeRoomConfigRef = useRef(activeRoomConfig);
+  activeRoomConfigRef.current = activeRoomConfig;
+
+  const pendingSignupPseudoRef = useRef<string | undefined>(undefined);
+  const cloudLoadedForUidRef = useRef<string | null>(null);
+  const lastSavedSnapshotRef = useRef<string>('');
 
   const phaseRef = useRef<GamePhase>(phase);
   phaseRef.current = phase;
@@ -490,6 +562,11 @@ export default function App() {
     setAudioVolumes((prev) => {
       const next = { ...prev, [key]: value };
       engineRef.current?.setAudioVolumes(next);
+      try {
+        localStorage.setItem(AUDIO_VOLUMES_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage failures
+      }
       return next;
     });
   }, []);
@@ -498,6 +575,11 @@ export default function App() {
     const next = { ...DEFAULT_AUDIO_VOLUMES };
     setAudioVolumes(next);
     engineRef.current?.setAudioVolumes(next);
+    try {
+      localStorage.setItem(AUDIO_VOLUMES_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage failures
+    }
   }, []);
 
   const audioCode = useMemo(
@@ -586,7 +668,12 @@ export default function App() {
   const handlePlayerNameChange = useCallback((value: string) => {
     const trimmed = value.slice(0, 16);
     setPlayerName(trimmed);
-    engineRef.current?.setPlayerName(trimmed || 'Joueur');
+    const clean = trimmed || 'Joueur';
+    if (engineRef.current) {
+      engineRef.current.setPlayerName(clean);
+    } else {
+      mpClientRef.current?.setPlayerName(clean);
+    }
     try {
       localStorage.setItem(PLAYER_NAME_STORAGE_KEY, trimmed.trim() || 'Joueur');
     } catch {
@@ -597,7 +684,11 @@ export default function App() {
   const handlePlayerSkinChange = useCallback((skinId: string) => {
     const normalized = normalizeSkinId(skinId);
     setPlayerSkin(normalized);
-    engineRef.current?.setPlayerSkin(normalized);
+    if (engineRef.current) {
+      engineRef.current.setPlayerSkin(normalized);
+    } else {
+      mpClientRef.current?.setPlayerSkin(normalized);
+    }
     try {
       localStorage.setItem(PLAYER_SKIN_STORAGE_KEY, normalized);
     } catch {
@@ -634,10 +725,328 @@ export default function App() {
     engineRef.current?.setPhase('playing');
   }, []);
 
+  const bindHomeMpCallbacks = useCallback((client: MultiplayerClient) => {
+    client.setCallbacks({
+      onStateChange: (state) => {
+        setMpRoomState(state);
+        if (appScreenRef.current === 'home' && state.roomCode && state.lobbyStatus === 'in_game') {
+          activeRoomConfigRef.current = state.config;
+          setActiveRoomConfig(state.config);
+          setHudState(createInitialHudState(state.config));
+          setPhase('playing');
+          setAppScreen('game');
+        }
+      },
+      onRemoteState: () => {},
+      onRosterSync: (players, selfId) => {
+        setMpRoomState((prev) => ({ ...prev, players, selfId }));
+      },
+      onRemoteRemoved: () => {},
+      onRemoteAction: () => {},
+      onCarEvent: () => {},
+      onPlayerHit: () => {},
+      onPlayerRespawned: () => {},
+      onMatchmakingStatus: (matchmaking) => {
+        setMpRoomState((prev) => ({ ...prev, matchmaking }));
+      },
+      onMatchmakingMatched: (_code, config) => {
+        activeRoomConfigRef.current = config;
+        setActiveRoomConfig(config);
+        setHudState(createInitialHudState(config));
+        setPhase('playing');
+        setAppScreen('game');
+      },
+      onRoomConfigUpdated: (config, players) => {
+        activeRoomConfigRef.current = config;
+        setActiveRoomConfig(config);
+        setMpRoomState((prev) => ({
+          ...prev,
+          config,
+          maxPlayers: config.maxPlayers,
+          players,
+        }));
+      },
+      onRoomStarted: (config, players, match) => {
+        activeRoomConfigRef.current = config;
+        setActiveRoomConfig(config);
+        setMpRoomState((prev) => ({
+          ...prev,
+          lobbyStatus: 'in_game',
+          config,
+          maxPlayers: config.maxPlayers,
+          players,
+          match,
+        }));
+        setHudState(createInitialHudState(config));
+        setPhase('playing');
+        setAppScreen('game');
+      },
+      onRoundStart: (players, selfId, match) => {
+        setMpRoomState((prev) => ({ ...prev, players, selfId, match }));
+      },
+      onRoundEnded: (_summary, players, match) => {
+        setMpRoomState((prev) => ({ ...prev, players, match }));
+      },
+      onRoundScoreboard: (match, players) => {
+        setMpRoomState((prev) => ({ ...prev, players, match }));
+      },
+      onMatchTimer: (remainingSec) => {
+        setMpRoomState((prev) => ({
+          ...prev,
+          match: { ...prev.match, remainingSec },
+        }));
+      },
+    });
+  }, []);
+
   useEffect(() => {
+    const client = new MultiplayerClient({
+      onStateChange: () => {},
+      onRemoteState: () => {},
+      onRosterSync: () => {},
+      onRemoteRemoved: () => {},
+      onRemoteAction: () => {},
+      onCarEvent: () => {},
+      onPlayerHit: () => {},
+      onPlayerRespawned: () => {},
+      onRoundStart: () => {},
+      onRoundEnded: () => {},
+      onRoundScoreboard: () => {},
+      onMatchTimer: () => {},
+    });
+    mpClientRef.current = client;
+    bindHomeMpCallbacks(client);
+    return () => {
+      client.dispose();
+      mpClientRef.current = null;
+    };
+  }, [bindHomeMpCallbacks]);
+
+  const handleStartSoloOrGuest = useCallback(() => {
+    setRebindingAction(null);
+    setPauseTab('general');
+    mpClientRef.current?.leaveMatchmaking();
+    mpClientRef.current?.leaveRoom();
+    const soloCfg = createDefaultRoomConfig('ffa');
+    activeRoomConfigRef.current = soloCfg;
+    setActiveRoomConfig(soloCfg);
+    setHudState(createInitialHudState(soloCfg));
+    setPhase('playing');
+    setAppScreen('game');
+  }, []);
+
+  const handleStartMatchmaking = useCallback((mode: '1v1' | '2v2' | '3v3') => {
+    setRebindingAction(null);
+    mpClientRef.current?.joinMatchmaking(
+      mode,
+      playerNameRef.current || 'Joueur',
+      playerSkinRef.current,
+    );
+  }, []);
+
+  const handleCancelMatchmaking = useCallback(() => {
+    mpClientRef.current?.leaveMatchmaking();
+  }, []);
+
+  const handleCreateWaitingRoom = useCallback(() => {
+    setRebindingAction(null);
+    mpClientRef.current?.createRoom(
+      playerNameRef.current || 'Joueur',
+      playerSkinRef.current,
+    );
+  }, []);
+
+  const handleJoinRoom = useCallback((code: string) => {
+    setRebindingAction(null);
+    mpClientRef.current?.joinRoom(
+      code,
+      playerNameRef.current || 'Joueur',
+      playerSkinRef.current,
+    );
+  }, []);
+
+  const handleUpdateRoomConfig = useCallback((config: Partial<RoomConfig>) => {
+    mpClientRef.current?.updateRoomConfig(config);
+  }, []);
+
+  const handleSwitchTeam = useCallback((team: TeamId) => {
+    mpClientRef.current?.switchTeam(team);
+  }, []);
+
+  const handleStartLobbyMatch = useCallback(() => {
+    setRebindingAction(null);
+    setPauseTab('general');
+    mpClientRef.current?.startLobbyMatch();
+  }, []);
+
+  const handleLeaveLobby = useCallback(() => {
+    mpClientRef.current?.leaveRoom();
+  }, []);
+
+  const returnToHome = useCallback(() => {
+    setRebindingAction(null);
+    setPauseTab('general');
+    if (mpClientRef.current) {
+      bindHomeMpCallbacks(mpClientRef.current);
+      mpClientRef.current.leaveMatchmaking();
+      mpClientRef.current.leaveRoom();
+    } else {
+      engineRef.current?.leaveMultiplayerRoom();
+    }
+    const defCfg = createDefaultRoomConfig('ffa');
+    activeRoomConfigRef.current = defCfg;
+    setActiveRoomConfig(defCfg);
+    setPhase('playing');
+    setAppScreen('home');
+    setHudState(createInitialHudState(defCfg));
+  }, [bindHomeMpCallbacks]);
+
+  const handlePrepareSignupPseudo = useCallback((pseudo: string) => {
+    pendingSignupPseudoRef.current = sanitizePseudo(pseudo, 'Joueur');
+  }, []);
+
+  const forceCloudSave = useCallback(async () => {
+    if (!firebaseUser) return;
+    const payload = {
+      pseudo: sanitizePseudo(playerNameRef.current, 'Joueur'),
+      skin: sanitizeSkinId(playerSkinRef.current),
+      audioVolumes: sanitizeAudioVolumes(audioVolumesRef.current),
+      keyBindings: sanitizeKeyBindings(keyBindingsRef.current),
+    };
+    setSyncStatus('saving');
+    setSyncError(null);
+    try {
+      await saveUserProfileUpdate(firebaseUser.uid, payload);
+      lastSavedSnapshotRef.current = JSON.stringify(payload);
+      setSyncStatus('synced');
+    } catch (err) {
+      const errObj = err instanceof Error ? err : new Error(String(err));
+      setSyncStatus('error');
+      setSyncError(errObj.message);
+      setFatalFirestoreError(errObj);
+      throw errObj;
+    }
+  }, [firebaseUser]);
+
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = subscribeToAuth((user) => {
+      if (!active) return;
+      setAuthReady(true);
+
+      if (!user) {
+        setFirebaseUser(null);
+        cloudLoadedForUidRef.current = null;
+        lastSavedSnapshotRef.current = '';
+        setSyncStatus('guest');
+        setSyncError(null);
+        return;
+      }
+
+      setFirebaseUser(user);
+      setSyncStatus('loading');
+      setSyncError(null);
+
+      const localSeed = {
+        pseudo: playerNameRef.current,
+        skin: playerSkinRef.current,
+        audioVolumes: audioVolumesRef.current,
+        keyBindings: keyBindingsRef.current,
+      };
+      const preferredPseudo = pendingSignupPseudoRef.current;
+      pendingSignupPseudoRef.current = undefined;
+
+      void loadOrCreateUserProfile(user, localSeed, preferredPseudo)
+        .then(({ profile }) => {
+          if (!active) return;
+
+          setPlayerName(profile.pseudo);
+          setPlayerSkin(profile.skin);
+          setAudioVolumes(profile.audioVolumes);
+          setKeyBindings(profile.keyBindings);
+
+          engineRef.current?.setPlayerName(profile.pseudo);
+          engineRef.current?.setPlayerSkin(profile.skin);
+          engineRef.current?.setAudioVolumes(profile.audioVolumes);
+          engineRef.current?.setKeyBindings(profile.keyBindings);
+
+          try {
+            localStorage.setItem(PLAYER_NAME_STORAGE_KEY, profile.pseudo);
+            localStorage.setItem(PLAYER_SKIN_STORAGE_KEY, profile.skin);
+            localStorage.setItem(
+              AUDIO_VOLUMES_STORAGE_KEY,
+              JSON.stringify(profile.audioVolumes),
+            );
+            localStorage.setItem(KEYBIND_STORAGE_KEY, JSON.stringify(profile.keyBindings));
+          } catch {
+            // Ignore localStorage quota failures
+          }
+
+          lastSavedSnapshotRef.current = JSON.stringify({
+            pseudo: profile.pseudo,
+            skin: profile.skin,
+            audioVolumes: profile.audioVolumes,
+            keyBindings: profile.keyBindings,
+          });
+          cloudLoadedForUidRef.current = user.uid;
+          setSyncStatus('synced');
+        })
+        .catch((err) => {
+          if (!active) return;
+          const errObj = err instanceof Error ? err : new Error(String(err));
+          setSyncStatus('error');
+          setSyncError(errObj.message);
+          setFatalFirestoreError(errObj);
+        });
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!firebaseUser || cloudLoadedForUidRef.current !== firebaseUser.uid) {
+      return;
+    }
+
+    const payload = {
+      pseudo: sanitizePseudo(playerName, 'Joueur'),
+      skin: sanitizeSkinId(playerSkin),
+      audioVolumes: sanitizeAudioVolumes(audioVolumes),
+      keyBindings: sanitizeKeyBindings(keyBindings),
+    };
+    const serialized = JSON.stringify(payload);
+    if (serialized === lastSavedSnapshotRef.current) {
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      setSyncStatus('saving');
+      setSyncError(null);
+      void saveUserProfileUpdate(firebaseUser.uid, payload)
+        .then(() => {
+          lastSavedSnapshotRef.current = serialized;
+          setSyncStatus('synced');
+        })
+        .catch((err) => {
+          const errObj = err instanceof Error ? err : new Error(String(err));
+          setSyncStatus('error');
+          setSyncError(errObj.message);
+          setFatalFirestoreError(errObj);
+        });
+    }, 1200);
+
+    return () => window.clearTimeout(timer);
+  }, [firebaseUser, playerName, playerSkin, audioVolumes, keyBindings]);
+
+  useEffect(() => {
+    if (appScreen !== 'game') return;
     const container = mountRef.current;
     if (!container) return;
 
+    const mpClient = mpClientRef.current;
     const engine = new GameEngine(container, {
       onStateChange: (next) => setHudState(next),
       onRequestPause: () => {
@@ -646,28 +1055,25 @@ export default function App() {
           engine.setPhase('paused');
         }
       },
+      existingMultiplayer: mpClient ?? undefined,
+      roomConfig: activeRoomConfigRef.current,
     });
 
+    engine.setAudioVolumes(audioVolumesRef.current);
     engine.setGameSettings(gameSettingsRef.current);
     engine.setKeyBindings(keyBindingsRef.current);
-    engine.setPlayerName(playerNameRef.current);
+    engine.setPlayerName(playerNameRef.current || 'Joueur');
     engine.setPlayerSkin(playerSkinRef.current);
-
-    try {
-      const inviteCode = new URLSearchParams(window.location.search).get('room');
-      if (inviteCode && inviteCode.trim().length > 0) {
-        engine.joinMultiplayerRoom(inviteCode, playerNameRef.current, playerSkinRef.current);
-      }
-    } catch {
-      // Ignore URL parse error
-    }
 
     engineRef.current = engine;
     return () => {
       engine.dispose();
       engineRef.current = null;
+      if (mpClient) {
+        bindHomeMpCallbacks(mpClient);
+      }
     };
-  }, []);
+  }, [appScreen, bindHomeMpCallbacks]);
 
   useEffect(() => {
     if (!rebindingAction) return;
@@ -737,6 +1143,68 @@ export default function App() {
     });
   }, [hudState.multiplayer.players]);
 
+  if (fatalFirestoreError) {
+    throw fatalFirestoreError;
+  }
+
+  if (appScreen === 'home') {
+    return (
+      <div
+        className="relative w-screen h-screen overflow-hidden bg-[#0e1318] text-slate-100"
+        onContextMenu={(e) => e.preventDefault()}
+      >
+        <BasketballBackdrop3D />
+        <HomeScreen
+          user={firebaseUser}
+          authReady={authReady}
+          syncStatus={syncStatus}
+          syncError={syncError}
+          playerName={playerName}
+          playerSkin={playerSkin}
+          audioVolumes={audioVolumes}
+          gameSettings={gameSettings}
+          keyBindings={keyBindings}
+          keyActionItems={KEY_ACTION_ITEMS}
+          rebindingAction={rebindingAction}
+          roomCodeInput={roomCodeInput}
+          mpState={mpRoomState}
+          onRoomCodeInputChange={setRoomCodeInput}
+          onPlayerNameChange={handlePlayerNameChange}
+          onPlayerSkinChange={handlePlayerSkinChange}
+          onUpdateAudioVolume={updateAudioVolume}
+          onResetAudioVolumes={resetAudioVolumes}
+          onUpdateGameSetting={updateGameSetting}
+          onResetGameSettings={resetGameSettings}
+          onStartRebind={setRebindingAction}
+          onResetKeyBindings={resetKeyBindings}
+          onPrepareSignupPseudo={handlePrepareSignupPseudo}
+          onForceCloudSave={forceCloudSave}
+          onStartSolo={handleStartSoloOrGuest}
+          onStartGuest={handleStartSoloOrGuest}
+          onStartMatchmaking={handleStartMatchmaking}
+          onCancelMatchmaking={handleCancelMatchmaking}
+          onCreateWaitingRoom={handleCreateWaitingRoom}
+          onJoinRoom={handleJoinRoom}
+          onUpdateRoomConfig={handleUpdateRoomConfig}
+          onSwitchTeam={handleSwitchTeam}
+          onStartLobbyMatch={handleStartLobbyMatch}
+          onLeaveLobby={handleLeaveLobby}
+        />
+      </div>
+    );
+  }
+
+  const activeMapTitle =
+    activeRoomConfig.mapId === 'basketball' ? 'Terrain Basketball' : 'DiningRoom';
+  const isTeamHudMode =
+    hudState.multiplayer.config.mode === '2v2' || hudState.multiplayer.config.mode === '3v3';
+  const blueTeamScore = sortedMatchPlayers
+    .filter((p) => p.team === 'blue')
+    .reduce((max, p) => Math.max(max, p.score), 0);
+  const redTeamScore = sortedMatchPlayers
+    .filter((p) => p.team === 'red')
+    .reduce((max, p) => Math.max(max, p.score), 0);
+
   return (
     <div
       className="relative w-screen h-screen overflow-hidden bg-[#0e1318] text-slate-100"
@@ -758,7 +1226,7 @@ export default function App() {
               <div className="flex items-start justify-between gap-4">
                 <div>
                   <h1 className="text-lg sm:text-xl font-bold tracking-tight text-slate-100">
-                    DiningRoom
+                    {activeMapTitle}
                   </h1>
                   <p className="text-xs text-slate-400 mt-0.5">
                     Chargement des ressources en temps réel
@@ -891,30 +1359,47 @@ export default function App() {
                   En attente d’un autre joueur pour lancer le chrono...
                 </div>
               ) : (
-                <div className="flex flex-wrap items-center justify-center gap-1.5">
-                  {sortedMatchPlayers.map((p) => {
-                    const isSelf = p.id === hudState.multiplayer.selfId;
-                    const skinOpt = getSkinOption(p.skin);
-                    return (
-                      <div
-                        key={p.id}
-                        className={`px-2.5 py-0.5 rounded border text-[11px] font-mono flex items-center gap-1.5 ${
-                          isSelf
-                            ? 'bg-emerald-950/80 border-emerald-500/60 text-emerald-100'
-                            : 'bg-slate-950/80 border-slate-700/70 text-slate-200'
-                        }`}
-                      >
-                        <span
-                          className="w-2 h-2 rounded-full shrink-0"
-                          style={{ backgroundColor: skinOpt.accentHex }}
-                        />
-                        <span className="font-sans font-semibold max-w-20 truncate">{p.name}</span>
-                        <span className="font-black text-amber-300 tabular-nums">
-                          {p.score}/{mpMatch.targetScore}
-                        </span>
-                      </div>
-                    );
-                  })}
+                <div className="flex flex-col items-center gap-1">
+                  {isTeamHudMode && (
+                    <div className="px-3 py-0.5 rounded bg-slate-950/85 border border-slate-700 text-[11px] font-mono flex items-center gap-2.5">
+                      <span className="text-sky-300 font-bold">
+                        Bleu {blueTeamScore}/{mpMatch.targetScore}
+                      </span>
+                      <span className="text-slate-500">vs</span>
+                      <span className="text-rose-300 font-bold">
+                        Rouge {redTeamScore}/{mpMatch.targetScore}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center justify-center gap-1.5">
+                    {sortedMatchPlayers.map((p) => {
+                      const isSelf = p.id === hudState.multiplayer.selfId;
+                      const skinOpt = getSkinOption(p.skin);
+                      const teamStyle =
+                        isTeamHudMode && p.team === 'blue'
+                          ? 'bg-sky-950/80 border-sky-400/70 text-sky-100'
+                          : isTeamHudMode && p.team === 'red'
+                            ? 'bg-rose-950/80 border-rose-400/70 text-rose-100'
+                            : isSelf
+                              ? 'bg-emerald-950/80 border-emerald-500/60 text-emerald-100'
+                              : 'bg-slate-950/80 border-slate-700/70 text-slate-200';
+                      return (
+                        <div
+                          key={p.id}
+                          className={`px-2.5 py-0.5 rounded border text-[11px] font-mono flex items-center gap-1.5 ${teamStyle}`}
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: skinOpt.accentHex }}
+                          />
+                          <span className="font-sans font-semibold max-w-20 truncate">{p.name}</span>
+                          <span className="font-black text-amber-300 tabular-nums">
+                            {p.score}/{mpMatch.targetScore}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </div>
@@ -1535,12 +2020,16 @@ export default function App() {
                           ? 'ÉGALITÉ !'
                           : mpMatch.lastRoundSummary?.reason === 'timeout'
                             ? 'Coup de sifflet — Temps écoulé !'
-                            : mpMatch.lastRoundSummary?.killerName
-                              ? mpMatch.lastRoundSummary.killerId ===
-                                mpMatch.lastRoundSummary.victimId
-                                ? `${mpMatch.lastRoundSummary.victimName} s’est fait exploser !`
-                                : `${mpMatch.lastRoundSummary.killerName} remporte la manche !`
-                              : 'Fin de manche'}
+                            : mpMatch.lastRoundSummary?.winnerTeam
+                              ? mpMatch.lastRoundSummary.winnerTeam === 'blue'
+                                ? 'L’Équipe Bleue remporte la manche !'
+                                : 'L’Équipe Rouge remporte la manche !'
+                              : mpMatch.lastRoundSummary?.killerName
+                                ? mpMatch.lastRoundSummary.killerId ===
+                                  mpMatch.lastRoundSummary.victimId
+                                  ? `${mpMatch.lastRoundSummary.victimName} s’est fait exploser !`
+                                  : `${mpMatch.lastRoundSummary.killerName} remporte la manche !`
+                                : 'Fin de manche'}
                     </motion.h2>
 
                     <motion.p
@@ -1555,7 +2044,7 @@ export default function App() {
                         </span>
                       ) : mpMatch.lastRoundSummary?.reason === 'timeout' ? (
                         <span>
-                          Les 5 minutes sont écoulées sans élimination — aucun point attribué.
+                          Le temps de la manche est écoulé — aucun point attribué.
                         </span>
                       ) : mpMatch.lastRoundSummary?.killerName &&
                         mpMatch.lastRoundSummary?.victimName ? (
@@ -1632,6 +2121,17 @@ export default function App() {
                                 <span className="font-bold text-sm text-white truncate">
                                   {p.name}
                                 </span>
+                                {isTeamHudMode && p.team && (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${
+                                      p.team === 'blue'
+                                        ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
+                                        : 'bg-rose-500/20 border-rose-400/60 text-rose-200'
+                                    }`}
+                                  >
+                                    {p.team === 'blue' ? 'Bleu' : 'Rouge'}
+                                  </span>
+                                )}
                                 {isSelf && (
                                   <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-[10px] font-semibold text-emerald-300">
                                     Vous
@@ -1948,7 +2448,7 @@ export default function App() {
         >
           <div className="w-full max-w-3xl max-h-[calc(100vh-2rem)] overflow-y-auto rounded-lg bg-slate-900/95 border border-slate-700/80 p-4 space-y-3.5">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-slate-800 pb-3">
-              <h2 className="text-lg font-bold text-slate-100">Pause — DiningRoom</h2>
+              <h2 className="text-lg font-bold text-slate-100">Pause — {activeMapTitle}</h2>
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
@@ -2402,12 +2902,12 @@ export default function App() {
                     >
                       {hudState.multiplayer.connecting
                         ? 'Connexion...'
-                        : 'Créer un salon (max 5)'}
+                        : 'Créer un salon'}
                     </button>
                   )}
                 </div>
 
-                {/* 2-skin selector */}
+                {/* Skin selector */}
                 <div className="space-y-1.5 border-b border-slate-800 pb-3">
                   <div className="flex items-center justify-between">
                     <span className="text-[11px] uppercase tracking-wider font-semibold text-emerald-300">
@@ -2417,8 +2917,8 @@ export default function App() {
                       Visible par les autres joueurs
                     </span>
                   </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    {AVAILABLE_SKINS.slice(0, 2).map((skinOpt, idx) => {
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {AVAILABLE_SKINS.map((skinOpt, idx) => {
                       const active = playerSkin === skinOpt.id;
                       return (
                         <button
@@ -2637,7 +3137,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex gap-2.5">
+            <div className="flex flex-col sm:flex-row gap-2.5">
               <button
                 type="button"
                 onClick={resumeGame}
@@ -2651,6 +3151,13 @@ export default function App() {
                 className="flex-1 py-2.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-medium text-sm cursor-pointer transition-colors"
               >
                 Réinitialiser position
+              </button>
+              <button
+                type="button"
+                onClick={returnToHome}
+                className="flex-1 py-2.5 rounded bg-rose-950/90 hover:bg-rose-900 border border-rose-600/70 text-rose-100 font-semibold text-sm cursor-pointer transition-colors"
+              >
+                Retour à l’accueil
               </button>
             </div>
           </div>

@@ -33,11 +33,17 @@ const KNOWN_SKIN_META: Record<
     subtitle: 'Personnage Mii',
     accentHex: '#38bdf8',
   },
+  'jax_-_fortnite_skin': {
+    order: 2,
+    label: 'Jax',
+    subtitle: 'Personnage Fortnite',
+    accentHex: '#f59e0b',
+  },
 };
 
 function buildAvailableSkins(): SkinOption[] {
   const entries = Object.entries(characterGlob);
-  const palette = ['#22c55e', '#38bdf8', '#a855f7', '#f97316'];
+  const palette = ['#22c55e', '#38bdf8', '#f59e0b', '#a855f7', '#f97316'];
 
   const mapped = entries.map(([path, url], idx) => {
     const baseName =
@@ -50,6 +56,8 @@ function buildAvailableSkins(): SkinOption[] {
       known?.label ??
       baseName
         .replace(/[_-]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
         .replace(/\b\w/g, (c) => c.toUpperCase());
     return {
       order: known?.order ?? 100 + idx,
@@ -113,6 +121,13 @@ export interface RigBoneLayout {
   rightLegPos: [number, number, number];
   leftArmPos: [number, number, number];
   rightArmPos: [number, number, number];
+  leftShinPos: [number, number, number];
+  rightShinPos: [number, number, number];
+  leftForearmPos: [number, number, number];
+  rightForearmPos: [number, number, number];
+  armRestFixZ: number;
+  hasForearms: boolean;
+  hasShins: boolean;
   headHitOffset: number;
   headHitRadius: number;
   bodyHitRadius: number;
@@ -126,6 +141,13 @@ const DEFAULT_BONE_LAYOUT: RigBoneLayout = {
   rightLegPos: [0.10, -0.01, 0],
   leftArmPos: [-0.26, 0.21, 0],
   rightArmPos: [0.26, 0.21, 0],
+  leftShinPos: [0, -0.32, 0],
+  rightShinPos: [0, -0.32, 0],
+  leftForearmPos: [0, -0.26, 0],
+  rightForearmPos: [0, -0.26, 0],
+  armRestFixZ: 0,
+  hasForearms: false,
+  hasShins: false,
   headHitOffset: 0.14,
   headHitRadius: 0.23,
   bodyHitRadius: 0.30,
@@ -151,8 +173,12 @@ export interface PlayerRigInstance {
   rightLeg: THREE.Bone;
   leftArm: THREE.Bone;
   rightArm: THREE.Bone;
+  leftShin: THREE.Bone;
+  rightShin: THREE.Bone;
+  leftForearm: THREE.Bone;
+  rightForearm: THREE.Bone;
   nameSprite: THREE.Sprite;
-  updateNameTag: (name: string, pain: number, maxPain: number) => void;
+  updateNameTag: (name: string, pain: number, maxPain: number, team?: 'blue' | 'red' | null) => void;
   updateAnimation: (
     dt: number,
     horizSpeed: number,
@@ -174,22 +200,70 @@ export interface PlayerRigInstance {
 }
 
 const STAND_HEIGHT = 1.72;
+const RIG_BONE_COUNT = 11;
 
 function smoothstep(edge0: number, edge1: number, x: number): number {
   const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(1e-5, edge1 - edge0)));
   return t * t * (3 - 2 * t);
 }
 
-// Map a GLB bone or node name to one of our 7 canonical rig bones:
-// 0: hips, 1: spine, 2: head, 3: leftLeg, 4: rightLeg, 5: leftArm, 6: rightArm
+// Map a GLB bone or node name to one of our 11 canonical rig bones:
+// 0: hips, 1: spine, 2: head,
+// 3: leftLeg (thigh), 4: rightLeg (thigh),
+// 5: leftArm (upperarm), 6: rightArm (upperarm),
+// 7: leftShin (calf/foot), 8: rightShin (calf/foot),
+// 9: leftForearm (lowerarm/hand), 10: rightForearm (lowerarm/hand)
 function mapNameToRigBone(name: string): number {
-  if (/head|hat|faceline|hair|mask|nose|forehead/i.test(name)) return 2;
-  if (/left\s*leg|leg.*_l(?:_|\b)|ankle.*_l(?:_|\b)/i.test(name)) return 3;
-  if (/right\s*leg|leg.*_r(?:_|\b)|ankle.*_r(?:_|\b)/i.test(name)) return 4;
-  if (/left\s*arm|arm.*_l(?:_|\b)|wrist.*_l(?:_|\b)/i.test(name)) return 5;
-  if (/right\s*arm|arm.*_r(?:_|\b)|wrist.*_r(?:_|\b)/i.test(name)) return 6;
-  if (/spine_2|acce_spine_2|body/i.test(name)) return 1;
-  if (/waist|skirt|spine_1|skl_root/i.test(name)) return 0;
+  if (
+    /^(?:head|hat|faceline|hair|mask|nose|forehead|neck|faceattach|fx_visor|fx_eye|earpiece|teeth)/i.test(
+      name,
+    ) ||
+    /(?:^|_)(?:head|hat|faceline|hair|mask|nose|forehead|neck)(?:_|\d|\b)/i.test(name)
+  ) {
+    return 2;
+  }
+  if (/(?:calf|foot|ball|ankle).*_l(?:_|\b)|leg_2_l/i.test(name)) return 7;
+  if (/(?:calf|foot|ball|ankle).*_r(?:_|\b)|leg_2_r/i.test(name)) return 8;
+  if (
+    /left\s*leg|thigh.*_l(?:_|\b)|leg_1_l/i.test(name) ||
+    (!/deform/i.test(name) && /leg.*_l(?:_|\b)/i.test(name))
+  ) {
+    return 3;
+  }
+  if (
+    /right\s*leg|thigh.*_r(?:_|\b)|leg_1_r/i.test(name) ||
+    (!/deform/i.test(name) && /leg.*_r(?:_|\b)/i.test(name))
+  ) {
+    return 4;
+  }
+  if (
+    /lowerarm.*_l(?:_|\b)|hand.*_l(?:_|\b)|weapon_l|wrist.*_l(?:_|\b)|arm_2_l|(?:thumb|index|middle|ring|pinky).*_l(?:_|\b)/i.test(
+      name,
+    )
+  ) {
+    return 9;
+  }
+  if (
+    /lowerarm.*_r(?:_|\b)|hand.*_r(?:_|\b)|weapon_r|wrist.*_r(?:_|\b)|arm_2_r|(?:thumb|index|middle|ring|pinky).*_r(?:_|\b)/i.test(
+      name,
+    )
+  ) {
+    return 10;
+  }
+  if (
+    /left\s*arm|upperarm_(?:twist_\d+_)?l(?:_|\b)|arm_1_l/i.test(name) ||
+    (!/deform/i.test(name) && /arm.*_l(?:_|\b)/i.test(name))
+  ) {
+    return 5;
+  }
+  if (
+    /right\s*arm|upperarm_(?:twist_\d+_)?r(?:_|\b)|arm_1_r/i.test(name) ||
+    (!/deform/i.test(name) && /arm.*_r(?:_|\b)/i.test(name))
+  ) {
+    return 6;
+  }
+  if (/clavicle|spine_0[2-5]|spine_2|acce_spine_2|body|cape|backpack/i.test(name)) return 1;
+  if (/pelvis|waist|skirt|spine_1|spine_01|skl_root|root_04|_rootjoint/i.test(name)) return 0;
   return -1;
 }
 
@@ -206,9 +280,12 @@ function inferRigBoneFromAncestors(obj: THREE.Object3D): number {
 function normalizeMaterial(srcMat: THREE.Material, maxAnisotropy: number): THREE.Material {
   const cloned = srcMat.clone();
   const std = cloned as THREE.MeshStandardMaterial;
-  if (std.map) {
-    std.map.anisotropy = Math.min(4, maxAnisotropy);
-    std.map.needsUpdate = true;
+  const aniso = Math.min(4, maxAnisotropy);
+  for (const tex of [std.map, std.normalMap, std.roughnessMap, std.aoMap]) {
+    if (tex) {
+      tex.anisotropy = aniso;
+      tex.needsUpdate = true;
+    }
   }
   std.side = THREE.DoubleSide;
   if (std.roughness === undefined || std.roughness === null) {
@@ -248,7 +325,7 @@ export async function loadCharacterPrototype(
       }
     });
 
-    // Detect if model faces +Z (e.g. Mii models with Nose at +Z and Left Arm at +X)
+    // Detect if model faces +Z (e.g. Mii / Unreal-Fortnite models with Nose at +Z and Left side at +X)
     let leftWorldXSum = 0;
     let leftWorldXCount = 0;
     let rightWorldXSum = 0;
@@ -263,15 +340,25 @@ export async function loadCharacterPrototype(
       const mapped = mapNameToRigBone(child.name);
       if (mapped >= 0) {
         child.getWorldPosition(_tmpPos);
-        if (mapped === 5 || mapped === 3) {
+        if (mapped === 5 || mapped === 3 || mapped === 7 || mapped === 9) {
           leftWorldXSum += _tmpPos.x;
           leftWorldXCount++;
-        } else if (mapped === 6 || mapped === 4) {
+        } else if (mapped === 6 || mapped === 4 || mapped === 8 || mapped === 10) {
           rightWorldXSum += _tmpPos.x;
           rightWorldXCount++;
         }
-        if (/waist_36|spine_2_20|head_19|leg_1_l|leg_1_r|arm_1_l|arm_1_r/i.test(child.name)) {
+        if (
+          /^(?:waist_36|spine_2_20|head_19|leg_1_l|leg_1_r|leg_2_l|leg_2_r|arm_1_l|arm_1_r|arm_2_l|arm_2_r|pelvis(?:_\d+)?|spine_02(?:_\d+)?|neck_01(?:_\d+)?|thigh_[lr](?:_\d+)?|calf_[lr](?:_\d+)?|upperarm_[lr](?:_\d+)?|lowerarm_[lr](?:_\d+)?)$/i.test(
+            child.name,
+          )
+        ) {
           jointWorldPositions.set(mapped, _tmpPos.clone());
+        } else if (mapped === 2 && !jointWorldPositions.has(2) && /^head(?:_\d+)?$/i.test(child.name)) {
+          jointWorldPositions.set(2, _tmpPos.clone());
+        }
+        if (/nose/i.test(child.name) && !(child as THREE.Mesh).isMesh) {
+          noseWorldZSum += _tmpPos.z;
+          noseWorldZCount++;
         }
       }
       if ((child as THREE.Mesh).isMesh) {
@@ -292,14 +379,15 @@ export async function loadCharacterPrototype(
     const avgRightX = rightWorldXCount > 0 ? rightWorldXSum / rightWorldXCount : 0;
     const avgNoseZ = noseWorldZCount > 0 ? noseWorldZSum / noseWorldZCount : 0;
     const facesPlusZ =
-      avgLeftX > 0.04 || avgRightX < -0.04 || avgNoseZ > 0.08;
+      avgLeftX > 0.04 || avgRightX < -0.04 || avgNoseZ > 0.04;
 
     interface CollectedPart {
       geo: THREE.BufferGeometry;
       material: THREE.Material;
       isOverlay: boolean;
       hasExplicitJointWeights: boolean;
-      vertexWeights: Float32Array; // 7 floats per vertex
+      hasExplicitHipsWeights: boolean;
+      vertexWeights: Float32Array; // RIG_BONE_COUNT floats per vertex
     }
 
     const parts: CollectedPart[] = [];
@@ -316,6 +404,8 @@ export async function loadCharacterPrototype(
     const _v = new THREE.Vector3();
     const _n = new THREE.Vector3();
     const _normalMat = new THREE.Matrix3();
+    let anyLowerArmWeights = false;
+    let anyShinWeights = false;
 
     raw.traverse((child) => {
       if (!(child as THREE.Mesh).isMesh) return;
@@ -336,9 +426,10 @@ export async function loadCharacterPrototype(
       const posAttr = cloned.attributes.position;
       const vertCount = posAttr.count;
 
-      // Capture 7-bone weights per vertex BEFORE converting to non-indexed
-      const rawWeights7 = new Float32Array(vertCount * 7);
+      // Capture 11-bone weights per vertex BEFORE converting to non-indexed
+      const rawWeights = new Float32Array(vertCount * RIG_BONE_COUNT);
       let hasExplicitJointWeights = false;
+      let hasExplicitHipsWeights = false;
 
       if (
         isSkinned &&
@@ -349,17 +440,20 @@ export async function loadCharacterPrototype(
         hasExplicitJointWeights = true;
         const si = cloned.attributes.skinIndex;
         const sw = cloned.attributes.skinWeight;
-        const glbBoneToRig = skinnedMesh.skeleton.bones.map((b) => mapNameToRigBone(b.name));
+        const glbBoneToRig = skinnedMesh.skeleton.bones.map((b) => inferRigBoneFromAncestors(b));
 
         for (let i = 0; i < vertCount; i++) {
-          const base = i * 7;
+          const base = i * RIG_BONE_COUNT;
           for (let k = 0; k < 4; k++) {
             const w = sw.getComponent(i, k);
             if (w <= 1e-5) continue;
             const jIdx = si.getComponent(i, k);
             const rigBone = glbBoneToRig[jIdx] ?? -1;
             if (rigBone >= 0) {
-              rawWeights7[base + rigBone] += w;
+              rawWeights[base + rigBone] += w;
+              if (rigBone === 0) hasExplicitHipsWeights = true;
+              if (rigBone === 7 || rigBone === 8) anyShinWeights = true;
+              if (rigBone === 9 || rigBone === 10) anyLowerArmWeights = true;
             }
           }
         }
@@ -367,8 +461,11 @@ export async function loadCharacterPrototype(
         const assignedBone = inferRigBoneFromAncestors(mesh);
         if (assignedBone >= 0) {
           hasExplicitJointWeights = true;
+          if (assignedBone === 0) hasExplicitHipsWeights = true;
+          if (assignedBone === 7 || assignedBone === 8) anyShinWeights = true;
+          if (assignedBone === 9 || assignedBone === 10) anyLowerArmWeights = true;
           for (let i = 0; i < vertCount; i++) {
-            rawWeights7[i * 7 + assignedBone] = 1;
+            rawWeights[i * RIG_BONE_COUNT + assignedBone] = 1;
           }
         }
       }
@@ -407,22 +504,28 @@ export async function loadCharacterPrototype(
         cloned.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(vertCount * 2), 2));
       }
 
-      // Temporarily store the 7 weights across two vec4 attributes so .toNonIndexed() expands them cleanly
+      // Temporarily store the 11 weights across three vec4 attributes so .toNonIndexed() expands them cleanly
       const w03 = new Float32Array(vertCount * 4);
-      const w46 = new Float32Array(vertCount * 4);
+      const w47 = new Float32Array(vertCount * 4);
+      const w8a = new Float32Array(vertCount * 4);
       for (let i = 0; i < vertCount; i++) {
-        const b = i * 7;
-        w03[i * 4] = rawWeights7[b];
-        w03[i * 4 + 1] = rawWeights7[b + 1];
-        w03[i * 4 + 2] = rawWeights7[b + 2];
-        w03[i * 4 + 3] = rawWeights7[b + 3];
-        w46[i * 4] = rawWeights7[b + 4];
-        w46[i * 4 + 1] = rawWeights7[b + 5];
-        w46[i * 4 + 2] = rawWeights7[b + 6];
-        w46[i * 4 + 3] = 0;
+        const b = i * RIG_BONE_COUNT;
+        w03[i * 4] = rawWeights[b];
+        w03[i * 4 + 1] = rawWeights[b + 1];
+        w03[i * 4 + 2] = rawWeights[b + 2];
+        w03[i * 4 + 3] = rawWeights[b + 3];
+        w47[i * 4] = rawWeights[b + 4];
+        w47[i * 4 + 1] = rawWeights[b + 5];
+        w47[i * 4 + 2] = rawWeights[b + 6];
+        w47[i * 4 + 3] = rawWeights[b + 7];
+        w8a[i * 4] = rawWeights[b + 8];
+        w8a[i * 4 + 1] = rawWeights[b + 9];
+        w8a[i * 4 + 2] = rawWeights[b + 10];
+        w8a[i * 4 + 3] = 0;
       }
       cloned.setAttribute('_w03', new THREE.BufferAttribute(w03, 4));
-      cloned.setAttribute('_w46', new THREE.BufferAttribute(w46, 4));
+      cloned.setAttribute('_w47', new THREE.BufferAttribute(w47, 4));
+      cloned.setAttribute('_w8a', new THREE.BufferAttribute(w8a, 4));
 
       // Strip extraneous attributes that may differ between meshes
       for (const key of Object.keys(cloned.attributes)) {
@@ -431,7 +534,8 @@ export async function loadCharacterPrototype(
           key !== 'normal' &&
           key !== 'uv' &&
           key !== '_w03' &&
-          key !== '_w46'
+          key !== '_w47' &&
+          key !== '_w8a'
         ) {
           cloned.deleteAttribute(key);
         }
@@ -442,26 +546,33 @@ export async function loadCharacterPrototype(
 
       const niCount = nonIndexed.attributes.position.count;
       const niW03 = nonIndexed.attributes._w03;
-      const niW46 = nonIndexed.attributes._w46;
-      const expandedWeights = new Float32Array(niCount * 7);
+      const niW47 = nonIndexed.attributes._w47;
+      const niW8a = nonIndexed.attributes._w8a;
+      const expandedWeights = new Float32Array(niCount * RIG_BONE_COUNT);
       for (let i = 0; i < niCount; i++) {
-        const b = i * 7;
+        const b = i * RIG_BONE_COUNT;
         expandedWeights[b] = niW03.getX(i);
         expandedWeights[b + 1] = niW03.getY(i);
         expandedWeights[b + 2] = niW03.getZ(i);
         expandedWeights[b + 3] = niW03.getW(i);
-        expandedWeights[b + 4] = niW46.getX(i);
-        expandedWeights[b + 5] = niW46.getY(i);
-        expandedWeights[b + 6] = niW46.getZ(i);
+        expandedWeights[b + 4] = niW47.getX(i);
+        expandedWeights[b + 5] = niW47.getY(i);
+        expandedWeights[b + 6] = niW47.getZ(i);
+        expandedWeights[b + 7] = niW47.getW(i);
+        expandedWeights[b + 8] = niW8a.getX(i);
+        expandedWeights[b + 9] = niW8a.getY(i);
+        expandedWeights[b + 10] = niW8a.getZ(i);
       }
       nonIndexed.deleteAttribute('_w03');
-      nonIndexed.deleteAttribute('_w46');
+      nonIndexed.deleteAttribute('_w47');
+      nonIndexed.deleteAttribute('_w8a');
 
       parts.push({
         geo: nonIndexed,
         material: clonedMat,
         isOverlay,
         hasExplicitJointWeights,
+        hasExplicitHipsWeights,
         vertexWeights: expandedWeights,
       });
     });
@@ -541,17 +652,17 @@ export async function loadCharacterPrototype(
       const count = p.geo.attributes.position.count;
       for (let localI = 0; localI < count; localI++) {
         const i = cursor + localI;
-        const w = [0, 0, 0, 0, 0, 0, 0];
+        const w = new Array<number>(RIG_BONE_COUNT).fill(0);
 
         if (p.hasExplicitJointWeights) {
-          const base = localI * 7;
+          const base = localI * RIG_BONE_COUNT;
           let explicitSum = 0;
-          for (let b = 0; b < 7; b++) {
+          for (let b = 0; b < RIG_BONE_COUNT; b++) {
             w[b] = p.vertexWeights[base + b];
             explicitSum += w[b];
           }
-          // If vertex was assigned wholly to torso/body (bone 1) in a blocky model, blend hips near waist
-          if (w[1] > 0.99 && explicitSum < 1.01) {
+          // If vertex was assigned wholly to torso/body (bone 1) in a blocky model without hips weights, blend hips near waist
+          if (!p.hasExplicitHipsWeights && w[1] > 0.99 && explicitSum < 1.01) {
             const y = pos.getY(i);
             const spineT = smoothstep(0.64, 0.88, y);
             w[1] = spineT;
@@ -620,7 +731,7 @@ export async function loadCharacterPrototype(
     merged.setAttribute('skinWeight', new THREE.Float32BufferAttribute(skinWeights, 4));
     merged.computeBoundingBox();
 
-    // Derive exact rig bone layout from GLB joints if available (e.g. Mii proportions vs Minecraft)
+    // Derive exact rig bone layout from GLB joints if available (Mii, Fortnite/Unreal, etc.)
     let layout: RigBoneLayout = { ...DEFAULT_BONE_LAYOUT };
     if (
       jointWorldPositions.has(0) &&
@@ -629,10 +740,9 @@ export async function loadCharacterPrototype(
       jointWorldPositions.has(5) &&
       jointWorldPositions.has(6)
     ) {
-      const transformJoint = (boneIdx: number): THREE.Vector3 => {
-        const p = jointWorldPositions.get(boneIdx)!.clone().applyMatrix4(normMatrix);
-        return p;
-      };
+      const transformJoint = (boneIdx: number): THREE.Vector3 =>
+        jointWorldPositions.get(boneIdx)!.clone().applyMatrix4(normMatrix);
+
       const hipsW = transformJoint(0);
       const spineW = transformJoint(1);
       const headW = transformJoint(2);
@@ -645,6 +755,34 @@ export async function loadCharacterPrototype(
         ? transformJoint(4)
         : new THREE.Vector3(0.08, hipsW.y - 0.08, 0);
 
+      const lShinW = jointWorldPositions.has(7)
+        ? transformJoint(7)
+        : new THREE.Vector3(lLegW.x, lLegW.y * 0.52, lLegW.z);
+      const rShinW = jointWorldPositions.has(8)
+        ? transformJoint(8)
+        : new THREE.Vector3(rLegW.x, rLegW.y * 0.52, rLegW.z);
+      const lForearmW = jointWorldPositions.has(9)
+        ? transformJoint(9)
+        : new THREE.Vector3(lArmW.x, lArmW.y - 0.25, lArmW.z);
+      const rForearmW = jointWorldPositions.has(10)
+        ? transformJoint(10)
+        : new THREE.Vector3(rArmW.x, rArmW.y - 0.25, rArmW.z);
+
+      // Compute A-pose outward angle of upper arm so we can bring arms cleanly down to athletic sides
+      let armRestFixZ = 0;
+      if (jointWorldPositions.has(9) || jointWorldPositions.has(10)) {
+        const dxL = lForearmW.x - lArmW.x;
+        const dyL = lForearmW.y - lArmW.y;
+        const outRadL = Math.atan2(-dxL, -dyL);
+        const dxR = rForearmW.x - rArmW.x;
+        const dyR = rForearmW.y - rArmW.y;
+        const outRadR = Math.atan2(dxR, -dyR);
+        const avgOutRad = (Math.max(0, outRadL) + Math.max(0, outRadR)) * 0.5;
+        if (avgOutRad > 0.22) {
+          armRestFixZ = Math.min(0.95, Math.max(0, avgOutRad - 0.16));
+        }
+      }
+
       const headTop = STAND_HEIGHT;
       const headRadius = THREE.MathUtils.clamp((headTop - headW.y) * 0.44, 0.22, 0.34);
 
@@ -656,6 +794,13 @@ export async function loadCharacterPrototype(
         rightLegPos: [rLegW.x - hipsW.x, rLegW.y - hipsW.y, rLegW.z - hipsW.z],
         leftArmPos: [lArmW.x - spineW.x, lArmW.y - spineW.y, lArmW.z - spineW.z],
         rightArmPos: [rArmW.x - spineW.x, rArmW.y - spineW.y, rArmW.z - spineW.z],
+        leftShinPos: [lShinW.x - lLegW.x, lShinW.y - lLegW.y, lShinW.z - lLegW.z],
+        rightShinPos: [rShinW.x - rLegW.x, rShinW.y - rLegW.y, rShinW.z - rLegW.z],
+        leftForearmPos: [lForearmW.x - lArmW.x, lForearmW.y - lArmW.y, lForearmW.z - lArmW.z],
+        rightForearmPos: [rForearmW.x - rArmW.x, rForearmW.y - rArmW.y, rForearmW.z - rArmW.z],
+        armRestFixZ,
+        hasForearms: anyLowerArmWeights && jointWorldPositions.has(9) && jointWorldPositions.has(10),
+        hasShins: anyShinWeights && jointWorldPositions.has(7) && jointWorldPositions.has(8),
         headHitOffset: Math.max(0.14, (headTop - headW.y) * 0.48),
         headHitRadius: headRadius,
         bodyHitRadius: 0.28,
@@ -714,7 +859,35 @@ export function createPlayerRigInstance(
   rightArm.position.set(...layout.rightArmPos);
   spine.add(rightArm);
 
-  const bones = [hips, spine, head, leftLeg, rightLeg, leftArm, rightArm];
+  const leftShin = new THREE.Bone();
+  leftShin.position.set(...layout.leftShinPos);
+  leftLeg.add(leftShin);
+
+  const rightShin = new THREE.Bone();
+  rightShin.position.set(...layout.rightShinPos);
+  rightLeg.add(rightShin);
+
+  const leftForearm = new THREE.Bone();
+  leftForearm.position.set(...layout.leftForearmPos);
+  leftArm.add(leftForearm);
+
+  const rightForearm = new THREE.Bone();
+  rightForearm.position.set(...layout.rightForearmPos);
+  rightArm.add(rightForearm);
+
+  const bones = [
+    hips,
+    spine,
+    head,
+    leftLeg,
+    rightLeg,
+    leftArm,
+    rightArm,
+    leftShin,
+    rightShin,
+    leftForearm,
+    rightForearm,
+  ];
   const skeleton = new THREE.Skeleton(bones);
 
   const mat = Array.isArray(proto.material)
@@ -765,30 +938,45 @@ export function createPlayerRigInstance(
   root.add(nameSprite);
 
   let lastTagKey = '';
-  const updateNameTag = (name: string, pain: number, maxPain: number) => {
-    const key = `${name}|${pain}|${maxPain}`;
+  const updateNameTag = (
+    name: string,
+    pain: number,
+    maxPain: number,
+    team?: 'blue' | 'red' | null,
+  ) => {
+    const key = `${name}|${pain}|${maxPain}|${team ?? ''}`;
     if (key === lastTagKey) return;
     lastTagKey = key;
 
     tagCtx.clearRect(0, 0, tagCanvas.width, tagCanvas.height);
 
     // Rounded badge backdrop
-    tagCtx.fillStyle = 'rgba(10, 15, 25, 0.78)';
+    tagCtx.fillStyle =
+      team === 'blue'
+        ? 'rgba(12, 34, 72, 0.86)'
+        : team === 'red'
+          ? 'rgba(72, 16, 28, 0.86)'
+          : 'rgba(10, 15, 25, 0.78)';
     tagCtx.beginPath();
     tagCtx.roundRect(14, 6, 228, 54, 12);
     tagCtx.fill();
-    tagCtx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
-    tagCtx.lineWidth = 2;
+    tagCtx.strokeStyle =
+      team === 'blue'
+        ? '#38bdf8'
+        : team === 'red'
+          ? '#fb7185'
+          : 'rgba(148, 163, 184, 0.45)';
+    tagCtx.lineWidth = team ? 3.5 : 2;
     tagCtx.stroke();
 
     // Name text
-    tagCtx.fillStyle = '#f8fafc';
+    tagCtx.fillStyle = team === 'blue' ? '#bae6fd' : team === 'red' ? '#fecdd3' : '#f8fafc';
     tagCtx.font = 'bold 24px system-ui, -apple-system, sans-serif';
     tagCtx.textAlign = 'center';
     tagCtx.textBaseline = 'middle';
     tagCtx.fillText(name.slice(0, 16), 128, 25);
 
-    // Mini pain bar (0..200)
+    // Mini pain bar (0..maxPain)
     const barW = 180;
     const barX = 38;
     const barY = 44;
@@ -807,6 +995,7 @@ export function createPlayerRigInstance(
   let airBlend = 0;
   let speedBlend = 0;
   const baseHipsY = layout.hipsPos[1];
+  const restFixZ = layout.armRestFixZ;
 
   const updateAnimation = (
     dt: number,
@@ -837,44 +1026,109 @@ export function createPlayerRigInstance(
       gaitPhase += dt * 1.8;
     }
 
-    const swingAmp = (sprinting ? 0.85 : crouching ? 0.45 : 0.62) * speedBlend * (1 - airBlend * 0.75);
+    const swingAmp =
+      (sprinting ? 0.85 : crouching ? 0.45 : 0.62) * speedBlend * (1 - airBlend * 0.75);
     const stride = Math.sin(gaitPhase);
-    const bob = Math.abs(Math.sin(gaitPhase)) * (sprinting ? 0.065 : 0.035) * speedBlend * (1 - airBlend);
+    const bob =
+      Math.abs(Math.sin(gaitPhase)) *
+      (sprinting ? 0.065 : 0.035) *
+      speedBlend *
+      (1 - airBlend);
 
-    // Hips height & crouch squat
-    hips.position.y = baseHipsY - crouchBlend * (baseHipsY * 0.52) + bob + airBlend * 0.06;
-    hips.rotation.y = Math.cos(gaitPhase) * 0.07 * speedBlend;
+    // Hips height & crouch squat (articulated knees squat cleanly without burying shins)
+    const crouchDropFrac = layout.hasShins ? 0.36 : 0.52;
+    hips.position.y =
+      baseHipsY - crouchBlend * (baseHipsY * crouchDropFrac) + bob + airBlend * 0.06;
+    const hipTwist = Math.cos(gaitPhase) * (sprinting ? 0.11 : 0.07) * speedBlend * (1 - airBlend);
+    hips.rotation.y = hipTwist;
 
-    // Spine lean (model faces -Z, so negative X rotation leans forward)
-    const idleBreath = Math.sin(performance.now() * 0.0028) * 0.025;
+    // Spine lean (model faces -Z, so negative X rotation leans forward) + subtle counter-twist
+    const idleTime = performance.now() * 0.0026;
+    const idleBreath = Math.sin(idleTime) * 0.024;
     spine.rotation.x =
-      -(crouchBlend * 0.34 + (sprinting && speedBlend > 0.4 ? 0.18 : 0) + idleBreath);
+      -(crouchBlend * 0.32 + (sprinting && speedBlend > 0.4 ? 0.20 : 0) + idleBreath);
+    spine.rotation.y = -hipTwist * 0.62;
 
     // Head tracks player's vertical look pitch cleanly (+pitch looks up toward +Y/-Z)
     head.rotation.x = THREE.MathUtils.clamp(pitch * 0.68, -0.75, 0.75) - spine.rotation.x * 0.45;
+    head.rotation.y = -hipTwist * 0.25;
     nameSprite.position.y = (2.02 - crouchBlend * 0.60) * currentPose.scale + currentPose.posY;
 
-    // Legs (walk / sprint / crouch bend / airborne tuck)
-    const crouchKneeTilt = crouchBlend * 0.58;
-    leftLeg.rotation.x = stride * swingAmp + crouchKneeTilt + airBlend * 0.38;
-    rightLeg.rotation.x = -stride * swingAmp + crouchKneeTilt - airBlend * 0.28;
+    // Legs (thighs + articulated knees when present)
+    if (layout.hasShins) {
+      const crouchThighTilt = crouchBlend * 0.64;
+      leftLeg.rotation.x = stride * swingAmp + crouchThighTilt + airBlend * 0.42;
+      rightLeg.rotation.x = -stride * swingAmp + crouchThighTilt - airBlend * 0.22;
 
-    // Arms (opposite swing + raised aiming/weapon hold pose forward toward -Z)
+      const leftSwingKnee = -Math.max(0, Math.sin(gaitPhase + 0.65)) * (sprinting ? 0.98 : 0.60) * speedBlend;
+      const rightSwingKnee = -Math.max(0, -Math.sin(gaitPhase + 0.65)) * (sprinting ? 0.98 : 0.60) * speedBlend;
+      const crouchKnee = -crouchBlend * 1.12;
+      const idleKnee = -0.04 * (1 - speedBlend);
+      leftShin.rotation.x = THREE.MathUtils.clamp(
+        leftSwingKnee + crouchKnee + idleKnee - airBlend * 0.72,
+        -1.55,
+        0,
+      );
+      rightShin.rotation.x = THREE.MathUtils.clamp(
+        rightSwingKnee + crouchKnee + idleKnee - airBlend * 0.44,
+        -1.55,
+        0,
+      );
+    } else {
+      const crouchKneeTilt = crouchBlend * 0.58;
+      leftLeg.rotation.x = stride * swingAmp + crouchKneeTilt + airBlend * 0.38;
+      rightLeg.rotation.x = -stride * swingAmp + crouchKneeTilt - airBlend * 0.28;
+      leftShin.rotation.x = 0;
+      rightShin.rotation.x = 0;
+    }
+
+    // Arms (opposite swing + raised aiming/weapon hold pose forward toward -Z + A-pose rest correction)
     const holdingGun =
       heldKind === 'watergun' || heldKind === 'woodgun' || heldKind === 'nerfgun';
-    const armAimLift = aiming ? 1.15 : holdingGun ? 0.82 : heldKind ? 0.55 : 0;
+    const holdingUtility = Boolean(heldKind) && !holdingGun;
+    const armAimLift = aiming ? 1.15 : holdingGun ? 0.84 : holdingUtility ? 0.55 : 0;
+    const idleArmSway = Math.cos(idleTime) * 0.015 * (1 - speedBlend);
 
     leftArm.rotation.x =
       -stride * swingAmp * 0.85 +
-      (aiming ? 0.45 : 0) +
-      airBlend * 0.35 -
-      crouchBlend * 0.15;
+      (aiming ? 0.68 + THREE.MathUtils.clamp(pitch * 0.45, -0.5, 0.5) : 0.05 * (1 - speedBlend)) +
+      airBlend * 0.34 -
+      crouchBlend * 0.14;
     rightArm.rotation.x =
       armAimLift +
-      (holdingGun ? THREE.MathUtils.clamp(pitch * 0.65, -0.7, 0.7) : stride * swingAmp * 0.7) +
-      airBlend * 0.25;
-    rightArm.rotation.z = holdingGun ? -0.14 : -0.06;
-    leftArm.rotation.z = aiming ? 0.22 : 0.06;
+      (holdingGun
+        ? THREE.MathUtils.clamp(pitch * 0.65, -0.7, 0.7)
+        : stride * swingAmp * 0.75 + 0.05 * (1 - speedBlend)) +
+      airBlend * 0.26;
+
+    // Euler order is 'XYZ', so Z rotation pulls A-pose arms cleanly down to sides before X forward pitch
+    const armRestIdleZ = restFixZ + 0.04 + idleArmSway;
+    const armAirSpreadZ = airBlend * 0.16;
+    leftArm.rotation.z =
+      (aiming ? restFixZ * 0.85 + 0.22 : armRestIdleZ) - armAirSpreadZ;
+    rightArm.rotation.z =
+      -(holdingGun || aiming ? restFixZ * 0.85 + 0.14 : armRestIdleZ) + armAirSpreadZ;
+
+    if (layout.hasForearms) {
+      const baseElbow = 0.20;
+      const leftElbowSwing =
+        Math.max(0, -stride) * (sprinting ? 0.85 : 0.42) * speedBlend * (1 - airBlend);
+      const rightElbowSwing =
+        Math.max(0, stride) * (sprinting ? 0.85 : 0.42) * speedBlend * (1 - airBlend);
+
+      leftForearm.rotation.x = aiming
+        ? 0.56
+        : THREE.MathUtils.clamp(baseElbow + leftElbowSwing + airBlend * 0.25, 0, 1.35);
+      rightForearm.rotation.x =
+        holdingGun || aiming
+          ? 0.24
+          : holdingUtility
+            ? 0.42
+            : THREE.MathUtils.clamp(baseElbow + rightElbowSwing + airBlend * 0.25, 0, 1.35);
+    } else {
+      leftForearm.rotation.x = 0;
+      rightForearm.rotation.x = 0;
+    }
   };
 
   const _headWorld = new THREE.Vector3();
@@ -933,6 +1187,10 @@ export function createPlayerRigInstance(
     rightLeg,
     leftArm,
     rightArm,
+    leftShin,
+    rightShin,
+    leftForearm,
+    rightForearm,
     nameSprite,
     updateNameTag,
     updateAnimation,

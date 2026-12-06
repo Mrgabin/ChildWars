@@ -12,6 +12,7 @@ import {
 import {
   MultiplayerClient,
   type MultiplayerActionEvent,
+  type MultiplayerCallbacks,
   type MultiplayerCarEvent,
   type MultiplayerHitEvent,
 } from './multiplayer';
@@ -41,6 +42,7 @@ import { computeTableSpawnSpot, scanRoomSpawnPools } from './spawn';
 import { WaterSplatSystem } from './splats';
 import { ToothpickSystem } from './toothpicks';
 import {
+  createDefaultRoomConfig,
   DEFAULT_GAME_SETTINGS,
   DEFAULT_KEY_BINDINGS,
   type AudioVolumes,
@@ -57,6 +59,8 @@ import {
   type MultiplayerRoomState,
   type RemotePlayerSnapshot,
   type ReplayHudInfo,
+  type RoomConfig,
+  type RoomItemId,
   type WeaponKind,
 } from './types';
 import { loadGameMap, type LoadedMap } from './world';
@@ -64,6 +68,8 @@ import { loadGameMap, type LoadedMap } from './world';
 export interface EngineCallbacks {
   onStateChange: (state: HudState) => void;
   onRequestPause: () => void;
+  existingMultiplayer?: MultiplayerClient;
+  roomConfig?: RoomConfig;
 }
 
 type Slot2Item =
@@ -151,8 +157,10 @@ export class GameEngine {
   private loadingProgress: LoadingProgress;
   private loadError: string | null = null;
 
+  private ownsMultiplayer: boolean;
+  private roomConfig: RoomConfig;
+
   private playerPain = 0;
-  private static readonly PLAYER_MAX_PAIN = 200;
   private damageFlash = 0;
   private cameraShake = 0;
   private eliminatedTimer = 0;
@@ -166,6 +174,16 @@ export class GameEngine {
   constructor(container: HTMLElement, callbacks: EngineCallbacks) {
     this.container = container;
     this.callbacks = callbacks;
+    this.ownsMultiplayer = !callbacks.existingMultiplayer;
+    const rawCfg =
+      callbacks.roomConfig ??
+      callbacks.existingMultiplayer?.state.config ??
+      createDefaultRoomConfig('ffa');
+    this.roomConfig = {
+      ...rawCfg,
+      allowedItems: [...rawCfg.allowedItems],
+      activeItems: [...rawCfg.activeItems],
+    };
     this.loadingProgress = this.createInitialLoadingProgress();
 
     this.isSoftwareGl = this.detectSoftwareWebGL();
@@ -216,7 +234,7 @@ export class GameEngine {
       this.settings.grenadeFlashLight,
     );
 
-    this.multiplayer = new MultiplayerClient({
+    const mpCallbacks: MultiplayerCallbacks = {
       onStateChange: (state) => {
         this.mpState = state;
         this.emitState(true);
@@ -263,8 +281,32 @@ export class GameEngine {
       onPlayerRespawned: (playerId, pain) => {
         this.handleMultiplayerRespawned(playerId, pain);
       },
+      onRoomConfigUpdated: (config, players) => {
+        this.roomConfig = {
+          ...config,
+          allowedItems: [...config.allowedItems],
+          activeItems: [...config.activeItems],
+        };
+        this.mpState = { ...this.multiplayer.state, config: this.roomConfig, players };
+        this.emitState(true);
+      },
+      onRoomStarted: (config, players, match) => {
+        this.roomConfig = {
+          ...config,
+          allowedItems: [...config.allowedItems],
+          activeItems: [...config.activeItems],
+        };
+        this.mpState = { ...this.multiplayer.state, config: this.roomConfig, players, match };
+        this.emitState(true);
+      },
       onRoundStart: (players, selfId, match, playWhistle) => {
-        this.mpState = { ...this.mpState, players, match };
+        const latestCfg = this.multiplayer.state.config;
+        this.roomConfig = {
+          ...latestCfg,
+          allowedItems: [...latestCfg.allowedItems],
+          activeItems: [...latestCfg.activeItems],
+        };
+        this.mpState = { ...this.multiplayer.state, config: this.roomConfig, players, match };
         this.activeReplay = null;
         this.replayInfo = null;
         this.replayRecorder.clear();
@@ -332,8 +374,15 @@ export class GameEngine {
         };
         this.emitState(true);
       },
-    });
+    };
+    if (callbacks.existingMultiplayer) {
+      this.multiplayer = callbacks.existingMultiplayer;
+      this.multiplayer.setCallbacks(mpCallbacks);
+    } else {
+      this.multiplayer = new MultiplayerClient(mpCallbacks);
+    }
     this.mpState = { ...this.multiplayer.state };
+    this.wasInMultiplayerRoom = Boolean(this.mpState.roomCode && this.mpState.selfId);
 
     const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
     this.envRenderTarget = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
@@ -345,9 +394,24 @@ export class GameEngine {
     this.tick();
   }
 
+  private getPlayerMaxPain(): number {
+    return Math.max(50, Math.round(this.roomConfig.maxPain || 200));
+  }
+
+  private isFriendlyTarget(playerId: string): boolean {
+    if (this.roomConfig.mode !== '2v2' && this.roomConfig.mode !== '3v3') return false;
+    const selfId = this.mpState.selfId;
+    if (!selfId) return false;
+    const self = this.mpState.players.find((p) => p.id === selfId);
+    const target = this.mpState.players.find((p) => p.id === playerId);
+    return Boolean(self?.team && target?.team && self.team === target.team);
+  }
+
   private createInitialLoadingProgress(): LoadingProgress {
+    const mapLabel =
+      this.roomConfig.mapId === 'basketball' ? 'Carte Terrain Basketball' : 'Carte DiningRoom';
     const items: LoadingAssetItem[] = [
-      { id: 'map', label: 'Carte DiningRoom', category: 'Carte', status: 'pending' },
+      { id: 'map', label: mapLabel, category: 'Carte', status: 'pending' },
       { id: 'watergun', label: 'Pistolet à eau', category: 'Arme', status: 'pending' },
       { id: 'woodgun', label: 'Pistolet cure-dents', category: 'Arme', status: 'pending' },
       { id: 'nerfgun', label: 'Pistolet Nerf', category: 'Arme', status: 'pending' },
@@ -413,19 +477,44 @@ export class GameEngine {
   private async initMap(): Promise<void> {
     try {
       const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+      const allowed = new Set<RoomItemId>(this.roomConfig.activeItems);
+      const allowWatergun = allowed.has('watergun');
+      const allowWoodgun = allowed.has('woodgun');
+      const allowNerfgun = allowed.has('nerfgun');
+      const allowBomb = allowed.has('bomb');
+      const allowDart = allowed.has('dart');
+      const allowMinicar = allowed.has('minicar');
+      const allowKnife = allowed.has('knife');
+      const allowRandomProps = allowed.has('randomProps');
+      const needToothpicks = allowWoodgun || allowBomb;
+      const needNerfDarts = allowNerfgun;
 
       // Start independent downloads + browser Web Cache lookups IN PARALLEL alongside the map
       this.updateLoadingAsset('map', 'loading', 'Vérification du cache...');
       this.updateLoadingAsset('audio', 'loading');
-      this.updateLoadingAsset('bomb', 'loading');
-      this.updateLoadingAsset('minicar', 'loading');
-      this.updateLoadingAsset('knife', 'loading');
-      this.updateLoadingAsset('toothpicks', 'loading');
-      this.updateLoadingAsset('nerf_darts', 'loading');
-      this.updateLoadingAsset('watergun', 'loading');
-      this.updateLoadingAsset('woodgun', 'loading');
-      this.updateLoadingAsset('nerfgun', 'loading');
-      this.updateLoadingAsset('dart', 'loading');
+      if (allowBomb) this.updateLoadingAsset('bomb', 'loading');
+      else this.updateLoadingAsset('bomb', 'done', 'Désactivé', false);
+      if (allowMinicar) this.updateLoadingAsset('minicar', 'loading');
+      else this.updateLoadingAsset('minicar', 'done', 'Désactivé', false);
+      if (allowKnife) this.updateLoadingAsset('knife', 'loading');
+      else this.updateLoadingAsset('knife', 'done', 'Désactivé', false);
+      if (needToothpicks) this.updateLoadingAsset('toothpicks', 'loading');
+      else this.updateLoadingAsset('toothpicks', 'done', 'Désactivé', false);
+      if (needNerfDarts) this.updateLoadingAsset('nerf_darts', 'loading');
+      else this.updateLoadingAsset('nerf_darts', 'done', 'Désactivé', false);
+      if (allowWatergun) this.updateLoadingAsset('watergun', 'loading');
+      else this.updateLoadingAsset('watergun', 'done', 'Désactivé', false);
+      if (allowWoodgun) this.updateLoadingAsset('woodgun', 'loading');
+      else this.updateLoadingAsset('woodgun', 'done', 'Désactivé', false);
+      if (allowNerfgun) this.updateLoadingAsset('nerfgun', 'loading');
+      else this.updateLoadingAsset('nerfgun', 'done', 'Désactivé', false);
+      if (allowDart) this.updateLoadingAsset('dart', 'loading');
+      else this.updateLoadingAsset('dart', 'done', 'Désactivé', false);
+      if (!allowRandomProps) {
+        for (const d of getRandomPropDescriptors()) {
+          this.updateLoadingAsset(d.id, 'done', 'Désactivé', false);
+        }
+      }
 
       let lastMapEmit = 0;
       const mapPromise = loadGameMap(
@@ -448,71 +537,79 @@ export class GameEngine {
               : `${loadedMb} Mo`;
           this.updateLoadingAsset('map', 'loading', detail, true);
         },
+        this.roomConfig.mapId,
       );
 
       // Prefetch weapon, dart, and prop bytes concurrently into Web Cache while map + prototypes parse
-      const weaponBytesPromise = Promise.all(prefetchWeaponAssets());
-      const dartBytesPromise = prefetchDartAsset();
-      const propBytesPromise = Promise.all(prefetchRandomPropAssets());
+      const weaponBytesPromise =
+        allowWatergun || allowWoodgun || allowNerfgun
+          ? Promise.all(prefetchWeaponAssets())
+          : Promise.resolve([]);
+      const dartBytesPromise = allowDart ? prefetchDartAsset() : Promise.resolve(null);
+      const propBytesPromise = allowRandomProps
+        ? Promise.all(prefetchRandomPropAssets())
+        : Promise.resolve([]);
 
       // Load grenade model strictly ONCE (cloned across all 4 grenades later in <1ms)
-      const bombProtoPromise = BombProp.preload(maxAniso, this.isSoftwareGl).then((res) => {
-        if (!this.disposed) {
-          this.updateLoadingAsset('bomb', 'done', res.fromCache ? 'Cache web' : 'Prêt');
-        }
-        return res;
-      });
+      const bombProtoPromise = allowBomb
+        ? BombProp.preload(maxAniso, this.isSoftwareGl).then((res) => {
+            if (!this.disposed) {
+              this.updateLoadingAsset('bomb', 'done', res.fromCache ? 'Cache web' : 'Prêt');
+            }
+            return res;
+          })
+        : Promise.resolve(null);
 
-      const miniCarPromise = MiniCarProp.load(maxAniso, this.isSoftwareGl).then((car) => {
-        if (this.disposed) {
-          car.dispose();
-          return car;
-        }
-        car.scheduleOccasionalSpawn(1, 0, 0);
-        this.miniCar = car;
-        this.updateLoadingAsset('minicar', 'done', car.loadedFromCache ? 'Cache web' : 'Prêt');
-        return car;
-      });
+      const miniCarPromise = allowMinicar
+        ? MiniCarProp.load(maxAniso, this.isSoftwareGl).then((car) => {
+            if (this.disposed) {
+              car.dispose();
+              return car;
+            }
+            car.scheduleOccasionalSpawn(1, 0, 0);
+            this.miniCar = car;
+            this.updateLoadingAsset('minicar', 'done', car.loadedFromCache ? 'Cache web' : 'Prêt');
+            return car;
+          })
+        : Promise.resolve(null);
 
-      const knifePromise = KnifeProp.load(maxAniso, this.isSoftwareGl).then((knife) => {
-        if (this.disposed) {
-          knife.dispose();
-          return knife;
-        }
-        this.knife = knife;
-        this.activeSlot = 1;
-        this.knife.equip(this.camera);
-        this.updateLoadingAsset('knife', 'done', knife.loadedFromCache ? 'Cache web' : 'Prêt');
-        return knife;
-      });
+      const knifePromise = allowKnife
+        ? KnifeProp.load(maxAniso, this.isSoftwareGl).then((knife) => {
+            if (this.disposed) {
+              knife.dispose();
+              return knife;
+            }
+            this.knife = knife;
+            this.activeSlot = 1;
+            this.knife.equip(this.camera);
+            this.updateLoadingAsset('knife', 'done', knife.loadedFromCache ? 'Cache web' : 'Prêt');
+            return knife;
+          })
+        : Promise.resolve(null);
 
-      const toothpicksPromise = ToothpickSystem.load(
-        this.scene,
-        maxAniso,
-        this.isSoftwareGl,
-      ).then((sys) => {
-        if (this.disposed) {
-          sys.dispose();
-          return sys;
-        }
-        this.toothpicks = sys;
-        this.updateLoadingAsset('toothpicks', 'done', sys.loadedFromCache ? 'Cache web' : 'Prêt');
-        return sys;
-      });
+      const toothpicksPromise = needToothpicks
+        ? ToothpickSystem.load(this.scene, maxAniso, this.isSoftwareGl).then((sys) => {
+            if (this.disposed) {
+              sys.dispose();
+              return sys;
+            }
+            this.toothpicks = sys;
+            this.updateLoadingAsset('toothpicks', 'done', sys.loadedFromCache ? 'Cache web' : 'Prêt');
+            return sys;
+          })
+        : Promise.resolve(null);
 
-      const nerfDartsPromise = NerfDartSystem.load(
-        this.scene,
-        maxAniso,
-        this.isSoftwareGl,
-      ).then((sys) => {
-        if (this.disposed) {
-          sys.dispose();
-          return sys;
-        }
-        this.nerfDarts = sys;
-        this.updateLoadingAsset('nerf_darts', 'done', sys.loadedFromCache ? 'Cache web' : 'Prêt');
-        return sys;
-      });
+      const nerfDartsPromise = needNerfDarts
+        ? NerfDartSystem.load(this.scene, maxAniso, this.isSoftwareGl).then((sys) => {
+            if (this.disposed) {
+              sys.dispose();
+              return sys;
+            }
+            this.nerfDarts = sys;
+            this.updateLoadingAsset('nerf_darts', 'done', sys.loadedFromCache ? 'Cache web' : 'Prêt');
+            return sys;
+          })
+        : Promise.resolve(null);
 
       const remoteMgrPromise = RemotePlayerManager.create(
         this.scene,
@@ -557,51 +654,62 @@ export class GameEngine {
       if (this.disposed) return;
 
       const [waterGun, woodGun, nerfGun, dart, randomProps] = await Promise.all([
-        WaterGunProp.load('watergun', this.scene, loadedMap, maxAniso, this.isSoftwareGl, [], pools).then((g) => {
-          if (!this.disposed) this.updateLoadingAsset('watergun', 'done', g.loadedFromCache ? 'Cache web' : 'Prêt');
-          return g;
-        }),
-        WaterGunProp.load('woodgun', this.scene, loadedMap, maxAniso, this.isSoftwareGl, [], pools).then((g) => {
-          if (!this.disposed) this.updateLoadingAsset('woodgun', 'done', g.loadedFromCache ? 'Cache web' : 'Prêt');
-          return g;
-        }),
-        WaterGunProp.load('nerfgun', this.scene, loadedMap, maxAniso, this.isSoftwareGl, [], pools).then((g) => {
-          if (!this.disposed) this.updateLoadingAsset('nerfgun', 'done', g.loadedFromCache ? 'Cache web' : 'Prêt');
-          return g;
-        }),
-        DartProp.load(this.scene, loadedMap, maxAniso, this.isSoftwareGl, [], pools).then((d) => {
-          if (!this.disposed) this.updateLoadingAsset('dart', 'done', d.loadedFromCache ? 'Cache web' : 'Prêt');
-          return d;
-        }),
-        RandomPropManager.loadAll(
-          this.scene,
-          loadedMap,
-          avoidSpots,
-          maxAniso,
-          this.isSoftwareGl,
-          pools,
-          (id, _label, phase, fromCache) => {
-            if (this.disposed) return;
-            this.updateLoadingAsset(
-              id,
-              phase === 'start' ? 'loading' : 'done',
-              phase === 'done' ? (fromCache ? 'Cache web' : 'Prêt') : undefined,
-            );
-          },
-        ),
+        allowWatergun
+          ? WaterGunProp.load('watergun', this.scene, loadedMap, maxAniso, this.isSoftwareGl, [], pools).then((g) => {
+              if (!this.disposed) this.updateLoadingAsset('watergun', 'done', g.loadedFromCache ? 'Cache web' : 'Prêt');
+              return g;
+            })
+          : Promise.resolve(null),
+        allowWoodgun
+          ? WaterGunProp.load('woodgun', this.scene, loadedMap, maxAniso, this.isSoftwareGl, [], pools).then((g) => {
+              if (!this.disposed) this.updateLoadingAsset('woodgun', 'done', g.loadedFromCache ? 'Cache web' : 'Prêt');
+              return g;
+            })
+          : Promise.resolve(null),
+        allowNerfgun
+          ? WaterGunProp.load('nerfgun', this.scene, loadedMap, maxAniso, this.isSoftwareGl, [], pools).then((g) => {
+              if (!this.disposed) this.updateLoadingAsset('nerfgun', 'done', g.loadedFromCache ? 'Cache web' : 'Prêt');
+              return g;
+            })
+          : Promise.resolve(null),
+        allowDart
+          ? DartProp.load(this.scene, loadedMap, maxAniso, this.isSoftwareGl, [], pools).then((d) => {
+              if (!this.disposed) this.updateLoadingAsset('dart', 'done', d.loadedFromCache ? 'Cache web' : 'Prêt');
+              return d;
+            })
+          : Promise.resolve(null),
+        allowRandomProps
+          ? RandomPropManager.loadAll(
+              this.scene,
+              loadedMap,
+              avoidSpots,
+              maxAniso,
+              this.isSoftwareGl,
+              pools,
+              (id, _label, phase, fromCache) => {
+                if (this.disposed) return;
+                this.updateLoadingAsset(
+                  id,
+                  phase === 'start' ? 'loading' : 'done',
+                  phase === 'done' ? (fromCache ? 'Cache web' : 'Prêt') : undefined,
+                );
+              },
+            )
+          : Promise.resolve(null),
       ]);
 
       if (this.disposed) {
-        waterGun.dispose();
-        woodGun.dispose();
-        nerfGun.dispose();
-        dart.dispose();
-        randomProps.dispose();
+        waterGun?.dispose();
+        woodGun?.dispose();
+        nerfGun?.dispose();
+        dart?.dispose();
+        randomProps?.dispose();
         return;
       }
 
       // Separate gun + dart spawn spots quickly now that meshes are already built
       for (const w of [waterGun, woodGun, nerfGun]) {
+        if (!w) continue;
         w.randomizeSpawn(pools, loadedMap, avoidSpots);
         w.resetToGround(this.scene);
         this.weapons.push(w);
@@ -609,29 +717,33 @@ export class GameEngine {
       }
 
       // Clone 4 grenades near-instantaneously from the single cached grenade prototype
-      const BOMB_COUNT = 4;
-      for (let i = 0; i < BOMB_COUNT; i++) {
-        const bomb = await BombProp.load(
-          this.scene,
-          loadedMap,
-          maxAniso,
-          this.isSoftwareGl,
-          avoidSpots,
-          pools,
-          i < 2,
-        );
-        if (this.disposed) {
-          bomb.dispose();
-          return;
+      if (allowBomb) {
+        const BOMB_COUNT = 4;
+        for (let i = 0; i < BOMB_COUNT; i++) {
+          const bomb = await BombProp.load(
+            this.scene,
+            loadedMap,
+            maxAniso,
+            this.isSoftwareGl,
+            avoidSpots,
+            pools,
+            i < 2,
+          );
+          if (this.disposed) {
+            bomb.dispose();
+            return;
+          }
+          this.bombs.push(bomb);
+          avoidSpots.push(new THREE.Vector3(bomb.x, bomb.y, bomb.z));
         }
-        this.bombs.push(bomb);
-        avoidSpots.push(new THREE.Vector3(bomb.x, bomb.y, bomb.z));
       }
 
-      dart.randomizeSpawn(pools, loadedMap, avoidSpots);
-      dart.resetToGround(this.scene);
-      this.dart = dart;
-      avoidSpots.push(new THREE.Vector3(dart.x, dart.y, dart.z));
+      if (dart) {
+        dart.randomizeSpawn(pools, loadedMap, avoidSpots);
+        dart.resetToGround(this.scene);
+        this.dart = dart;
+        avoidSpots.push(new THREE.Vector3(dart.x, dart.y, dart.z));
+      }
       this.randomProps = randomProps;
 
       const [, , , , remoteMgr] = await Promise.all([
@@ -870,7 +982,7 @@ export class GameEngine {
       carFuseRemaining: drivingCar && this.miniCar ? this.miniCar.fuseTimer : 0,
       carSpeed: drivingCar && this.miniCar ? Math.abs(this.miniCar.speed) : 0,
       playerPain: this.playerPain,
-      playerMaxPain: GameEngine.PLAYER_MAX_PAIN,
+      playerMaxPain: this.getPlayerMaxPain(),
       damageFlash: this.damageFlash,
       eliminated: this.eliminatedTimer > 0,
       x: this.controller.x,
@@ -1028,7 +1140,7 @@ export class GameEngine {
         aiming: Boolean(this.getHeldWeapon()?.aiming),
         drivingCar: drivingSelf,
         pain: this.playerPain,
-        maxPain: GameEngine.PLAYER_MAX_PAIN,
+        maxPain: this.getPlayerMaxPain(),
         eliminated: this.eliminatedTimer > 0,
       });
     }
@@ -1090,7 +1202,7 @@ export class GameEngine {
     const count = Math.max(1, players.length);
     const self = selfId ? players.find((p) => p.id === selfId) : null;
     const slot = self?.spawnSlot ?? 0;
-    const spot = computeTableSpawnSpot(this.map, slot, count);
+    const spot = computeTableSpawnSpot(this.map, slot, count, self?.team);
     this.controller.reset();
     this.controller.x = spot.x;
     this.controller.y = spot.y;
@@ -1311,6 +1423,7 @@ export class GameEngine {
     weaponKind: 'watergun' | 'woodgun' | 'nerfgun',
     hit: RemotePlayerHit,
   ): void => {
+    if (this.isFriendlyTarget(hit.playerId)) return;
     const damage =
       weaponKind === 'watergun'
         ? hit.isHeadshot
@@ -2070,7 +2183,7 @@ export class GameEngine {
         const mapDist = mapHit ? mapHit.distance : Infinity;
 
         const remoteHit = this.remotePlayers?.raycastProjectile(origin, dir, 2.35);
-        if (remoteHit && remoteHit.distance < mapDist) {
+        if (remoteHit && remoteHit.distance < mapDist && !this.isFriendlyTarget(remoteHit.playerId)) {
           this.remotePlayers?.spawnImpactBurst(remoteHit.point, remoteHit.isHeadshot);
           const dmg = remoteHit.isHeadshot ? 110 : 45;
           this.multiplayer.sendHit(remoteHit.playerId, dmg, remoteHit.isHeadshot, 'knife');
@@ -2423,7 +2536,7 @@ export class GameEngine {
         const losOrigin = origin.clone();
         losOrigin.y += 0.14;
         for (const rp of this.remotePlayers.getRemoteSnapshots()) {
-          if (rp.eliminated || rp.drivingCar) continue;
+          if (rp.eliminated || rp.drivingCar || this.isFriendlyTarget(rp.id)) continue;
           const rpCenter = new THREE.Vector3(rp.x, rp.y + 0.9, rp.z);
           const distToRemote = rpCenter.distanceTo(origin);
           if (distToRemote >= blastRadius) continue;
@@ -2454,8 +2567,9 @@ export class GameEngine {
       if (this.mpState.roomCode) {
         this.multiplayer.sendSelfDamage(1, 'minicar');
       } else {
-        this.playerPain = Math.min(GameEngine.PLAYER_MAX_PAIN, this.playerPain + 1);
-        if (this.playerPain >= GameEngine.PLAYER_MAX_PAIN) {
+        const maxPain = this.getPlayerMaxPain();
+        this.playerPain = Math.min(maxPain, this.playerPain + 1);
+        if (this.playerPain >= maxPain) {
           this.eliminatedTimer = 1.8;
           this.clearInputs();
           this.sound.stopMovement();
@@ -2563,7 +2677,7 @@ export class GameEngine {
       const losOrigin = origin.clone();
       losOrigin.y += 0.12;
       for (const rp of this.remotePlayers.getRemoteSnapshots()) {
-        if (rp.eliminated || rp.drivingCar) continue;
+        if (rp.eliminated || rp.drivingCar || this.isFriendlyTarget(rp.id)) continue;
         const rpCenter = new THREE.Vector3(rp.x, rp.y + 0.9, rp.z);
         const toRemote = rpCenter.clone().sub(origin);
         const distToRemote = toRemote.length();
@@ -2583,9 +2697,10 @@ export class GameEngine {
           }
         }
         const falloff = Math.max(0, 1 - distToRemote / blastRadius);
+        const lethalClose = Math.max(200, this.getPlayerMaxPain());
         const dmg =
           distToRemote <= 1.35 && occ > 0.8
-            ? 200
+            ? lethalClose
             : Math.max(12, Math.round(195 * Math.pow(falloff, 1.3) * occ));
         this.remotePlayers.spawnImpactBurst(rpCenter, false);
         this.multiplayer.sendHit(rp.id, dmg, false, 'bomb');
@@ -2621,9 +2736,11 @@ export class GameEngine {
         }
 
         const falloff = Math.max(0, 1 - distToPlayer / blastRadius);
+        const maxPain = this.getPlayerMaxPain();
+        const lethalClose = Math.max(200, maxPain);
         const damage =
           distToPlayer <= 1.35 && occlusionFactor > 0.8
-            ? 200
+            ? lethalClose
             : Math.max(12, Math.round(195 * Math.pow(falloff, 1.3) * occlusionFactor));
         this.damageFlash = 1.0;
 
@@ -2644,8 +2761,8 @@ export class GameEngine {
             this.multiplayer.sendSelfDamage(damage);
           }
         } else {
-          this.playerPain = Math.min(GameEngine.PLAYER_MAX_PAIN, this.playerPain + damage);
-          if (this.playerPain >= GameEngine.PLAYER_MAX_PAIN) {
+          this.playerPain = Math.min(maxPain, this.playerPain + damage);
+          if (this.playerPain >= maxPain) {
             this.eliminatedTimer = 1.8;
             this.clearInputs();
             this.sound.stopMovement();
@@ -2980,8 +3097,10 @@ export class GameEngine {
           this.remotePlayers,
         );
         this.dart.setCursorTargeted(false);
-        if (dartEv.hitRemotePlayer) {
-          const dmg = dartEv.hitRemotePlayer.isHeadshot ? 200 : 100;
+        if (dartEv.hitRemotePlayer && !this.isFriendlyTarget(dartEv.hitRemotePlayer.playerId)) {
+          const dmg = dartEv.hitRemotePlayer.isHeadshot
+            ? Math.max(200, this.getPlayerMaxPain())
+            : 100;
           this.multiplayer.sendHit(
             dartEv.hitRemotePlayer.playerId,
             dmg,
@@ -3173,8 +3292,10 @@ export class GameEngine {
         this.bombs,
         this.remotePlayers,
       );
-      if (dartEv.hitRemotePlayer) {
-        const dmg = dartEv.hitRemotePlayer.isHeadshot ? 200 : 100;
+      if (dartEv.hitRemotePlayer && !this.isFriendlyTarget(dartEv.hitRemotePlayer.playerId)) {
+        const dmg = dartEv.hitRemotePlayer.isHeadshot
+          ? Math.max(200, this.getPlayerMaxPain())
+          : 100;
         this.multiplayer.sendHit(
           dartEv.hitRemotePlayer.playerId,
           dmg,
@@ -3282,7 +3403,7 @@ export class GameEngine {
         this.localPreviewRig.updateNameTag(
           this.playerName,
           this.playerPain,
-          GameEngine.PLAYER_MAX_PAIN,
+          this.getPlayerMaxPain(),
         );
         this.localPreviewRig.updateAnimation(
           dt,
@@ -3618,7 +3739,9 @@ export class GameEngine {
     clearTimeout(this.frameId);
     this.unbindEvents();
     this.exitPointerLock();
-    this.multiplayer.dispose();
+    if (this.ownsMultiplayer) {
+      this.multiplayer.dispose();
+    }
     this.localPreviewRig?.dispose();
     this.localPreviewRig = null;
     this.remotePlayers?.dispose();

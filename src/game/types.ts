@@ -90,6 +90,91 @@ export interface HeldPose {
 
 export type WeaponKind = 'watergun' | 'woodgun' | 'nerfgun' | 'knife' | 'bomb' | 'dart' | 'minicar';
 
+export type MatchMode = '1v1' | '2v2' | '3v3' | 'ffa';
+
+export type TeamId = 'blue' | 'red';
+
+export type MapId = 'diningroom' | 'basketball';
+
+export type RoomItemId =
+  | 'watergun'
+  | 'woodgun'
+  | 'nerfgun'
+  | 'knife'
+  | 'bomb'
+  | 'dart'
+  | 'minicar'
+  | 'randomProps';
+
+export const ALL_ROOM_ITEMS: RoomItemId[] = [
+  'watergun',
+  'woodgun',
+  'nerfgun',
+  'knife',
+  'bomb',
+  'dart',
+  'minicar',
+  'randomProps',
+];
+
+export const ROOM_ITEM_LABELS: Record<RoomItemId, string> = {
+  watergun: 'Pistolet peinture',
+  woodgun: 'Pistolet cure-dents',
+  nerfgun: 'Pistolet Nerf',
+  knife: 'Couteau',
+  bomb: 'Grenades',
+  dart: 'Fléchette',
+  minicar: 'Mini voiture RC',
+  randomProps: 'Objets du décor',
+};
+
+export interface RoomConfig {
+  mode: MatchMode;
+  maxPlayers: number;
+  roundDurationSec: number;
+  maxPain: number;
+  mapId: MapId;
+  randomItemsMode: boolean;
+  allowedItems: RoomItemId[];
+  activeItems: RoomItemId[];
+}
+
+export function getMaxPlayersForMode(mode: MatchMode): number {
+  switch (mode) {
+    case '1v1':
+      return 2;
+    case '2v2':
+      return 4;
+    case '3v3':
+      return 6;
+    case 'ffa':
+      return 6;
+  }
+}
+
+export function createDefaultRoomConfig(mode: MatchMode = 'ffa'): RoomConfig {
+  return {
+    mode,
+    maxPlayers: getMaxPlayersForMode(mode),
+    roundDurationSec: 300,
+    maxPain: 200,
+    mapId: 'diningroom',
+    randomItemsMode: false,
+    allowedItems: [...ALL_ROOM_ITEMS],
+    activeItems: [...ALL_ROOM_ITEMS],
+  };
+}
+
+export type LobbyStatus = 'waiting' | 'in_game';
+
+export interface MatchmakingState {
+  searching: boolean;
+  mode: MatchMode | null;
+  foundCount: number;
+  requiredCount: number;
+  error: string | null;
+}
+
 export type RoundPhase = 'playing' | 'replay' | 'scoreboard' | 'match_end';
 
 export interface RoundEndSummary {
@@ -101,8 +186,10 @@ export interface RoundEndSummary {
   victimName: string | null;
   weaponKind: string | null;
   isHeadshot: boolean;
+  winnerTeam?: TeamId | null;
   matchWinnerId: string | null;
   matchWinnerName: string | null;
+  matchWinnerTeam?: TeamId | null;
   replayDurationMs: number;
   scoreboardDurationMs: number;
 }
@@ -121,6 +208,7 @@ export interface RemotePlayerSnapshot {
   name: string;
   skin: string;
   spawnSlot: number;
+  team?: TeamId | null;
   x: number;
   y: number;
   z: number;
@@ -152,6 +240,9 @@ export interface MultiplayerRoomState {
   selfId: string | null;
   hostId: string | null;
   maxPlayers: number;
+  lobbyStatus: LobbyStatus;
+  config: RoomConfig;
+  matchmaking: MatchmakingState;
   players: RemotePlayerSnapshot[];
   match: MultiplayerMatchState;
   error: string | null;

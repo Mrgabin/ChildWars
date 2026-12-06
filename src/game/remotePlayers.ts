@@ -239,12 +239,12 @@ export class RemotePlayerManager {
         nextRig.setPose(this.characterPose);
         nextRig.root.position.set(existing.renderX, existing.renderY, existing.renderZ);
         nextRig.root.rotation.y = existing.renderYaw;
-        nextRig.updateNameTag(snapshot.name, snapshot.pain, snapshot.maxPain);
+        nextRig.updateNameTag(snapshot.name, snapshot.pain, snapshot.maxPain, snapshot.team);
         this.scene.add(nextRig.root);
         existing.rig = nextRig;
         existing.skinId = desiredSkin;
       } else {
-        existing.rig.updateNameTag(snapshot.name, snapshot.pain, snapshot.maxPain);
+        existing.rig.updateNameTag(snapshot.name, snapshot.pain, snapshot.maxPain, snapshot.team);
       }
       return;
     }
@@ -253,7 +253,7 @@ export class RemotePlayerManager {
     rig.setPose(this.characterPose);
     rig.root.position.set(snapshot.x, snapshot.y, snapshot.z);
     rig.root.rotation.y = snapshot.yaw;
-    rig.updateNameTag(snapshot.name, snapshot.pain, snapshot.maxPain);
+    rig.updateNameTag(snapshot.name, snapshot.pain, snapshot.maxPain, snapshot.team);
     this.scene.add(rig.root);
 
     this.entries.set(snapshot.id, {

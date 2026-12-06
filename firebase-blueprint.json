@@ -1,0 +1,151 @@
+{
+  "entities": {
+    "KeyBindingEntry": {
+      "title": "KeyBindingEntry",
+      "description": "Raccourci clavier associé à une action du jeu",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Code KeyboardEvent.code (ex: KeyW, Space)"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Libellé lisible affiché dans l'interface"
+        }
+      },
+      "required": ["code", "label"]
+    },
+    "AudioVolumesConfig": {
+      "title": "AudioVolumesConfig",
+      "description": "Niveaux de volume audio normalisés entre 0 et 1",
+      "type": "object",
+      "properties": {
+        "ambiance": {
+          "type": "number",
+          "description": "Volume sonore de l'ambiance (0 à 1)"
+        },
+        "musique": {
+          "type": "number",
+          "description": "Volume de la musique (0 à 1)"
+        },
+        "armes": {
+          "type": "number",
+          "description": "Volume des armes (0 à 1)"
+        },
+        "objets": {
+          "type": "number",
+          "description": "Volume des objets et impacts (0 à 1)"
+        },
+        "mouvements": {
+          "type": "number",
+          "description": "Volume des déplacements et sauts (0 à 1)"
+        }
+      },
+      "required": ["ambiance", "musique", "armes", "objets", "mouvements"]
+    },
+    "KeyBindingsConfig": {
+      "title": "KeyBindingsConfig",
+      "description": "Configuration complète des touches du joueur",
+      "type": "object",
+      "properties": {
+        "forward": { "$ref": "#/entities/KeyBindingEntry" },
+        "backward": { "$ref": "#/entities/KeyBindingEntry" },
+        "left": { "$ref": "#/entities/KeyBindingEntry" },
+        "right": { "$ref": "#/entities/KeyBindingEntry" },
+        "jump": { "$ref": "#/entities/KeyBindingEntry" },
+        "sprint": { "$ref": "#/entities/KeyBindingEntry" },
+        "crouch": { "$ref": "#/entities/KeyBindingEntry" },
+        "pickup": { "$ref": "#/entities/KeyBindingEntry" },
+        "drop": { "$ref": "#/entities/KeyBindingEntry" },
+        "reload": { "$ref": "#/entities/KeyBindingEntry" },
+        "slot1": { "$ref": "#/entities/KeyBindingEntry" },
+        "slot2": { "$ref": "#/entities/KeyBindingEntry" },
+        "calibrate": { "$ref": "#/entities/KeyBindingEntry" },
+        "noclip": { "$ref": "#/entities/KeyBindingEntry" }
+      },
+      "required": [
+        "forward",
+        "backward",
+        "left",
+        "right",
+        "jump",
+        "sprint",
+        "crouch",
+        "pickup",
+        "drop",
+        "reload",
+        "slot1",
+        "slot2",
+        "calibrate",
+        "noclip"
+      ]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Profil joueur sauvegardé (pseudo, skin, volumes audio et configuration des touches)",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Identifiant Firebase Auth du propriétaire"
+        },
+        "pseudo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16,
+          "description": "Pseudo du joueur affiché en partie"
+        },
+        "skin": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Identifiant du skin sélectionné"
+        },
+        "audioVolumes": {
+          "$ref": "#/entities/AudioVolumesConfig",
+          "description": "Réglages personnalisés des volumes audio"
+        },
+        "keyBindings": {
+          "$ref": "#/entities/KeyBindingsConfig",
+          "description": "Configuration personnalisée des touches"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Horodatage serveur de création du profil"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Horodatage serveur de dernière mise à jour"
+        }
+      },
+      "required": [
+        "uid",
+        "pseudo",
+        "skin",
+        "audioVolumes",
+        "keyBindings",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Document de profil privé appartenant uniquement à l'utilisateur authentifié (aucune PII email/téléphone stockée dans Firestore)"
+    }
+  }
+}

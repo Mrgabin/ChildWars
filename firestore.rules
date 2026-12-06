@@ -1,0 +1,167 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidVolume(v) {
+      return (v is int || v is float) && v >= 0 && v <= 1;
+    }
+
+    function isValidAudioVolumes(vols) {
+      return vols is map
+        && vols.keys().hasAll(['ambiance', 'musique', 'armes', 'objets', 'mouvements'])
+        && vols.keys().hasOnly(['ambiance', 'musique', 'armes', 'objets', 'mouvements'])
+        && isValidVolume(vols.ambiance)
+        && isValidVolume(vols.musique)
+        && isValidVolume(vols.armes)
+        && isValidVolume(vols.objets)
+        && isValidVolume(vols.mouvements);
+    }
+
+    function isValidKeyBinding(binding) {
+      return binding is map
+        && binding.keys().hasAll(['code', 'label'])
+        && binding.keys().hasOnly(['code', 'label'])
+        && binding.code is string && binding.code.size() >= 1 && binding.code.size() <= 32
+        && binding.label is string && binding.label.size() >= 1 && binding.label.size() <= 32;
+    }
+
+    function isValidKeyBindings(kb) {
+      return kb is map
+        && kb.keys().hasAll([
+          'forward',
+          'backward',
+          'left',
+          'right',
+          'jump',
+          'sprint',
+          'crouch',
+          'pickup',
+          'drop',
+          'reload',
+          'slot1',
+          'slot2',
+          'calibrate',
+          'noclip'
+        ])
+        && kb.keys().hasOnly([
+          'forward',
+          'backward',
+          'left',
+          'right',
+          'jump',
+          'sprint',
+          'crouch',
+          'pickup',
+          'drop',
+          'reload',
+          'slot1',
+          'slot2',
+          'calibrate',
+          'noclip'
+        ])
+        && isValidKeyBinding(kb.forward)
+        && isValidKeyBinding(kb.backward)
+        && isValidKeyBinding(kb.left)
+        && isValidKeyBinding(kb.right)
+        && isValidKeyBinding(kb.jump)
+        && isValidKeyBinding(kb.sprint)
+        && isValidKeyBinding(kb.crouch)
+        && isValidKeyBinding(kb.pickup)
+        && isValidKeyBinding(kb.drop)
+        && isValidKeyBinding(kb.reload)
+        && isValidKeyBinding(kb.slot1)
+        && isValidKeyBinding(kb.slot2)
+        && isValidKeyBinding(kb.calibrate)
+        && isValidKeyBinding(kb.noclip);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data is map
+        && data.keys().hasAll([
+          'uid',
+          'pseudo',
+          'skin',
+          'audioVolumes',
+          'keyBindings',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'pseudo',
+          'skin',
+          'audioVolumes',
+          'keyBindings',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.pseudo is string
+        && data.pseudo.size() >= 1
+        && data.pseudo.size() <= 16
+        && data.skin is string
+        && data.skin.size() >= 1
+        && data.skin.size() <= 64
+        && data.skin.matches('^[a-zA-Z0-9_\\-]+$')
+        && isValidAudioVolumes(data.audioVolumes)
+        && isValidKeyBindings(data.keyBindings)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'pseudo',
+          'skin',
+          'audioVolumes',
+          'keyBindings',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+  }
+}

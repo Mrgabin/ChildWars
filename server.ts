@@ -10,11 +10,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const MAX_ROOM_PLAYERS = 5;
-const MAX_PLAYER_PAIN = 200;
+const MAX_ROOM_PLAYERS = 6;
+const DEFAULT_MAX_PAIN = 200;
 const RESPAWN_DELAY_MS = 2000;
 const TARGET_SCORE = 5;
-const ROUND_DURATION_SEC = 300;
+const DEFAULT_ROUND_DURATION_SEC = 300;
 const REPLAY_DURATION_MS = 4000;
 const SCOREBOARD_DURATION_MS = 4600;
 const MATCH_END_DURATION_MS = 6500;
@@ -23,6 +23,139 @@ const ELIM_RESOLUTION_WINDOW_MS = 280;
 const SIMULTANEOUS_ATTACK_GRACE_MS = 350;
 
 type RoundPhase = 'playing' | 'replay' | 'scoreboard' | 'match_end';
+type MatchMode = '1v1' | '2v2' | '3v3' | 'ffa';
+type QueueMode = '1v1' | '2v2' | '3v3';
+type TeamId = 'blue' | 'red';
+type MapId = 'diningroom' | 'basketball';
+type LobbyStatus = 'waiting' | 'in_game';
+type RoomItemId =
+  | 'watergun'
+  | 'woodgun'
+  | 'nerfgun'
+  | 'knife'
+  | 'bomb'
+  | 'dart'
+  | 'minicar'
+  | 'randomProps';
+
+const ALL_ROOM_ITEMS: RoomItemId[] = [
+  'watergun',
+  'woodgun',
+  'nerfgun',
+  'knife',
+  'bomb',
+  'dart',
+  'minicar',
+  'randomProps',
+];
+
+interface RoomConfig {
+  mode: MatchMode;
+  maxPlayers: number;
+  roundDurationSec: number;
+  maxPain: number;
+  mapId: MapId;
+  randomItemsMode: boolean;
+  allowedItems: RoomItemId[];
+  activeItems: RoomItemId[];
+}
+
+function getMaxPlayersForMode(mode: MatchMode): number {
+  switch (mode) {
+    case '1v1':
+      return 2;
+    case '2v2':
+      return 4;
+    case '3v3':
+      return 6;
+    case 'ffa':
+      return 6;
+  }
+}
+
+function createDefaultRoomConfig(mode: MatchMode = 'ffa'): RoomConfig {
+  return {
+    mode,
+    maxPlayers: getMaxPlayersForMode(mode),
+    roundDurationSec: DEFAULT_ROUND_DURATION_SEC,
+    maxPain: DEFAULT_MAX_PAIN,
+    mapId: 'diningroom',
+    randomItemsMode: false,
+    allowedItems: [...ALL_ROOM_ITEMS],
+    activeItems: [...ALL_ROOM_ITEMS],
+  };
+}
+
+function sanitizeMatchMode(raw: unknown, fallback: MatchMode = 'ffa'): MatchMode {
+  if (raw === '1v1' || raw === '2v2' || raw === '3v3' || raw === 'ffa') return raw;
+  return fallback;
+}
+
+function sanitizeMapId(raw: unknown, fallback: MapId = 'diningroom'): MapId {
+  if (raw === 'diningroom' || raw === 'basketball') return raw;
+  return fallback;
+}
+
+function sanitizeItemList(raw: unknown, fallback: RoomItemId[]): RoomItemId[] {
+  if (!Array.isArray(raw)) return [...fallback];
+  const validSet = new Set<RoomItemId>(ALL_ROOM_ITEMS);
+  const out: RoomItemId[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && validSet.has(item as RoomItemId) && !out.includes(item as RoomItemId)) {
+      out.push(item as RoomItemId);
+    }
+  }
+  return out;
+}
+
+function resolveActiveItems(config: RoomConfig): RoomItemId[] {
+  if (!config.randomItemsMode) {
+    return [...config.allowedItems];
+  }
+  const pool = [...ALL_ROOM_ITEMS];
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    const tmp = pool[i];
+    pool[i] = pool[j];
+    pool[j] = tmp;
+  }
+  const count = crypto.randomInt(1, pool.length + 1);
+  return pool.slice(0, count);
+}
+
+function sanitizeRoomConfig(raw: unknown, prev?: RoomConfig): RoomConfig {
+  const base = prev ?? createDefaultRoomConfig('ffa');
+  if (!raw || typeof raw !== 'object') {
+    return {
+      ...base,
+      allowedItems: [...base.allowedItems],
+      activeItems: [...base.activeItems],
+    };
+  }
+  const r = raw as Partial<RoomConfig>;
+  const mode = sanitizeMatchMode(r.mode, base.mode);
+  const maxPlayers = getMaxPlayersForMode(mode);
+  const roundDurationSec = Math.round(
+    clampFinite(r.roundDurationSec, 30, 900, base.roundDurationSec),
+  );
+  const maxPain = Math.round(clampFinite(r.maxPain, 50, 500, base.maxPain));
+  const mapId = sanitizeMapId(r.mapId, base.mapId);
+  const randomItemsMode =
+    typeof r.randomItemsMode === 'boolean' ? r.randomItemsMode : base.randomItemsMode;
+  const allowedItems =
+    r.allowedItems !== undefined ? sanitizeItemList(r.allowedItems, base.allowedItems) : [...base.allowedItems];
+  const next: RoomConfig = {
+    mode,
+    maxPlayers,
+    roundDurationSec,
+    maxPain,
+    mapId,
+    randomItemsMode,
+    allowedItems,
+    activeItems: randomItemsMode ? [...base.activeItems] : [...allowedItems],
+  };
+  return next;
+}
 
 interface RoundEndSummary {
   roundNumber: number;
@@ -33,8 +166,10 @@ interface RoundEndSummary {
   victimName: string | null;
   weaponKind: string | null;
   isHeadshot: boolean;
+  winnerTeam?: TeamId | null;
   matchWinnerId: string | null;
   matchWinnerName: string | null;
+  matchWinnerTeam?: TeamId | null;
   replayDurationMs: number;
   scoreboardDurationMs: number;
 }
@@ -44,6 +179,7 @@ interface ServerPlayer {
   name: string;
   skin: string;
   spawnSlot: number;
+  team: TeamId | null;
   x: number;
   y: number;
   z: number;
@@ -108,6 +244,8 @@ interface PendingElimInfo {
 interface Room {
   code: string;
   hostId: string;
+  lobbyStatus: LobbyStatus;
+  config: RoomConfig;
   players: Map<string, ServerPlayer>;
   createdAt: number;
   roundNumber: number;
@@ -122,7 +260,19 @@ interface Room {
   pendingElimInfo: PendingElimInfo | null;
 }
 
+interface MatchmakingEntry {
+  ws: WebSocket;
+  playerId: string;
+  name: string;
+  skin: string;
+}
+
 const rooms = new Map<string, Room>();
+const matchmakingQueues = new Map<QueueMode, MatchmakingEntry[]>([
+  ['1v1', []],
+  ['2v2', []],
+  ['3v3', []],
+]);
 const socketToMeta = new WeakMap<WebSocket, { playerId: string; roomCode: string | null }>();
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -172,6 +322,7 @@ function serializePlayer(p: ServerPlayer) {
     name: p.name,
     skin: p.skin,
     spawnSlot: p.spawnSlot,
+    team: p.team,
     x: p.x,
     y: p.y,
     z: p.z,
@@ -202,10 +353,50 @@ function serializeMatchState(room: Room) {
     roundNumber: room.roundNumber,
     roundPhase: room.roundPhase,
     targetScore: TARGET_SCORE,
-    roundDurationSec: ROUND_DURATION_SEC,
+    roundDurationSec: room.config.roundDurationSec,
     remainingSec: room.remainingSec,
     lastRoundSummary: room.lastRoundSummary,
   };
+}
+
+function isTeamMode(mode: MatchMode): boolean {
+  return mode === '2v2' || mode === '3v3';
+}
+
+function syncRoomTeams(room: Room): void {
+  if (!isTeamMode(room.config.mode)) {
+    for (const p of room.players.values()) {
+      p.team = null;
+    }
+    return;
+  }
+  const teamCap = Math.max(1, Math.floor(room.config.maxPlayers / 2));
+  let blueCount = 0;
+  let redCount = 0;
+  const unassigned: ServerPlayer[] = [];
+
+  for (const p of room.players.values()) {
+    if (p.team === 'blue' && blueCount < teamCap) {
+      blueCount++;
+    } else if (p.team === 'red' && redCount < teamCap) {
+      redCount++;
+    } else {
+      p.team = null;
+      unassigned.push(p);
+    }
+  }
+  for (const p of unassigned) {
+    if (blueCount <= redCount && blueCount < teamCap) {
+      p.team = 'blue';
+      blueCount++;
+    } else if (redCount < teamCap) {
+      p.team = 'red';
+      redCount++;
+    } else {
+      p.team = 'blue';
+      blueCount++;
+    }
+  }
 }
 
 function clearRoomTimers(room: Room): void {
@@ -250,14 +441,58 @@ function broadcastRoom(room: Room, payload: unknown, exceptId?: string): void {
   }
 }
 
+function broadcastQueueStatus(mode: QueueMode): void {
+  const queue = matchmakingQueues.get(mode);
+  if (!queue) return;
+  const requiredCount = getMaxPlayersForMode(mode);
+  const payload = {
+    type: 'matchmaking:status',
+    searching: true,
+    mode,
+    foundCount: queue.length,
+    requiredCount,
+  };
+  for (const entry of queue) {
+    sendJson(entry.ws, payload);
+  }
+}
+
+function leaveMatchmakingQueue(ws: WebSocket, notifySelf = false): void {
+  const changedModes: QueueMode[] = [];
+  for (const [mode, queue] of matchmakingQueues.entries()) {
+    const idx = queue.findIndex((e) => e.ws === ws);
+    if (idx !== -1) {
+      queue.splice(idx, 1);
+      changedModes.push(mode);
+    }
+  }
+  for (const mode of changedModes) {
+    broadcastQueueStatus(mode);
+  }
+  if (notifySelf) {
+    sendJson(ws, {
+      type: 'matchmaking:status',
+      searching: false,
+      mode: null,
+      foundCount: 0,
+      requiredCount: 0,
+    });
+  }
+}
+
 function startRoundTimer(room: Room): void {
   if (room.timerInterval) {
     clearInterval(room.timerInterval);
     room.timerInterval = null;
   }
-  if (room.players.size < 2) return;
+  if (room.lobbyStatus !== 'in_game' || room.players.size < 2) return;
   room.timerInterval = setInterval(() => {
-    if (!rooms.has(room.code) || room.roundPhase !== 'playing' || room.players.size < 2) {
+    if (
+      !rooms.has(room.code) ||
+      room.lobbyStatus !== 'in_game' ||
+      room.roundPhase !== 'playing' ||
+      room.players.size < 2
+    ) {
       clearRoomTimers(room);
       return;
     }
@@ -275,6 +510,7 @@ function startRoundTimer(room: Room): void {
 
 function startRound(room: Room, resetScores: boolean, playWhistle: boolean): void {
   clearRoomTimers(room);
+  syncRoomTeams(room);
   assignSpawnSlots(room);
   for (const p of room.players.values()) {
     if (p.respawnTimer) {
@@ -282,6 +518,7 @@ function startRound(room: Room, resetScores: boolean, playWhistle: boolean): voi
       p.respawnTimer = null;
     }
     p.pain = 0;
+    p.maxPain = room.config.maxPain;
     p.eliminated = false;
     p.eliminatedAt = 0;
     p.drivingCar = false;
@@ -293,13 +530,15 @@ function startRound(room: Room, resetScores: boolean, playWhistle: boolean): voi
     }
   }
   room.roundPhase = 'playing';
-  room.remainingSec = ROUND_DURATION_SEC;
+  room.remainingSec = room.config.roundDurationSec;
   room.lastRoundSummary = null;
   room.carState = createDefaultCarState();
 
   broadcastRoom(room, {
     type: 'round:start',
     playWhistle,
+    config: room.config,
+    maxPlayers: room.config.maxPlayers,
     match: serializeMatchState(room),
     players: Array.from(room.players.values()).map(serializePlayer),
   });
@@ -325,21 +564,49 @@ function scheduleRoundElimination(
     const info = room.pendingElimInfo;
     room.pendingElimTimer = null;
     room.pendingElimInfo = null;
-    if (!rooms.has(room.code) || room.roundPhase !== 'playing' || !info) return;
+    if (!rooms.has(room.code) || room.lobbyStatus !== 'in_game' || room.roundPhase !== 'playing' || !info) return;
 
     const allPlayers = Array.from(room.players.values());
     const eliminatedPlayers = allPlayers.filter((p) => p.eliminated);
     const alivePlayers = allPlayers.filter((p) => !p.eliminated);
 
-    if (eliminatedPlayers.length >= 2 || alivePlayers.length === 0) {
+    if (isTeamMode(room.config.mode)) {
+      const blueAlive = alivePlayers.some((p) => p.team === 'blue');
+      const redAlive = alivePlayers.some((p) => p.team === 'red');
+      if (!blueAlive && !redAlive) {
+        endRoundByDraw(room, info.weaponKind);
+        return;
+      }
+      if (blueAlive && redAlive) {
+        return;
+      }
+      const winnerTeam: TeamId = blueAlive ? 'blue' : 'red';
+      const resolvedVictim = room.players.get(info.victimId) ?? eliminatedPlayers[0];
+      const resolvedKiller = room.players.get(info.killerId) ?? alivePlayers[0] ?? resolvedVictim;
+      if (!resolvedVictim || !resolvedKiller) return;
+      endRoundByElimination(
+        room,
+        resolvedKiller,
+        resolvedVictim,
+        info.weaponKind,
+        info.isHeadshot,
+        winnerTeam,
+      );
+      return;
+    }
+
+    if (alivePlayers.length === 0) {
       endRoundByDraw(room, info.weaponKind);
+      return;
+    }
+    if (alivePlayers.length > 1) {
       return;
     }
 
     const resolvedVictim = room.players.get(info.victimId) ?? eliminatedPlayers[0];
-    const resolvedKiller = room.players.get(info.killerId) ?? resolvedVictim;
-    if (!resolvedVictim) return;
-    endRoundByElimination(room, resolvedKiller, resolvedVictim, info.weaponKind, info.isHeadshot);
+    const resolvedKiller = room.players.get(info.killerId) ?? alivePlayers[0] ?? resolvedVictim;
+    if (!resolvedVictim || !resolvedKiller) return;
+    endRoundByElimination(room, resolvedKiller, resolvedVictim, info.weaponKind, info.isHeadshot, null);
   }, ELIM_RESOLUTION_WINDOW_MS);
 }
 
@@ -361,8 +628,10 @@ function endRoundByDraw(room: Room, weaponKind: string | null): void {
     victimName: null,
     weaponKind,
     isHeadshot: false,
+    winnerTeam: null,
     matchWinnerId: null,
     matchWinnerName: null,
+    matchWinnerTeam: null,
     replayDurationMs: 0,
     scoreboardDurationMs: SCOREBOARD_DURATION_MS,
   };
@@ -391,6 +660,7 @@ function endRoundByElimination(
   victim: ServerPlayer,
   weaponKind: string,
   isHeadshot: boolean,
+  winnerTeam: TeamId | null,
 ): void {
   clearRoomTimers(room);
   for (const p of room.players.values()) {
@@ -400,12 +670,47 @@ function endRoundByElimination(
     }
   }
 
-  const scoredKiller = killer.id !== victim.id && !killer.eliminated;
-  if (scoredKiller) {
-    killer.score += 1;
+  let isMatchWin = false;
+  let matchWinnerId: string | null = null;
+  let matchWinnerName: string | null = null;
+  let matchWinnerTeam: TeamId | null = null;
+
+  if (winnerTeam) {
+    let teamBestScore = 0;
+    let teamLeader: ServerPlayer | null = null;
+    for (const p of room.players.values()) {
+      if (p.team === winnerTeam) {
+        p.score += 1;
+        if (p.score > teamBestScore) {
+          teamBestScore = p.score;
+          teamLeader = p;
+        }
+      }
+    }
+    if (teamBestScore >= TARGET_SCORE) {
+      isMatchWin = true;
+      matchWinnerId = teamLeader?.id ?? null;
+      matchWinnerName = winnerTeam === 'blue' ? 'Équipe Bleue' : 'Équipe Rouge';
+      matchWinnerTeam = winnerTeam;
+    }
+  } else {
+    const scoredKiller = killer.id !== victim.id && !killer.eliminated;
+    if (scoredKiller) {
+      killer.score += 1;
+    } else {
+      const survivor = Array.from(room.players.values()).find((p) => !p.eliminated);
+      if (survivor) {
+        survivor.score += 1;
+      }
+    }
+    const topScorer = Array.from(room.players.values()).find((p) => p.score >= TARGET_SCORE) ?? null;
+    if (topScorer) {
+      isMatchWin = true;
+      matchWinnerId = topScorer.id;
+      matchWinnerName = topScorer.name;
+    }
   }
 
-  const isMatchWin = scoredKiller && killer.score >= TARGET_SCORE;
   const scoreboardDurationMs = isMatchWin ? MATCH_END_DURATION_MS : SCOREBOARD_DURATION_MS;
   const summary: RoundEndSummary = {
     roundNumber: room.roundNumber,
@@ -416,8 +721,10 @@ function endRoundByElimination(
     victimName: victim.name,
     weaponKind,
     isHeadshot,
-    matchWinnerId: isMatchWin ? killer.id : null,
-    matchWinnerName: isMatchWin ? killer.name : null,
+    winnerTeam,
+    matchWinnerId,
+    matchWinnerName,
+    matchWinnerTeam,
     replayDurationMs: REPLAY_DURATION_MS,
     scoreboardDurationMs,
   };
@@ -470,8 +777,10 @@ function endRoundByTimeout(room: Room): void {
     victimName: null,
     weaponKind: null,
     isHeadshot: false,
+    winnerTeam: null,
     matchWinnerId: null,
     matchWinnerName: null,
+    matchWinnerTeam: null,
     replayDurationMs: 0,
     scoreboardDurationMs: SCOREBOARD_DURATION_MS,
   };
@@ -542,7 +851,7 @@ function leaveCurrentRoom(ws: WebSocket): void {
   if (room.players.size < 2) {
     clearRoomTimers(room);
     room.roundPhase = 'playing';
-    room.remainingSec = ROUND_DURATION_SEC;
+    room.remainingSec = room.config.roundDurationSec;
     room.lastRoundSummary = null;
     room.hadMultiplayerMatch = false;
     for (const p of room.players.values()) {
@@ -557,6 +866,9 @@ function leaveCurrentRoom(ws: WebSocket): void {
     type: 'player:left',
     playerId: meta.playerId,
     hostId: room.hostId,
+    maxPlayers: room.config.maxPlayers,
+    lobbyStatus: room.lobbyStatus,
+    config: room.config,
     match: serializeMatchState(room),
     players: Array.from(room.players.values()).map(serializePlayer),
   });
@@ -567,12 +879,15 @@ function createInitialPlayer(
   name: string,
   skin: string,
   ws: WebSocket,
+  maxPain: number,
+  team: TeamId | null = null,
 ): ServerPlayer {
   return {
     id,
     name,
     skin,
     spawnSlot: 0,
+    team,
     x: 0,
     y: 0,
     z: 0,
@@ -589,7 +904,7 @@ function createInitialPlayer(
     aiming: false,
     drivingCar: false,
     pain: 0,
-    maxPain: MAX_PLAYER_PAIN,
+    maxPain,
     eliminated: false,
     eliminatedAt: 0,
     score: 0,
@@ -608,7 +923,9 @@ function sendRoomJoinedState(room: Room, self: ServerPlayer): void {
     code: room.code,
     selfId: self.id,
     hostId: room.hostId,
-    maxPlayers: MAX_ROOM_PLAYERS,
+    maxPlayers: room.config.maxPlayers,
+    lobbyStatus: room.lobbyStatus,
+    config: room.config,
     match: serializeMatchState(room),
     carState: { ...room.carState },
     players: Array.from(room.players.values()).map(serializePlayer),
@@ -634,7 +951,9 @@ async function startServer(): Promise<void> {
       exists: true,
       code: room.code,
       playerCount: room.players.size,
-      maxPlayers: MAX_ROOM_PLAYERS,
+      maxPlayers: room.config.maxPlayers,
+      lobbyStatus: room.lobbyStatus,
+      mode: room.config.mode,
     });
   });
 
@@ -722,20 +1041,112 @@ async function startServer(): Promise<void> {
       const meta = socketToMeta.get(ws);
       if (!meta) return;
 
+      if (msg.type === 'matchmaking:join') {
+        const modeRaw = msg.mode;
+        if (modeRaw !== '1v1' && modeRaw !== '2v2' && modeRaw !== '3v3') {
+          sendJson(ws, { type: 'room:error', message: 'Mode de matchmaking invalide.' });
+          return;
+        }
+        const qMode: QueueMode = modeRaw;
+        leaveCurrentRoom(ws);
+        leaveMatchmakingQueue(ws);
+
+        const queue = matchmakingQueues.get(qMode)!;
+        const name = sanitizeName(msg.name);
+        const skin = sanitizeSkin(msg.skin);
+        queue.push({ ws, playerId: meta.playerId, name, skin });
+
+        const requiredCount = getMaxPlayersForMode(qMode);
+        broadcastQueueStatus(qMode);
+
+        if (queue.length >= requiredCount) {
+          const matchedEntries = queue.splice(0, requiredCount);
+          broadcastQueueStatus(qMode);
+
+          const code = generateRoomCode();
+          const config = createDefaultRoomConfig(qMode);
+          const room: Room = {
+            code,
+            hostId: matchedEntries[0].playerId,
+            lobbyStatus: 'in_game',
+            config,
+            players: new Map(),
+            createdAt: Date.now(),
+            roundNumber: 1,
+            roundPhase: 'playing',
+            remainingSec: config.roundDurationSec,
+            lastRoundSummary: null,
+            hadMultiplayerMatch: matchedEntries.length >= 2,
+            carState: createDefaultCarState(),
+            timerInterval: null,
+            phaseTimeout: null,
+            pendingElimTimer: null,
+            pendingElimInfo: null,
+          };
+
+          matchedEntries.forEach((entry, idx) => {
+            const team: TeamId | null = isTeamMode(qMode)
+              ? idx % 2 === 0
+                ? 'blue'
+                : 'red'
+              : null;
+            const p = createInitialPlayer(
+              entry.playerId,
+              entry.name,
+              entry.skin,
+              entry.ws,
+              config.maxPain,
+              team,
+            );
+            room.players.set(p.id, p);
+            const entryMeta = socketToMeta.get(entry.ws);
+            if (entryMeta) {
+              entryMeta.roomCode = code;
+            }
+          });
+
+          syncRoomTeams(room);
+          assignSpawnSlots(room);
+          rooms.set(code, room);
+
+          for (const p of room.players.values()) {
+            sendJson(p.ws, {
+              type: 'matchmaking:matched',
+              mode: qMode,
+              code,
+              config: room.config,
+            });
+            sendRoomJoinedState(room, p);
+          }
+
+          startRound(room, true, true);
+        }
+        return;
+      }
+
+      if (msg.type === 'matchmaking:leave') {
+        leaveMatchmakingQueue(ws, true);
+        return;
+      }
+
       if (msg.type === 'room:create') {
+        leaveMatchmakingQueue(ws);
         leaveCurrentRoom(ws);
         const code = generateRoomCode();
         const name = sanitizeName(msg.name);
         const skin = sanitizeSkin(msg.skin);
-        const player = createInitialPlayer(meta.playerId, name, skin, ws);
+        const config = sanitizeRoomConfig(msg.config, createDefaultRoomConfig('ffa'));
+        const player = createInitialPlayer(meta.playerId, name, skin, ws, config.maxPain, null);
         const room: Room = {
           code,
           hostId: player.id,
+          lobbyStatus: 'waiting',
+          config,
           players: new Map([[player.id, player]]),
           createdAt: Date.now(),
           roundNumber: 1,
           roundPhase: 'playing',
-          remainingSec: ROUND_DURATION_SEC,
+          remainingSec: config.roundDurationSec,
           lastRoundSummary: null,
           hadMultiplayerMatch: false,
           carState: createDefaultCarState(),
@@ -744,6 +1155,7 @@ async function startServer(): Promise<void> {
           pendingElimTimer: null,
           pendingElimInfo: null,
         };
+        syncRoomTeams(room);
         assignSpawnSlots(room);
         rooms.set(code, room);
         meta.roomCode = code;
@@ -752,16 +1164,17 @@ async function startServer(): Promise<void> {
       }
 
       if (msg.type === 'room:join') {
+        leaveMatchmakingQueue(ws);
         const code = sanitizeRoomCode(msg.code);
         const room = rooms.get(code);
         if (!room) {
           sendJson(ws, { type: 'room:error', message: `Salon "${code || '?'}" introuvable.` });
           return;
         }
-        if (room.players.size >= MAX_ROOM_PLAYERS && !room.players.has(meta.playerId)) {
+        if (room.players.size >= room.config.maxPlayers && !room.players.has(meta.playerId)) {
           sendJson(ws, {
             type: 'room:error',
-            message: `Ce salon est complet (${MAX_ROOM_PLAYERS}/${MAX_ROOM_PLAYERS} joueurs).`,
+            message: `Ce salon est complet (${room.config.maxPlayers}/${room.config.maxPlayers} joueurs).`,
           });
           return;
         }
@@ -772,13 +1185,15 @@ async function startServer(): Promise<void> {
         const skin = sanitizeSkin(msg.skin);
         let player = room.players.get(meta.playerId);
         if (!player) {
-          player = createInitialPlayer(meta.playerId, name, skin, ws);
+          player = createInitialPlayer(meta.playerId, name, skin, ws, room.config.maxPain, null);
           room.players.set(player.id, player);
         } else {
           player.name = name;
           player.skin = skin;
           player.ws = ws;
+          player.maxPain = room.config.maxPain;
         }
+        syncRoomTeams(room);
         assignSpawnSlots(room);
         meta.roomCode = code;
         sendRoomJoinedState(room, player);
@@ -787,22 +1202,29 @@ async function startServer(): Promise<void> {
           {
             type: 'player:joined',
             hostId: room.hostId,
+            maxPlayers: room.config.maxPlayers,
+            lobbyStatus: room.lobbyStatus,
+            config: room.config,
             player: serializePlayer(player),
+            players: Array.from(room.players.values()).map(serializePlayer),
           },
           player.id,
         );
 
-        if (room.players.size >= 2 && !room.hadMultiplayerMatch && room.roundPhase === 'playing') {
-          room.hadMultiplayerMatch = true;
-          room.roundNumber = 1;
-          startRound(room, true, true);
-        } else if (room.players.size >= 2 && room.roundPhase === 'playing' && !room.timerInterval) {
-          startRoundTimer(room);
+        if (room.lobbyStatus === 'in_game') {
+          if (room.players.size >= 2 && !room.hadMultiplayerMatch && room.roundPhase === 'playing') {
+            room.hadMultiplayerMatch = true;
+            room.roundNumber = 1;
+            startRound(room, true, true);
+          } else if (room.players.size >= 2 && room.roundPhase === 'playing' && !room.timerInterval) {
+            startRoundTimer(room);
+          }
         }
         return;
       }
 
       if (msg.type === 'room:leave') {
+        leaveMatchmakingQueue(ws);
         leaveCurrentRoom(ws);
         sendJson(ws, { type: 'room:left' });
         return;
@@ -813,6 +1235,77 @@ async function startServer(): Promise<void> {
       if (!room) return;
       const sender = room.players.get(meta.playerId);
       if (!sender) return;
+
+      if (msg.type === 'room:update_config') {
+        if (sender.id !== room.hostId || room.lobbyStatus !== 'waiting') return;
+        const nextConfig = sanitizeRoomConfig(msg.config, room.config);
+        room.config = nextConfig;
+        room.remainingSec = nextConfig.roundDurationSec;
+        for (const p of room.players.values()) {
+          p.maxPain = nextConfig.maxPain;
+          p.pain = 0;
+        }
+        syncRoomTeams(room);
+        assignSpawnSlots(room);
+        broadcastRoom(room, {
+          type: 'room:config_updated',
+          config: room.config,
+          maxPlayers: room.config.maxPlayers,
+          lobbyStatus: room.lobbyStatus,
+          match: serializeMatchState(room),
+          players: Array.from(room.players.values()).map(serializePlayer),
+        });
+        return;
+      }
+
+      if (msg.type === 'player:team') {
+        if (room.lobbyStatus !== 'waiting' || !isTeamMode(room.config.mode)) return;
+        const requested = msg.team === 'blue' || msg.team === 'red' ? msg.team : null;
+        if (!requested) return;
+        const teamCap = Math.max(1, Math.floor(room.config.maxPlayers / 2));
+        const currentInTarget = Array.from(room.players.values()).filter(
+          (p) => p.team === requested && p.id !== sender.id,
+        ).length;
+        if (currentInTarget >= teamCap) {
+          sendJson(ws, {
+            type: 'room:error',
+            message: `L'équipe ${requested === 'blue' ? 'Bleue' : 'Rouge'} est déjà complète.`,
+          });
+          return;
+        }
+        sender.team = requested;
+        broadcastRoom(room, {
+          type: 'room:config_updated',
+          config: room.config,
+          maxPlayers: room.config.maxPlayers,
+          lobbyStatus: room.lobbyStatus,
+          match: serializeMatchState(room),
+          players: Array.from(room.players.values()).map(serializePlayer),
+        });
+        return;
+      }
+
+      if (msg.type === 'room:start_match') {
+        if (sender.id !== room.hostId) return;
+        room.config = {
+          ...room.config,
+          activeItems: resolveActiveItems(room.config),
+        };
+        room.lobbyStatus = 'in_game';
+        room.hadMultiplayerMatch = room.players.size >= 2;
+        room.roundNumber = 1;
+        syncRoomTeams(room);
+        broadcastRoom(room, {
+          type: 'room:started',
+          lobbyStatus: room.lobbyStatus,
+          config: room.config,
+          maxPlayers: room.config.maxPlayers,
+          match: serializeMatchState(room),
+          players: Array.from(room.players.values()).map(serializePlayer),
+        });
+        startRound(room, true, true);
+        return;
+      }
 
       if (msg.type === 'player:rename') {
         sender.name = sanitizeName(msg.name);
@@ -953,7 +1446,7 @@ async function startServer(): Promise<void> {
       }
 
       if (msg.type === 'player:hit') {
-        if (room.roundPhase !== 'playing') return;
+        if (room.lobbyStatus !== 'in_game' || room.roundPhase !== 'playing') return;
         const victimId = typeof msg.victimId === 'string' ? msg.victimId : '';
         const victim = room.players.get(victimId);
         const senderCanStillTrade =
@@ -962,12 +1455,24 @@ async function startServer(): Promise<void> {
             Date.now() - sender.eliminatedAt <= SIMULTANEOUS_ATTACK_GRACE_MS);
         if (!victim || victim.eliminated || victim.drivingCar || !senderCanStillTrade) return;
 
-        const damage = Math.round(clampFinite(msg.damage, 1, MAX_PLAYER_PAIN, 15));
+        if (
+          isTeamMode(room.config.mode) &&
+          sender.id !== victim.id &&
+          sender.team &&
+          victim.team &&
+          sender.team === victim.team
+        ) {
+          return;
+        }
+
+        const roomMaxPain = room.config.maxPain;
+        const damage = Math.round(clampFinite(msg.damage, 1, roomMaxPain, 15));
         const isHeadshot = Boolean(msg.isHeadshot);
         const weaponKind = typeof msg.weaponKind === 'string' ? msg.weaponKind.slice(0, 24) : 'weapon';
 
-        victim.pain = Math.min(MAX_PLAYER_PAIN, victim.pain + damage);
-        const eliminatedNow = victim.pain >= MAX_PLAYER_PAIN;
+        victim.pain = Math.min(roomMaxPain, victim.pain + damage);
+        victim.maxPain = roomMaxPain;
+        const eliminatedNow = victim.pain >= roomMaxPain;
 
         if (eliminatedNow) {
           victim.eliminated = true;
@@ -990,7 +1495,7 @@ async function startServer(): Promise<void> {
           isHeadshot,
           weaponKind,
           pain: victim.pain,
-          maxPain: MAX_PLAYER_PAIN,
+          maxPain: roomMaxPain,
           eliminated: eliminatedNow,
           attackerKills: sender.kills,
           attackerHeadshots: sender.headshots,
@@ -1023,15 +1528,17 @@ async function startServer(): Promise<void> {
       }
 
       if (msg.type === 'player:self_damage') {
-        if (room.roundPhase !== 'playing') return;
+        if (room.lobbyStatus !== 'in_game' || room.roundPhase !== 'playing') return;
         if (sender.eliminated) return;
-        const damage = Math.round(clampFinite(msg.damage, 1, MAX_PLAYER_PAIN, 10));
+        const roomMaxPain = room.config.maxPain;
+        const damage = Math.round(clampFinite(msg.damage, 1, roomMaxPain, 10));
         const weaponKind =
           typeof msg.weaponKind === 'string' && msg.weaponKind.slice(0, 24) === 'minicar'
             ? 'minicar'
             : 'bomb';
-        sender.pain = Math.min(MAX_PLAYER_PAIN, sender.pain + damage);
-        const eliminatedNow = sender.pain >= MAX_PLAYER_PAIN;
+        sender.pain = Math.min(roomMaxPain, sender.pain + damage);
+        sender.maxPain = roomMaxPain;
+        const eliminatedNow = sender.pain >= roomMaxPain;
         if (eliminatedNow) {
           sender.eliminated = true;
           sender.eliminatedAt = Date.now();
@@ -1048,7 +1555,7 @@ async function startServer(): Promise<void> {
           isHeadshot: false,
           weaponKind,
           pain: sender.pain,
-          maxPain: MAX_PLAYER_PAIN,
+          maxPain: roomMaxPain,
           eliminated: eliminatedNow,
           attackerKills: sender.kills,
           attackerHeadshots: sender.headshots,
@@ -1080,6 +1587,7 @@ async function startServer(): Promise<void> {
     });
 
     ws.on('close', () => {
+      leaveMatchmakingQueue(ws);
       leaveCurrentRoom(ws);
     });
   });
