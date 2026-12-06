@@ -174,6 +174,21 @@ export function sanitizeKeyBindings(raw?: Partial<KeyBindings> | null): KeyBindi
   return next;
 }
 
+function isPermissionDeniedError(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = String((error as { code: unknown }).code);
+    if (code.includes('permission-denied')) return true;
+  }
+  if (error instanceof Error && /permission|insufficient/i.test(error.message)) {
+    return true;
+  }
+  return false;
+}
+
+async function waitMs(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function loadOrCreateUserProfile(
   user: User,
   localSeed: {
@@ -198,7 +213,17 @@ export async function loadOrCreateUserProfile(
   try {
     snap = await getDoc(ref);
   } catch (error) {
-    handleFirestoreError(error, OperationType.GET, docPath);
+    if (isPermissionDeniedError(error)) {
+      try {
+        await user.getIdToken(true);
+        await waitMs(250);
+        snap = await getDoc(ref);
+      } catch (retryError) {
+        handleFirestoreError(retryError, OperationType.GET, docPath);
+      }
+    } else {
+      handleFirestoreError(error, OperationType.GET, docPath);
+    }
   }
 
   if (snap.exists()) {
@@ -227,14 +252,26 @@ export async function loadOrCreateUserProfile(
     keyBindings: sanitizeKeyBindings(localSeed.keyBindings),
   };
 
+  const payload = {
+    ...initialProfile,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
   try {
-    await setDoc(ref, {
-      ...initialProfile,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await setDoc(ref, payload);
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, docPath);
+    if (isPermissionDeniedError(error)) {
+      try {
+        await user.getIdToken(true);
+        await waitMs(250);
+        await setDoc(ref, payload);
+      } catch (retryError) {
+        handleFirestoreError(retryError, OperationType.CREATE, docPath);
+      }
+    } else {
+      handleFirestoreError(error, OperationType.CREATE, docPath);
+    }
   }
 
   return { profile: initialProfile, isNew: true };

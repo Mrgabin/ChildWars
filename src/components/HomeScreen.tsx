@@ -1,5 +1,4 @@
-import { useState, type FormEvent } from 'react';
-import { type User } from 'firebase/auth';
+import { useState } from 'react';
 import {
   ArrowRight,
   Check,
@@ -8,32 +7,18 @@ import {
   Gamepad2,
   Heart,
   Keyboard,
-  Lock,
-  LogIn,
-  LogOut,
-  Mail,
   MapPin,
   Play,
   RotateCcw,
-  ShieldCheck,
   Shuffle,
   SlidersHorizontal,
   Swords,
-  UserPlus,
   UserRound,
   Users,
   Volume2,
   X,
   Zap,
 } from 'lucide-react';
-import {
-  formatFirebaseAuthError,
-  registerWithEmail,
-  resendVerificationEmail,
-  signInWithEmail,
-  signInWithGooglePopup,
-  signOutAccount,
-} from '../firebase';
 import { AVAILABLE_SKINS, getSkinOption } from '../game/playerModel';
 import {
   ALL_ROOM_ITEMS,
@@ -57,13 +42,7 @@ export interface KeyActionItem {
   group: 'move' | 'actions';
 }
 
-export type CloudSyncStatus = 'guest' | 'loading' | 'saving' | 'synced' | 'error';
-
 interface HomeScreenProps {
-  user: User | null;
-  authReady: boolean;
-  syncStatus: CloudSyncStatus;
-  syncError: string | null;
   playerName: string;
   playerSkin: string;
   audioVolumes: AudioVolumes;
@@ -82,8 +61,6 @@ interface HomeScreenProps {
   onResetGameSettings: () => void;
   onStartRebind: (action: KeyAction | null) => void;
   onResetKeyBindings: () => void;
-  onPrepareSignupPseudo: (pseudo: string) => void;
-  onForceCloudSave: () => Promise<void>;
   onStartSolo: () => void;
   onStartGuest: () => void;
   onStartMatchmaking: (mode: '1v1' | '2v2' | '3v3') => void;
@@ -96,9 +73,8 @@ interface HomeScreenProps {
   onLeaveLobby: () => void;
 }
 
-type ActiveModal = null | 'arena' | 'multiplayer' | 'settings' | 'account';
+type ActiveModal = null | 'arena' | 'multiplayer' | 'settings';
 type SettingsTab = 'audio' | 'keys' | 'profile';
-type AuthTab = 'login' | 'register';
 
 const MODE_LABELS: Record<MatchMode, string> = {
   '1v1': '1v1 Duel',
@@ -124,10 +100,6 @@ const MAP_OPTIONS: { id: MapId; label: string; subtitle: string }[] = [
 ];
 
 export function HomeScreen({
-  user,
-  authReady,
-  syncStatus,
-  syncError,
   playerName,
   playerSkin,
   audioVolumes,
@@ -146,8 +118,6 @@ export function HomeScreen({
   onResetGameSettings,
   onStartRebind,
   onResetKeyBindings,
-  onPrepareSignupPseudo,
-  onForceCloudSave,
   onStartSolo,
   onStartGuest,
   onStartMatchmaking,
@@ -161,21 +131,9 @@ export function HomeScreen({
 }: HomeScreenProps) {
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('audio');
-  const [authTab, setAuthTab] = useState<AuthTab>('login');
-
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [signupPseudo, setSignupPseudo] = useState(playerName === 'Joueur' ? '' : playerName);
-  const [authBusy, setAuthBusy] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [authNotice, setAuthNotice] = useState<string | null>(null);
-  const [savingManual, setSavingManual] = useState(false);
   const [copiedLobby, setCopiedLobby] = useState<'code' | 'link' | null>(null);
 
   const selectedSkin = getSkinOption(playerSkin);
-  const isEmailPasswordUser = Boolean(
-    user?.providerData?.some((p) => p.providerId === 'password'),
-  );
   const inWaitingLobby = Boolean(mpState.roomCode && mpState.lobbyStatus === 'waiting');
   const isMatchmakingModalOpen = Boolean(mpState.matchmaking.searching || mpState.matchmaking.error);
   const isLobbyHost = Boolean(mpState.selfId && mpState.hostId === mpState.selfId);
@@ -198,113 +156,11 @@ export function HomeScreen({
     window.setTimeout(() => setCopiedLobby(null), 1800);
   };
 
-  const syncLabel = !authReady
-    ? 'Chargement du profil...'
-    : !user
-      ? 'Mode invité · Sauvegarde locale'
-      : syncStatus === 'loading'
-        ? 'Chargement du compte...'
-        : syncStatus === 'saving'
-          ? 'Sauvegarde sur le compte...'
-          : syncStatus === 'error'
-            ? syncError || 'Erreur de synchronisation'
-            : 'Profil sauvegardé sur le compte';
+  const syncLabel = 'Mode invité · Sauvegarde locale';
 
   const closeModal = () => {
     onStartRebind(null);
     setActiveModal(null);
-    setAuthError(null);
-    setAuthNotice(null);
-  };
-
-  const handleEmailAuth = async (e: FormEvent) => {
-    e.preventDefault();
-    setAuthError(null);
-    setAuthNotice(null);
-
-    const trimmedEmail = email.trim();
-    if (!trimmedEmail) {
-      setAuthError('Veuillez saisir une adresse e-mail.');
-      return;
-    }
-    if (password.length < 6) {
-      setAuthError('Le mot de passe doit contenir au moins 6 caractères.');
-      return;
-    }
-
-    setAuthBusy(true);
-    try {
-      if (authTab === 'register') {
-        const chosenPseudo = signupPseudo.trim().slice(0, 16) || playerName || 'Joueur';
-        onPrepareSignupPseudo(chosenPseudo);
-        await registerWithEmail(trimmedEmail, password, chosenPseudo);
-        setAuthNotice('Compte créé et profil initialisé !');
-      } else {
-        await signInWithEmail(trimmedEmail, password);
-        setAuthNotice('Connexion réussie !');
-      }
-      setPassword('');
-    } catch (err) {
-      setAuthError(formatFirebaseAuthError(err));
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const handleGoogleAuth = async () => {
-    setAuthError(null);
-    setAuthNotice(null);
-    setAuthBusy(true);
-    try {
-      await signInWithGooglePopup();
-      setAuthNotice('Connecté avec Google !');
-    } catch (err) {
-      setAuthError(formatFirebaseAuthError(err));
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const handleLogout = async () => {
-    setAuthError(null);
-    setAuthNotice(null);
-    setAuthBusy(true);
-    try {
-      await signOutAccount();
-      setAuthNotice('Vous êtes repassé en mode invité.');
-    } catch (err) {
-      setAuthError(formatFirebaseAuthError(err));
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const handleResendVerification = async () => {
-    if (!user) return;
-    setAuthError(null);
-    setAuthNotice(null);
-    setAuthBusy(true);
-    try {
-      await resendVerificationEmail(user);
-      setAuthNotice(`E-mail de vérification envoyé à ${user.email}.`);
-    } catch (err) {
-      setAuthError(formatFirebaseAuthError(err));
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const handleSaveProfileNow = async () => {
-    setSavingManual(true);
-    setAuthNotice(null);
-    try {
-      await onForceCloudSave();
-      setAuthNotice('Pseudo, skin et réglages sauvegardés !');
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Erreur de sauvegarde.');
-    } finally {
-      setSavingManual(false);
-    }
   };
 
   return (
@@ -333,20 +189,19 @@ export function HomeScreen({
               {playerName || 'Joueur'}
             </div>
             <div className="text-[11px] font-semibold text-sky-200 truncate max-w-[170px]">
-              {user ? user.email || 'Compte connecté' : 'Mode Invité'} · {selectedSkin.label}
+              Mode Invité · {selectedSkin.label}
             </div>
           </div>
           <button
             type="button"
             onClick={() => {
-              setAuthError(null);
-              setAuthNotice(null);
-              setActiveModal('account');
+              setSettingsTab('profile');
+              setActiveModal('settings');
             }}
             className="px-3.5 py-2 rounded-xl bg-[#ffd166] hover:bg-[#ffe08a] text-[#0b1326] font-display font-bold text-xs sm:text-sm border-2 border-[#0a1326] shadow-[0_4px_0_#b77d0b] active:translate-y-0.5 active:shadow-[0_1px_0_#b77d0b] cursor-pointer transition-all duration-150 flex items-center gap-1.5"
           >
             <UserRound className="w-4 h-4" />
-            <span>{user ? 'Mon compte' : 'Connexion'}</span>
+            <span>Profil invité</span>
           </button>
         </div>
       </header>
@@ -480,13 +335,12 @@ export function HomeScreen({
             </div>
           </button>
 
-          {/* Account Space */}
+          {/* Guest Profile Space */}
           <button
             type="button"
             onClick={() => {
-              setAuthError(null);
-              setAuthNotice(null);
-              setActiveModal('account');
+              setSettingsTab('profile');
+              setActiveModal('settings');
             }}
             className="group text-left px-4 py-3.5 rounded-2xl bg-gradient-to-b from-[#fb7185] to-[#e11d48] hover:from-[#fd8ea0] hover:to-[#f43f5e] text-white border-[3px] border-[#0a1326] shadow-[0_7px_0_#881337,inset_0_3px_0_rgba(255,255,255,0.45)] hover:-translate-y-0.5 active:translate-y-1 active:shadow-[0_2px_0_#881337] cursor-pointer transition-all duration-150 flex items-center gap-3"
           >
@@ -495,10 +349,10 @@ export function HomeScreen({
             </div>
             <div className="min-w-0">
               <div className="font-display font-bold text-lg leading-tight drop-shadow-[0_1px_0_rgba(87,8,34,0.6)]">
-                {user ? 'MON PROFIL' : 'COMPTE JOUEUR'}
+                PROFIL INVITÉ
               </div>
               <div className="text-xs font-semibold text-rose-100 truncate">
-                {user ? 'Sauvegarde cloud active' : 'Connexion e-mail ou Google'}
+                Pseudo, skin & sauvegarde locale
               </div>
             </div>
           </button>
@@ -1205,9 +1059,7 @@ export function HomeScreen({
                   Paramètres du joueur
                 </h2>
                 <p className="text-xs text-slate-300">
-                  {user
-                    ? 'Synchronisé automatiquement avec votre compte.'
-                    : 'Sauvegarde locale active (connectez-vous pour synchroniser sur votre compte).'}
+                  Sauvegarde locale active sur cet appareil (mode invité).
                 </p>
               </div>
 
@@ -1545,16 +1397,6 @@ export function HomeScreen({
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
               <div className="text-xs font-semibold text-slate-300">{syncLabel}</div>
               <div className="flex items-center gap-2">
-                {user && (
-                  <button
-                    type="button"
-                    onClick={handleSaveProfileNow}
-                    disabled={savingManual}
-                    className="px-4 py-2 rounded-xl bg-[#34d399] hover:bg-[#5ee7b5] disabled:opacity-60 text-[#05241a] font-display font-bold text-sm border-2 border-[#0a1326] shadow-[0_4px_0_#065f46] cursor-pointer"
-                  >
-                    {savingManual ? 'Sauvegarde...' : 'Sauvegarder sur le compte'}
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={closeModal}
@@ -1564,253 +1406,6 @@ export function HomeScreen({
                 </button>
               </div>
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL: ACCOUNT */}
-      {activeModal === 'account' && (
-        <div className="fixed inset-0 z-40 bg-[#070e1d]/80 flex items-center justify-center p-4 pointer-events-auto">
-          <div className="w-full max-w-md bg-[#142342] border-[4px] border-[#0a1326] rounded-3xl shadow-[0_12px_0_#070d1b] p-6 space-y-4 text-white">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h2 className="font-display font-bold text-2xl text-[#ffd166]">
-                  {user ? 'Mon compte joueur' : 'Compte & Sauvegarde'}
-                </h2>
-                <p className="text-xs text-slate-300 mt-0.5">
-                  {user
-                    ? 'Votre pseudo, vos volumes audio et vos touches sont enregistrés.'
-                    : 'Connectez-vous pour retrouver votre pseudo, vos volumes et vos touches.'}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={closeModal}
-                className="p-2 rounded-xl bg-[#1d325c] hover:bg-[#274174] border-2 border-[#0a1326] cursor-pointer"
-                aria-label="Fermer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {authError && (
-              <div className="rounded-xl bg-[#4c1324] border-2 border-[#fb7185] px-3.5 py-2.5 text-xs font-semibold text-rose-100 leading-relaxed">
-                {authError}
-              </div>
-            )}
-
-            {authNotice && (
-              <div className="rounded-xl bg-[#103b31] border-2 border-[#34d399] px-3.5 py-2.5 text-xs font-semibold text-emerald-100">
-                {authNotice}
-              </div>
-            )}
-
-            {!user ? (
-              <div className="space-y-4">
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAuthTab('login');
-                      setAuthError(null);
-                    }}
-                    className={`py-2 rounded-xl border-2 border-[#0a1326] font-display font-bold text-sm cursor-pointer flex items-center justify-center gap-1.5 ${
-                      authTab === 'login'
-                        ? 'bg-[#ffd166] text-[#0a1326]'
-                        : 'bg-[#1c3159] text-slate-200 hover:bg-[#243e6f]'
-                    }`}
-                  >
-                    <LogIn className="w-4 h-4" />
-                    <span>Connexion</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAuthTab('register');
-                      setAuthError(null);
-                    }}
-                    className={`py-2 rounded-xl border-2 border-[#0a1326] font-display font-bold text-sm cursor-pointer flex items-center justify-center gap-1.5 ${
-                      authTab === 'register'
-                        ? 'bg-[#34d399] text-[#05241a]'
-                        : 'bg-[#1c3159] text-slate-200 hover:bg-[#243e6f]'
-                    }`}
-                  >
-                    <UserPlus className="w-4 h-4" />
-                    <span>Créer un compte</span>
-                  </button>
-                </div>
-
-                <form onSubmit={handleEmailAuth} className="space-y-3">
-                  {authTab === 'register' && (
-                    <label className="block space-y-1">
-                      <span className="text-xs font-bold text-slate-200">
-                        Pseudo (max 16 caractères)
-                      </span>
-                      <div className="relative">
-                        <UserRound className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                        <input
-                          type="text"
-                          maxLength={16}
-                          value={signupPseudo}
-                          onChange={(e) => setSignupPseudo(e.target.value)}
-                          placeholder="Votre pseudo en jeu"
-                          className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-[#0e1930] border-2 border-[#2a4375] text-sm font-semibold text-white focus:outline-none focus:border-[#34d399]"
-                        />
-                      </div>
-                    </label>
-                  )}
-
-                  <label className="block space-y-1">
-                    <span className="text-xs font-bold text-slate-200">Adresse e-mail</span>
-                    <div className="relative">
-                      <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="email"
-                        required
-                        value={email}
-                        onChange={(e) => setEmail(e.target.value)}
-                        placeholder="exemple@mail.com"
-                        className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-[#0e1930] border-2 border-[#2a4375] text-sm font-semibold text-white focus:outline-none focus:border-[#ffd166]"
-                      />
-                    </div>
-                  </label>
-
-                  <label className="block space-y-1">
-                    <span className="text-xs font-bold text-slate-200">Mot de passe</span>
-                    <div className="relative">
-                      <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="password"
-                        required
-                        minLength={6}
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="6 caractères minimum"
-                        className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-[#0e1930] border-2 border-[#2a4375] text-sm font-semibold text-white focus:outline-none focus:border-[#ffd166]"
-                      />
-                    </div>
-                  </label>
-
-                  <button
-                    type="submit"
-                    disabled={authBusy}
-                    className="w-full py-3 rounded-2xl bg-[#ffd166] hover:bg-[#ffe08a] disabled:opacity-60 text-[#0a1326] font-display font-bold text-base border-[3px] border-[#0a1326] shadow-[0_5px_0_#b77d0b] active:translate-y-0.5 cursor-pointer transition-all"
-                  >
-                    {authBusy
-                      ? 'Chargement...'
-                      : authTab === 'register'
-                        ? 'Créer mon compte'
-                        : 'Se connecter'}
-                  </button>
-                </form>
-
-                <div className="relative flex items-center justify-center text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                  <span className="h-px flex-1 bg-[#253c69]" />
-                  <span className="px-3">ou</span>
-                  <span className="h-px flex-1 bg-[#253c69]" />
-                </div>
-
-                <button
-                  type="button"
-                  disabled={authBusy}
-                  onClick={handleGoogleAuth}
-                  className="w-full py-3 rounded-2xl bg-white hover:bg-slate-100 disabled:opacity-60 text-[#0f172a] font-display font-bold text-base border-[3px] border-[#0a1326] shadow-[0_5px_0_#94a3b8] active:translate-y-0.5 cursor-pointer transition-all flex items-center justify-center gap-2.5"
-                >
-                  <svg className="w-5 h-5" viewBox="0 0 24 24" aria-hidden="true">
-                    <path
-                      fill="#EA4335"
-                      d="M12 10.2v3.9h5.5c-.24 1.25-.96 2.31-2.04 3.02l3.3 2.56c1.92-1.77 3.04-4.38 3.04-7.48 0-.72-.06-1.41-.19-2.08H12z"
-                    />
-                    <path
-                      fill="#34A853"
-                      d="M12 22c2.7 0 4.97-.89 6.62-2.42l-3.3-2.56c-.91.61-2.07.98-3.32.98-2.55 0-4.71-1.72-5.48-4.04H3.1v2.64C4.74 19.86 8.11 22 12 22z"
-                    />
-                    <path
-                      fill="#FBBC05"
-                      d="M6.52 13.96A5.98 5.98 0 0 1 6.2 12c0-.68.12-1.34.32-1.96V7.4H3.1A9.97 9.97 0 0 0 2 12c0 1.61.39 3.13 1.1 4.6l3.42-2.64z"
-                    />
-                    <path
-                      fill="#4285F4"
-                      d="M12 6c1.47 0 2.78.5 3.82 1.49l2.86-2.86C16.96 2.98 14.7 2 12 2 8.11 2 4.74 4.14 3.1 7.4l3.42 2.64C7.29 7.72 9.45 6 12 6z"
-                    />
-                  </svg>
-                  <span>Continuer avec Google</span>
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                <div className="rounded-2xl bg-[#0e1930] border-2 border-[#0a1326] p-4 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold uppercase tracking-wider text-[#34d399] flex items-center gap-1.5">
-                      <ShieldCheck className="w-4 h-4" />
-                      <span>Compte actif</span>
-                    </span>
-                    <span className="text-[11px] font-semibold text-slate-300">
-                      {user.email}
-                    </span>
-                  </div>
-
-                  {isEmailPasswordUser && !user.emailVerified && (
-                    <div className="pt-1 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
-                      <span>Adresse e-mail non vérifiée</span>
-                      <button
-                        type="button"
-                        onClick={handleResendVerification}
-                        disabled={authBusy}
-                        className="px-2.5 py-1 rounded-lg bg-[#ffd166] text-[#0a1326] font-bold text-[11px] cursor-pointer"
-                      >
-                        Renvoyer l’e-mail
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                <label className="block space-y-1">
-                  <span className="text-xs font-extrabold uppercase tracking-wider text-[#ffd166]">
-                    Votre pseudo sauvegardé
-                  </span>
-                  <input
-                    type="text"
-                    maxLength={16}
-                    value={playerName}
-                    onChange={(e) => onPlayerNameChange(e.target.value)}
-                    placeholder="Joueur"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#0e1930] border-2 border-[#2a4375] text-sm font-bold text-white focus:outline-none focus:border-[#ffd166]"
-                  />
-                </label>
-
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={handleSaveProfileNow}
-                    disabled={savingManual}
-                    className="flex-1 py-2.5 rounded-xl bg-[#34d399] hover:bg-[#5ee7b5] disabled:opacity-60 text-[#05241a] font-display font-bold text-sm border-2 border-[#0a1326] shadow-[0_4px_0_#065f46] cursor-pointer"
-                  >
-                    {savingManual ? 'Sauvegarde...' : 'Sauvegarder'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSettingsTab('audio');
-                      setActiveModal('settings');
-                    }}
-                    className="px-4 py-2.5 rounded-xl bg-[#a78bfa] hover:bg-[#bba5fc] text-[#140a33] font-display font-bold text-sm border-2 border-[#0a1326] shadow-[0_4px_0_#4c1d95] cursor-pointer"
-                  >
-                    Volumes & Touches
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleLogout}
-                  disabled={authBusy}
-                  className="w-full py-2.5 rounded-xl bg-[#24375f] hover:bg-[#314a7d] text-rose-200 font-bold text-xs border-2 border-[#0a1326] cursor-pointer flex items-center justify-center gap-1.5"
-                >
-                  <LogOut className="w-4 h-4" />
-                  <span>Se déconnecter (passer en mode invité)</span>
-                </button>
-              </div>
-            )}
           </div>
         </div>
       )}

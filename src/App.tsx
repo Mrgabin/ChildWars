@@ -1,20 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { type User } from 'firebase/auth';
 import { AnimatePresence, motion } from 'motion/react';
 import { BasketballBackdrop3D } from './components/BasketballBackdrop3D';
-import {
-  HomeScreen,
-  type CloudSyncStatus,
-} from './components/HomeScreen';
-import {
-  loadOrCreateUserProfile,
-  sanitizeAudioVolumes,
-  sanitizeKeyBindings,
-  sanitizePseudo,
-  sanitizeSkinId,
-  saveUserProfileUpdate,
-  subscribeToAuth,
-} from './firebase';
+import { HomeScreen } from './components/HomeScreen';
 import { DEFAULT_AUDIO_VOLUMES } from './game/audio';
 import { DEFAULT_BOMB_HELD_POSE } from './game/bomb';
 import { DEFAULT_DART_HELD_POSE } from './game/dart';
@@ -191,11 +178,23 @@ function loadSavedPlayerSkin(): string {
   }
 }
 
+function clampVolumeUnit(val: unknown, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.max(0, Math.min(1, Math.round(val * 1000) / 1000));
+}
+
 function loadSavedAudioVolumes(): AudioVolumes {
   try {
     const raw = localStorage.getItem(AUDIO_VOLUMES_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_AUDIO_VOLUMES };
-    return sanitizeAudioVolumes(JSON.parse(raw) as Partial<AudioVolumes>);
+    const parsed = JSON.parse(raw) as Partial<AudioVolumes>;
+    return {
+      ambiance: clampVolumeUnit(parsed?.ambiance, DEFAULT_AUDIO_VOLUMES.ambiance),
+      musique: clampVolumeUnit(parsed?.musique, DEFAULT_AUDIO_VOLUMES.musique),
+      armes: clampVolumeUnit(parsed?.armes, DEFAULT_AUDIO_VOLUMES.armes),
+      objets: clampVolumeUnit(parsed?.objets, DEFAULT_AUDIO_VOLUMES.objets),
+      mouvements: clampVolumeUnit(parsed?.mouvements, DEFAULT_AUDIO_VOLUMES.mouvements),
+    };
   } catch {
     return { ...DEFAULT_AUDIO_VOLUMES };
   }
@@ -303,12 +302,6 @@ export default function App() {
   );
   const [hudState, setHudState] = useState<HudState>(() => createInitialHudState());
 
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-  const [syncStatus, setSyncStatus] = useState<CloudSyncStatus>('guest');
-  const [syncError, setSyncError] = useState<string | null>(null);
-  const [fatalFirestoreError, setFatalFirestoreError] = useState<Error | null>(null);
-
   const [weaponPoses, setWeaponPoses] = useState<
     Record<WeaponKind, { held: HeldPose; aim: HeldPose }>
   >(() => ({
@@ -357,10 +350,6 @@ export default function App() {
   appScreenRef.current = appScreen;
   const activeRoomConfigRef = useRef(activeRoomConfig);
   activeRoomConfigRef.current = activeRoomConfig;
-
-  const pendingSignupPseudoRef = useRef<string | undefined>(undefined);
-  const cloudLoadedForUidRef = useRef<string | null>(null);
-  const lastSavedSnapshotRef = useRef<string>('');
 
   const phaseRef = useRef<GamePhase>(phase);
   phaseRef.current = phase;
@@ -901,146 +890,6 @@ export default function App() {
     setHudState(createInitialHudState(defCfg));
   }, [bindHomeMpCallbacks]);
 
-  const handlePrepareSignupPseudo = useCallback((pseudo: string) => {
-    pendingSignupPseudoRef.current = sanitizePseudo(pseudo, 'Joueur');
-  }, []);
-
-  const forceCloudSave = useCallback(async () => {
-    if (!firebaseUser) return;
-    const payload = {
-      pseudo: sanitizePseudo(playerNameRef.current, 'Joueur'),
-      skin: sanitizeSkinId(playerSkinRef.current),
-      audioVolumes: sanitizeAudioVolumes(audioVolumesRef.current),
-      keyBindings: sanitizeKeyBindings(keyBindingsRef.current),
-    };
-    setSyncStatus('saving');
-    setSyncError(null);
-    try {
-      await saveUserProfileUpdate(firebaseUser.uid, payload);
-      lastSavedSnapshotRef.current = JSON.stringify(payload);
-      setSyncStatus('synced');
-    } catch (err) {
-      const errObj = err instanceof Error ? err : new Error(String(err));
-      setSyncStatus('error');
-      setSyncError(errObj.message);
-      setFatalFirestoreError(errObj);
-      throw errObj;
-    }
-  }, [firebaseUser]);
-
-  useEffect(() => {
-    let active = true;
-    const unsubscribe = subscribeToAuth((user) => {
-      if (!active) return;
-      setAuthReady(true);
-
-      if (!user) {
-        setFirebaseUser(null);
-        cloudLoadedForUidRef.current = null;
-        lastSavedSnapshotRef.current = '';
-        setSyncStatus('guest');
-        setSyncError(null);
-        return;
-      }
-
-      setFirebaseUser(user);
-      setSyncStatus('loading');
-      setSyncError(null);
-
-      const localSeed = {
-        pseudo: playerNameRef.current,
-        skin: playerSkinRef.current,
-        audioVolumes: audioVolumesRef.current,
-        keyBindings: keyBindingsRef.current,
-      };
-      const preferredPseudo = pendingSignupPseudoRef.current;
-      pendingSignupPseudoRef.current = undefined;
-
-      void loadOrCreateUserProfile(user, localSeed, preferredPseudo)
-        .then(({ profile }) => {
-          if (!active) return;
-
-          setPlayerName(profile.pseudo);
-          setPlayerSkin(profile.skin);
-          setAudioVolumes(profile.audioVolumes);
-          setKeyBindings(profile.keyBindings);
-
-          engineRef.current?.setPlayerName(profile.pseudo);
-          engineRef.current?.setPlayerSkin(profile.skin);
-          engineRef.current?.setAudioVolumes(profile.audioVolumes);
-          engineRef.current?.setKeyBindings(profile.keyBindings);
-
-          try {
-            localStorage.setItem(PLAYER_NAME_STORAGE_KEY, profile.pseudo);
-            localStorage.setItem(PLAYER_SKIN_STORAGE_KEY, profile.skin);
-            localStorage.setItem(
-              AUDIO_VOLUMES_STORAGE_KEY,
-              JSON.stringify(profile.audioVolumes),
-            );
-            localStorage.setItem(KEYBIND_STORAGE_KEY, JSON.stringify(profile.keyBindings));
-          } catch {
-            // Ignore localStorage quota failures
-          }
-
-          lastSavedSnapshotRef.current = JSON.stringify({
-            pseudo: profile.pseudo,
-            skin: profile.skin,
-            audioVolumes: profile.audioVolumes,
-            keyBindings: profile.keyBindings,
-          });
-          cloudLoadedForUidRef.current = user.uid;
-          setSyncStatus('synced');
-        })
-        .catch((err) => {
-          if (!active) return;
-          const errObj = err instanceof Error ? err : new Error(String(err));
-          setSyncStatus('error');
-          setSyncError(errObj.message);
-          setFatalFirestoreError(errObj);
-        });
-    });
-
-    return () => {
-      active = false;
-      unsubscribe();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!firebaseUser || cloudLoadedForUidRef.current !== firebaseUser.uid) {
-      return;
-    }
-
-    const payload = {
-      pseudo: sanitizePseudo(playerName, 'Joueur'),
-      skin: sanitizeSkinId(playerSkin),
-      audioVolumes: sanitizeAudioVolumes(audioVolumes),
-      keyBindings: sanitizeKeyBindings(keyBindings),
-    };
-    const serialized = JSON.stringify(payload);
-    if (serialized === lastSavedSnapshotRef.current) {
-      return;
-    }
-
-    const timer = window.setTimeout(() => {
-      setSyncStatus('saving');
-      setSyncError(null);
-      void saveUserProfileUpdate(firebaseUser.uid, payload)
-        .then(() => {
-          lastSavedSnapshotRef.current = serialized;
-          setSyncStatus('synced');
-        })
-        .catch((err) => {
-          const errObj = err instanceof Error ? err : new Error(String(err));
-          setSyncStatus('error');
-          setSyncError(errObj.message);
-          setFatalFirestoreError(errObj);
-        });
-    }, 1200);
-
-    return () => window.clearTimeout(timer);
-  }, [firebaseUser, playerName, playerSkin, audioVolumes, keyBindings]);
-
   useEffect(() => {
     if (appScreen !== 'game') return;
     const container = mountRef.current;
@@ -1143,10 +992,6 @@ export default function App() {
     });
   }, [hudState.multiplayer.players]);
 
-  if (fatalFirestoreError) {
-    throw fatalFirestoreError;
-  }
-
   if (appScreen === 'home') {
     return (
       <div
@@ -1155,10 +1000,6 @@ export default function App() {
       >
         <BasketballBackdrop3D />
         <HomeScreen
-          user={firebaseUser}
-          authReady={authReady}
-          syncStatus={syncStatus}
-          syncError={syncError}
           playerName={playerName}
           playerSkin={playerSkin}
           audioVolumes={audioVolumes}
@@ -1177,8 +1018,6 @@ export default function App() {
           onResetGameSettings={resetGameSettings}
           onStartRebind={setRebindingAction}
           onResetKeyBindings={resetKeyBindings}
-          onPrepareSignupPseudo={handlePrepareSignupPseudo}
-          onForceCloudSave={forceCloudSave}
           onStartSolo={handleStartSoloOrGuest}
           onStartGuest={handleStartSoloOrGuest}
           onStartMatchmaking={handleStartMatchmaking}
