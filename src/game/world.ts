@@ -11,7 +11,7 @@ const diningRoomMapGlob = import.meta.glob('./map/DiningRoom.{glb,GLB}', {
 }) as Record<string, string>;
 const diningRoomMapUrl = Object.values(diningRoomMapGlob)[0] ?? null;
 
-const squidGameMapGlob = import.meta.glob('./map/squidgamemap.{glb,GLB}', {
+const squidGameMapGlob = import.meta.glob('./map/{squidgame,squidgamemap}.{glb,GLB}', {
   eager: true,
   query: '?url',
   import: 'default',

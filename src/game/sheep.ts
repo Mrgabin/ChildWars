@@ -7,12 +7,12 @@ import type { LoadedMap } from './world';
 
 export const DEFAULT_SHEEP_MODEL_POSE: HeldPose = {
   posX: 0,
-  posY: 0,
-  posZ: 0,
+  posY: -0.12,
+  posZ: -0.49,
   rotX: 0,
-  rotY: 0,
+  rotY: -180,
   rotZ: 0,
-  scale: 1,
+  scale: 2.23,
 };
 
 const sheepGlbModules = import.meta.glob('./Objet/utiliter/*sheep*.{glb,GLB}', {
@@ -328,20 +328,23 @@ export function createSheepVisualRig(
 
   if (proto.templateScene) {
     const cloned = proto.templateScene.clone(true);
+    const meshes: THREE.Mesh[] = [];
     cloned.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
-        const mesh = child as THREE.Mesh;
-        mesh.castShadow = !isSoftwareGl;
-        mesh.receiveShadow = true;
-        const ol = new THREE.Mesh(mesh.geometry, proto.outlineMat);
-        ol.visible = false;
-        ol.castShadow = false;
-        ol.receiveShadow = false;
-        ol.raycast = () => {};
-        mesh.add(ol);
-        outlineMeshes.push(ol);
+        meshes.push(child as THREE.Mesh);
       }
     });
+    for (const mesh of meshes) {
+      mesh.castShadow = !isSoftwareGl;
+      mesh.receiveShadow = true;
+      const ol = new THREE.Mesh(mesh.geometry, proto.outlineMat);
+      ol.visible = false;
+      ol.castShadow = false;
+      ol.receiveShadow = false;
+      ol.raycast = () => {};
+      mesh.add(ol);
+      outlineMeshes.push(ol);
+    }
     modelTransformGroup.add(cloned);
     bodyPivot.add(modelTransformGroup);
     root.add(bodyPivot);

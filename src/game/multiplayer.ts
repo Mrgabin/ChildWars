@@ -1,4 +1,5 @@
 import Peer, { type DataConnection } from 'peerjs';
+import { BOMB_VARIANT_IDS, normalizeBombPool } from './bombVariants';
 import { DEFAULT_SKIN_ID, normalizeSkinId } from './playerModel';
 import type { SheepBatchEntry, SheepSlotState } from './sheep';
 import {
@@ -163,6 +164,7 @@ function normalizeRoomConfig(raw: unknown, fallback?: RoomConfig): RoomConfig {
       ...base,
       allowedItems: [...base.allowedItems],
       activeItems: [...base.activeItems],
+      ...(base.kamikazeBombs ? { kamikazeBombs: [...base.kamikazeBombs] } : {}),
     };
   }
   const r = raw as Partial<RoomConfig>;
@@ -203,6 +205,14 @@ function normalizeRoomConfig(raw: unknown, fallback?: RoomConfig): RoomConfig {
         : base.mode === 'kamikaze'
           ? base.mapId
           : 'squidgamemap';
+    const prevBombs =
+      base.mode === 'kamikaze' && base.kamikazeBombs?.length
+        ? base.kamikazeBombs
+        : BOMB_VARIANT_IDS;
+    const kamikazeBombs =
+      r.kamikazeBombs !== undefined
+        ? normalizeBombPool(r.kamikazeBombs, prevBombs)
+        : normalizeBombPool(prevBombs);
     return {
       mode,
       kamikazeTeamSize,
@@ -213,6 +223,7 @@ function normalizeRoomConfig(raw: unknown, fallback?: RoomConfig): RoomConfig {
       randomItemsMode: false,
       allowedItems: ['bomb'],
       activeItems: ['bomb'],
+      kamikazeBombs,
     };
   }
   const mapId: MapId =

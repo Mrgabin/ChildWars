@@ -59,6 +59,29 @@ const ALL_ROOM_ITEMS: RoomItemId[] = [
   'randomProps',
 ];
 
+const ALL_BOMB_VARIANT_IDS: string[] = [
+  'classic',
+  'smoke',
+  'paint',
+  'speed',
+  'slime',
+  'electric',
+  'mega',
+  'cluster',
+  'cryo',
+  'vortex',
+  'bounce',
+  'repulse',
+  'fire',
+  'flash',
+  'toxic',
+  'heal',
+  'seismic',
+  'confetti',
+  'sticky',
+  'chaos',
+];
+
 interface RoomConfig {
   mode: MatchMode;
   kamikazeTeamSize?: KamikazeTeamSize;
@@ -69,6 +92,7 @@ interface RoomConfig {
   randomItemsMode: boolean;
   allowedItems: RoomItemId[];
   activeItems: RoomItemId[];
+  kamikazeBombs?: string[];
 }
 
 function getMaxPlayersForMode(
@@ -151,6 +175,7 @@ function createDefaultRoomConfig(
       randomItemsMode: false,
       allowedItems: ['bomb'],
       activeItems: ['bomb'],
+      kamikazeBombs: [...ALL_BOMB_VARIANT_IDS],
     };
   }
   return {
@@ -204,6 +229,23 @@ function sanitizeItemList(raw: unknown, fallback: RoomItemId[]): RoomItemId[] {
   return out;
 }
 
+function sanitizeKamikazeBombs(
+  raw: unknown,
+  fallback: string[] = ALL_BOMB_VARIANT_IDS,
+): string[] {
+  const validSet = new Set<string>(ALL_BOMB_VARIANT_IDS);
+  const safeFallback = fallback.filter((id, idx, arr) => validSet.has(id) && arr.indexOf(id) === idx);
+  const finalFallback = safeFallback.length > 0 ? safeFallback : [...ALL_BOMB_VARIANT_IDS];
+  if (!Array.isArray(raw)) return [...finalFallback];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && validSet.has(item) && !out.includes(item)) {
+      out.push(item);
+    }
+  }
+  return out.length > 0 ? out : [...finalFallback];
+}
+
 function resolveActiveItems(config: RoomConfig): RoomItemId[] {
   if (config.mode === '1v1_knife') {
     return ['knife'];
@@ -232,6 +274,7 @@ function sanitizeRoomConfig(raw: unknown, prev?: RoomConfig): RoomConfig {
       ...base,
       allowedItems: [...base.allowedItems],
       activeItems: [...base.activeItems],
+      ...(base.kamikazeBombs ? { kamikazeBombs: [...base.kamikazeBombs] } : {}),
     };
   }
   const r = raw as Partial<RoomConfig>;
@@ -262,6 +305,14 @@ function sanitizeRoomConfig(raw: unknown, prev?: RoomConfig): RoomConfig {
       r.mapId,
       base.mode === 'kamikaze' ? base.mapId : 'squidgamemap',
     );
+    const prevBombs =
+      base.mode === 'kamikaze' && base.kamikazeBombs?.length
+        ? base.kamikazeBombs
+        : ALL_BOMB_VARIANT_IDS;
+    const kamikazeBombs =
+      r.kamikazeBombs !== undefined
+        ? sanitizeKamikazeBombs(r.kamikazeBombs, prevBombs)
+        : sanitizeKamikazeBombs(prevBombs);
     return {
       mode,
       kamikazeTeamSize,
@@ -272,6 +323,7 @@ function sanitizeRoomConfig(raw: unknown, prev?: RoomConfig): RoomConfig {
       randomItemsMode: false,
       allowedItems: ['bomb'],
       activeItems: ['bomb'],
+      kamikazeBombs,
     };
   }
   const mapId = sanitizeMapId(r.mapId, base.mapId === 'squidgamemap' ? 'diningroom' : base.mapId);

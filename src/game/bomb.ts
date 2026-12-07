@@ -57,7 +57,6 @@ export class BombProp {
   public state: BombState = 'ground';
   public root = new THREE.Group();
   private meshPivot = new THREE.Group();
-  private fuseLight: THREE.PointLight;
   private fuseGlowMat: THREE.MeshBasicMaterial;
   private fuseGlowMesh: THREE.Mesh;
 
@@ -97,16 +96,13 @@ export class BombProp {
   private constructor() {
     this.root.add(this.meshPivot);
 
-    this.fuseLight = new THREE.PointLight(0xff4d1a, 0, 2.5, 2);
-    this.fuseLight.position.set(0, 0.11, 0);
-    this.meshPivot.add(this.fuseLight);
-
-    const glowGeo = new THREE.SphereGeometry(0.032, 8, 8);
+    const glowGeo = new THREE.SphereGeometry(0.044, 8, 8);
     this.fuseGlowMat = new THREE.MeshBasicMaterial({
       color: 0xff5a1f,
       transparent: true,
       opacity: 0,
       depthWrite: false,
+      blending: THREE.AdditiveBlending,
     });
     this.fuseGlowMesh = new THREE.Mesh(glowGeo, this.fuseGlowMat);
     this.fuseGlowMesh.position.set(0, 0.11, 0);
@@ -249,8 +245,8 @@ export class BombProp {
     raw.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
-        mesh.castShadow = !isSoftwareGl;
-        mesh.receiveShadow = true;
+        mesh.castShadow = !isSoftwareGl && !this.isOneShot;
+        mesh.receiveShadow = !this.isOneShot;
         if (!mesh.userData.__isToonOutline) {
           outlineCandidates.push(mesh);
         }
@@ -273,7 +269,6 @@ export class BombProp {
   public setVariant(variantId: BombVariantId, showVariantName = true): void {
     this.variantId = variantId;
     const def = getBombVariant(variantId);
-    this.fuseLight.color.setHex(def.lightColor);
     this.fuseGlowMat.color.setHex(def.lightColor);
     if (showVariantName) {
       this.label = def.name;
@@ -415,7 +410,6 @@ export class BombProp {
     this.tickAccumulator = 0;
     this.respawnTimer = 0;
     this.setCursorTargeted(false);
-    this.fuseLight.intensity = 0;
     this.fuseGlowMat.opacity = 0;
 
     this.x = this.spawnX;
@@ -506,7 +500,6 @@ export class BombProp {
     this.fuseTimer = 0;
     this.tickAccumulator = 0;
     this.setCursorTargeted(false);
-    this.fuseLight.intensity = 0;
     this.fuseGlowMat.opacity = 0;
     this.root.removeFromParent();
     this.state = 'respawning';
@@ -667,8 +660,8 @@ export class BombProp {
       }
 
       const pulse = 0.5 + 0.5 * Math.sin(performance.now() * (urgent ? 0.036 : 0.016));
-      this.fuseLight.intensity = 0.8 + pulse * 1.8;
-      this.fuseGlowMat.opacity = 0.4 + pulse * 0.6;
+      this.fuseGlowMat.opacity = 0.45 + pulse * 0.55;
+      this.fuseGlowMesh.scale.setScalar(0.85 + pulse * 0.65);
 
       if (this.fuseTimer <= 0) {
         const boomPos = new THREE.Vector3();
@@ -681,7 +674,6 @@ export class BombProp {
         }
         this.armed = false;
         this.stickyAttached = false;
-        this.fuseLight.intensity = 0;
         this.fuseGlowMat.opacity = 0;
         this.root.removeFromParent();
         if (this.isOneShot) {
@@ -694,7 +686,6 @@ export class BombProp {
         return events;
       }
     } else {
-      this.fuseLight.intensity = 0;
       this.fuseGlowMat.opacity = 0;
     }
 
@@ -882,6 +873,14 @@ export class BombProp {
     this.rotVelX += (Math.random() - 0.5) * 10;
     this.rotVelY += (Math.random() - 0.5) * 10;
     this.rotVelZ += (Math.random() - 0.5) * 10;
+    this.grounded = false;
+  }
+
+  public applyVortexPull(ax: number, ay: number, az: number, dt: number): void {
+    if ((this.state !== 'ground' && this.state !== 'thrown') || this.stickyAttached) return;
+    this.vx += ax * dt;
+    this.vy += ay * dt;
+    this.vz += az * dt;
     this.grounded = false;
   }
 

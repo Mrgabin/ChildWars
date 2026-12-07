@@ -233,6 +233,7 @@ function createInitialMultiplayerState(): MultiplayerRoomState {
 function createInitialHudState(roomConfig?: RoomConfig): HudState {
   const cfg = roomConfig ?? createDefaultRoomConfig('ffa');
   const hasKnife = cfg.activeItems.includes('knife');
+  const hasStartNerf = cfg.mode === 'kamikaze';
   return {
     pointerLocked: false,
     loaded: false,
@@ -248,10 +249,10 @@ function createInitialHudState(roomConfig?: RoomConfig): HudState {
     crouching: false,
     sprinting: false,
     activeSlot: 1,
-    slot1Label: hasKnife ? 'Couteau' : null,
+    slot1Label: hasKnife ? 'Couteau' : hasStartNerf ? 'Pistolet Nerf' : null,
     slot2Label: null,
-    heldWeaponKind: hasKnife ? 'knife' : null,
-    heldItemLabel: hasKnife ? 'Couteau' : null,
+    heldWeaponKind: hasKnife ? 'knife' : hasStartNerf ? 'nerfgun' : null,
+    heldItemLabel: hasKnife ? 'Couteau' : hasStartNerf ? 'Pistolet Nerf' : null,
     pickupPromptLabel: null,
     calibratingGun: false,
     calibratingProp: false,
@@ -262,8 +263,8 @@ function createInitialHudState(roomConfig?: RoomConfig): HudState {
     heldPropSizeMeters: 0,
     aimingGun: false,
     aimMode: DEFAULT_GAME_SETTINGS.aimMode,
-    waterGunAmmo: 40,
-    waterGunMaxAmmo: 40,
+    waterGunAmmo: hasStartNerf ? 1 : 40,
+    waterGunMaxAmmo: hasStartNerf ? 1 : 40,
     reloadingWaterGun: false,
     bombArmed: false,
     bombFuseRemaining: 0,
@@ -1169,7 +1170,6 @@ export default function App() {
           onResetKeyBindings={resetKeyBindings}
           onStartSolo={handleStartSoloOrGuest}
           onStartSoloKamikaze={handleStartSoloKamikaze}
-          onStartGuest={handleStartSoloOrGuest}
           onStartMatchmaking={handleStartMatchmaking}
           onCancelMatchmaking={handleCancelMatchmaking}
           onCreateWaitingRoom={handleCreateWaitingRoom}
@@ -2830,7 +2830,7 @@ export default function App() {
                       : hudState.heldWeaponKind === 'knife'
                         ? `Couteau · [Clic G] Couper · ${hudState.slot2Label ? `[${keyBindings.slot2.label}] ${hudState.slot2Label}` : `[${keyBindings.slot2.label}] Mains vides · [${keyBindings.pickup.label}] Ramasser`} · [${keyBindings.calibrate.label}] Ajuster · Échap Pause`
                         : hudState.heldWeaponKind === 'bomb'
-                          ? `${hudState.heldItemLabel ?? 'Grenade'} · ${hudState.bombArmed ? '[Clic G] Lancer' : '[Clic G] Dégoupiller'}${hudState.kamikazeHud.enabled ? ` · [Molette / ${keyBindings.reload.label}] Changer bombe` : hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''} · [${keyBindings.drop.label}] Lâcher · [${keyBindings.calibrate.label}] Ajuster`
+                          ? `${hudState.heldItemLabel ?? 'Grenade'} · ${hudState.bombArmed ? '[Clic G] Lancer' : '[Clic G] Dégoupiller'}${hudState.kamikazeHud.enabled ? ` · [Molette / ${keyBindings.reload.label}] Changer bombe` : ''}${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''}${hudState.kamikazeHud.enabled ? '' : ` · [${keyBindings.drop.label}] Lâcher`} · [${keyBindings.calibrate.label}] Ajuster`
                           : hudState.heldWeaponKind === 'dart'
                             ? `Fléchette (1 lancer) · [Clic G] Lancer${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''} · [${keyBindings.drop.label}] Lâcher · [${keyBindings.calibrate.label}] Ajuster`
                             : hudState.heldWeaponKind === 'minicar'
@@ -2838,7 +2838,7 @@ export default function App() {
                               : hudState.heldWeaponKind === 'watergun' ||
                                   hudState.heldWeaponKind === 'woodgun' ||
                                   hudState.heldWeaponKind === 'nerfgun'
-                                ? `${hudState.aimingGun ? 'Visée active' : hudState.heldItemLabel} · [Clic G] Tirer · [Clic D] Viser (${hudState.aimMode === 'hold' ? 'Maintenir' : 'Basculer'}) · [${keyBindings.reload.label}] Recharger · [${keyBindings.drop.label}] Lâcher${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''}`
+                                ? `${hudState.aimingGun ? 'Visée active' : hudState.heldItemLabel} · [Clic G] Tirer · [Clic D] Viser (${hudState.aimMode === 'hold' ? 'Maintenir' : 'Basculer'}) · [${keyBindings.reload.label}] Recharger${hudState.activeSlot === 1 ? (hudState.slot2Label ? ` · [${keyBindings.slot2.label}] ${hudState.slot2Label}` : '') : ` · [${keyBindings.drop.label}] Lâcher${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''}`}`
                                 : hudState.heldItemLabel
                                   ? `${hudState.heldItemLabel} en main · [Clic G] Lancer · [${keyBindings.drop.label}] Lâcher${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''} · [${keyBindings.calibrate.label}] Taille`
                                   : hudState.ridingSheep

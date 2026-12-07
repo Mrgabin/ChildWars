@@ -11,6 +11,7 @@ export interface PlayerInput {
   jumpJustPressed: boolean;
   yaw: number;     // radians
   speedMultiplier?: number;
+  jumpMultiplier?: number;
 }
 
 export interface StepEvent {
@@ -248,7 +249,10 @@ export class FirstPersonController {
     }
 
     if (this.jumpBufferTimer > 0 && this.coyoteTimer > 0) {
-      this.vy = FirstPersonController.JUMP_VELOCITY * (this.ridingSheep ? 1.42 : 1.0);
+      this.vy =
+        FirstPersonController.JUMP_VELOCITY *
+        (this.ridingSheep ? 1.42 : 1.0) *
+        (input.jumpMultiplier ?? 1);
       this.grounded = false;
       this.coyoteTimer = 0;
       this.jumpBufferTimer = 0;

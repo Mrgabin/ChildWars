@@ -235,6 +235,15 @@ export class KnifeProp {
     this.grounded = false;
   }
 
+  public applyVortexPull(ax: number, ay: number, az: number, dt: number): void {
+    if (this.state !== 'ground') return;
+    this.vx += ax * dt;
+    this.vy += ay * dt;
+    this.vz += az * dt;
+    this.angVel += (Math.random() - 0.5) * 3 * dt;
+    this.grounded = false;
+  }
+
   public drop(
     scene: THREE.Scene,
     camera: THREE.Camera,

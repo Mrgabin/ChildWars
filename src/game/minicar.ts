@@ -1655,6 +1655,14 @@ export class MiniCarProp {
     this.grounded = false;
   }
 
+  public applyVortexPull(ax: number, ay: number, az: number, dt: number): void {
+    if (this.state !== 'ground') return;
+    this.vx += ax * dt * 0.75;
+    this.vy += ay * dt * 0.75;
+    this.vz += az * dt * 0.75;
+    this.grounded = false;
+  }
+
   public dispose(): void {
     this.root.removeFromParent();
     for (const d of this.disposables) {

@@ -17,8 +17,13 @@ import {
   Users,
   Volume2,
   X,
-  Zap,
 } from 'lucide-react';
+import {
+  BOMB_VARIANT_IDS,
+  BOMB_VARIANTS,
+  normalizeBombPool,
+  type BombVariantId,
+} from '../game/bombVariants';
 import { AVAILABLE_SKINS, getSkinOption } from '../game/playerModel';
 import {
   ALL_ROOM_ITEMS,
@@ -66,7 +71,6 @@ interface HomeScreenProps {
   onResetKeyBindings: () => void;
   onStartSolo: () => void;
   onStartSoloKamikaze: () => void;
-  onStartGuest: () => void;
   onStartMatchmaking: (mode: QueueMode) => void;
   onCancelMatchmaking: () => void;
   onCreateWaitingRoom: () => void;
@@ -139,7 +143,6 @@ export function HomeScreen({
   onResetKeyBindings,
   onStartSolo,
   onStartSoloKamikaze,
-  onStartGuest,
   onStartMatchmaking,
   onCancelMatchmaking,
   onCreateWaitingRoom,
@@ -307,7 +310,7 @@ export function HomeScreen({
           <button
             type="button"
             onClick={() => setActiveModal('multiplayer')}
-            className="group text-left px-4 py-3.5 rounded-2xl bg-gradient-to-b from-[#38bdf8] to-[#0284c7] hover:from-[#5cd0ff] hover:to-[#0ea5e9] text-white border-[3px] border-[#0a1326] shadow-[0_7px_0_#074f78,inset_0_3px_0_rgba(255,255,255,0.45)] hover:-translate-y-0.5 active:translate-y-1 active:shadow-[0_2px_0_#074f78] cursor-pointer transition-all duration-150 flex items-center gap-3"
+            className="sm:col-span-2 group text-left px-4 py-3.5 rounded-2xl bg-gradient-to-b from-[#38bdf8] to-[#0284c7] hover:from-[#5cd0ff] hover:to-[#0ea5e9] text-white border-[3px] border-[#0a1326] shadow-[0_7px_0_#074f78,inset_0_3px_0_rgba(255,255,255,0.45)] hover:-translate-y-0.5 active:translate-y-1 active:shadow-[0_2px_0_#074f78] cursor-pointer transition-all duration-150 flex items-center gap-3"
           >
             <div className="w-10 h-10 rounded-xl bg-[#e0f2fe] border-2 border-[#0a1326] flex items-center justify-center shrink-0">
               <Users className="w-5 h-5 text-[#0369a1]" />
@@ -318,25 +321,6 @@ export function HomeScreen({
               </div>
               <div className="text-xs font-semibold text-sky-100 truncate">
                 Salon privé & règles sur mesure
-              </div>
-            </div>
-          </button>
-
-          {/* Guest Mode */}
-          <button
-            type="button"
-            onClick={onStartGuest}
-            className="group text-left px-4 py-3.5 rounded-2xl bg-gradient-to-b from-[#34d399] to-[#059669] hover:from-[#5ee7b5] hover:to-[#10b981] text-[#05241a] border-[3px] border-[#0a1326] shadow-[0_7px_0_#065f46,inset_0_3px_0_rgba(255,255,255,0.45)] hover:-translate-y-0.5 active:translate-y-1 active:shadow-[0_2px_0_#065f46] cursor-pointer transition-all duration-150 flex items-center gap-3"
-          >
-            <div className="w-10 h-10 rounded-xl bg-[#d1fae5] border-2 border-[#0a1326] flex items-center justify-center shrink-0">
-              <Zap className="w-5 h-5 text-[#047857]" />
-            </div>
-            <div className="min-w-0">
-              <div className="font-display font-bold text-lg leading-tight">
-                MODE INVITÉ
-              </div>
-              <div className="text-xs font-bold text-[#064e3b] truncate">
-                Lancer sans créer de compte
               </div>
             </div>
           </button>
@@ -587,6 +571,7 @@ export function HomeScreen({
                                 roundDurationSec: 300,
                                 randomItemsMode: false,
                                 allowedItems: ['bomb'],
+                                kamikazeBombs: normalizeBombPool(mpState.config.kamikazeBombs),
                               });
                             } else {
                               const restoreItems =
@@ -741,8 +726,53 @@ export function HomeScreen({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
                       <Swords className="w-3.5 h-3.5 text-[#a78bfa]" />
-                      <span>Objets & armes autorisés</span>
+                      <span>{isKamikazeMode ? 'Bombes actives en Kamikaze' : 'Objets & armes autorisés'}</span>
                     </div>
+                    {isLobbyHost && isKamikazeMode && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateRoomConfig({
+                              kamikazeBombs: [...BOMB_VARIANT_IDS],
+                            })
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-[#17284b] hover:bg-[#1e3562] border border-[#2b4578] text-[11px] font-bold text-slate-200 cursor-pointer"
+                        >
+                          Toutes (20)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateRoomConfig({
+                              kamikazeBombs: [
+                                'classic',
+                                'mega',
+                                'cluster',
+                                'fire',
+                                'seismic',
+                                'repulse',
+                                'sticky',
+                              ],
+                            })
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-[#17284b] hover:bg-[#1e3562] border border-[#2b4578] text-[11px] font-bold text-rose-200 cursor-pointer"
+                        >
+                          Explosives
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateRoomConfig({
+                              kamikazeBombs: ['classic'],
+                            })
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-[#17284b] hover:bg-[#1e3562] border border-[#2b4578] text-[11px] font-bold text-amber-200 cursor-pointer"
+                        >
+                          Classique seule
+                        </button>
+                      </div>
+                    )}
                     {isLobbyHost && !isKnifeOnlyMode && !isKamikazeMode && (
                       <div className="flex flex-wrap items-center gap-1.5">
                         <button
@@ -794,9 +824,59 @@ export function HomeScreen({
                       Mode 1v1 Couteau : carte Terrain Basketball et couteau uniquement pour les deux joueurs.
                     </div>
                   ) : isKamikazeMode ? (
-                    <div className="px-3 py-2.5 rounded-xl bg-[#3d1426] border border-[#fb7185] text-xs font-semibold text-rose-100 leading-relaxed">
-                      Mode Kamikaze (20 bombes spéciales) : 3 bombes aléatoires au départ + largage toutes les 7s qui s’accélère vers la fin des 5 min (+2, +3, +4 bombes) !
-                    </div>
+                    (() => {
+                      const selectedBombs = normalizeBombPool(mpState.config.kamikazeBombs);
+                      return (
+                        <div className="space-y-2">
+                          <div className="px-3 py-2 rounded-xl bg-[#3d1426] border border-[#fb7185] text-[11px] font-semibold text-rose-100 leading-relaxed flex flex-wrap items-center justify-between gap-2">
+                            <span>
+                              Pistolet Nerf [1] + 3 bombes au départ et largage toutes les 7s parmi ta sélection.
+                            </span>
+                            <span className="font-mono font-bold text-[#ffd166] shrink-0">
+                              {selectedBombs.length}/{BOMB_VARIANT_IDS.length} bombes actives
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 max-h-48 overflow-y-auto pr-1">
+                            {BOMB_VARIANT_IDS.map((bombId: BombVariantId) => {
+                              const def = BOMB_VARIANTS[bombId];
+                              const enabled = selectedBombs.includes(bombId);
+                              const isLastActive = enabled && selectedBombs.length <= 1;
+                              return (
+                                <button
+                                  key={bombId}
+                                  type="button"
+                                  title={def.shortEffect}
+                                  disabled={!isLobbyHost || isLastActive}
+                                  onClick={() => {
+                                    const next = enabled
+                                      ? selectedBombs.filter((id) => id !== bombId)
+                                      : [...selectedBombs, bombId];
+                                    if (next.length === 0) return;
+                                    onUpdateRoomConfig({
+                                      kamikazeBombs: next,
+                                    });
+                                  }}
+                                  className={`px-2 py-1.5 rounded-xl border-2 text-left text-[11px] font-bold transition-colors flex items-center justify-between gap-1.5 ${
+                                    enabled
+                                      ? 'bg-[#2a1329] border-[#fb7185] text-rose-50'
+                                      : 'bg-[#161f38] border-[#263759] text-slate-400 line-through'
+                                  } disabled:opacity-75 disabled:cursor-not-allowed cursor-pointer`}
+                                >
+                                  <span className="flex items-center gap-1.5 min-w-0">
+                                    <span
+                                      className="w-2.5 h-2.5 rounded-full shrink-0 border border-black/40"
+                                      style={{ backgroundColor: def.colorHex }}
+                                    />
+                                    <span className="truncate">{def.name}</span>
+                                  </span>
+                                  <span className="text-[10px] shrink-0">{enabled ? 'ON' : 'BAN'}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()
                   ) : mpState.config.randomItemsMode ? (
                     <div className="px-3 py-2.5 rounded-xl bg-[#1b163d] border border-[#7c3aed] text-xs font-semibold text-violet-100">
                       Mode aléatoire actif : une sélection surprise d’armes et d’objets sera tirée au sort au lancement de la partie.

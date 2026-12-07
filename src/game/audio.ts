@@ -97,6 +97,7 @@ export class SoundEngine {
   private lastNerfShootIndex = -1;
   private unlocked = false;
   private ambientDesired = false;
+  private pendingWhistle = false;
   private disposed = false;
   private currentMode: MovementAudioMode = 'idle';
 
@@ -315,6 +316,25 @@ export class SoundEngine {
           void this.decodeCachedUrl(url);
         }
       }
+      if (this.pendingWhistle) {
+        if (ctx.state === 'running') {
+          this.pendingWhistle = false;
+          this.playWhistle();
+        } else {
+          ctx
+            .resume()
+            .then(() => {
+              if (!this.disposed && this.pendingWhistle && ctx.state === 'running') {
+                this.pendingWhistle = false;
+                this.playWhistle();
+              }
+            })
+            .catch(() => {});
+        }
+      }
+    } else if (this.pendingWhistle) {
+      this.pendingWhistle = false;
+      this.playWhistle();
     }
 
     if (this.unlocked) return;
@@ -731,7 +751,67 @@ export class SoundEngine {
   }
 
   public playWhistle(): void {
-    this.playDecodedOrFallback(whistleblowUrl, Math.max(this.volumes.armes, this.volumes.objets));
+    const vol = Math.max(0, Math.min(1, Math.max(this.volumes.armes, this.volumes.objets)));
+    if (vol <= 0.001 || this.disposed) {
+      this.pendingWhistle = false;
+      return;
+    }
+
+    const ctx = this.ensureSfxContext();
+    const buffer = this.decodedBuffers.get(whistleblowUrl);
+    if (ctx && buffer) {
+      if (ctx.state === 'running') {
+        this.pendingWhistle = false;
+        const src = ctx.createBufferSource();
+        src.buffer = buffer;
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(vol, ctx.currentTime);
+        src.connect(gain);
+        gain.connect(ctx.destination);
+        src.start(0);
+        return;
+      }
+      this.pendingWhistle = true;
+      ctx
+        .resume()
+        .then(() => {
+          if (!this.disposed && this.pendingWhistle && ctx.state === 'running') {
+            this.pendingWhistle = false;
+            this.playWhistle();
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+
+    if (ctx && !this.decodedBuffers.has(whistleblowUrl)) {
+      void this.decodeCachedUrl(whistleblowUrl);
+    }
+
+    let pool = this.fallbackOneShots.get(whistleblowUrl);
+    if (!pool) {
+      pool = Array.from({ length: 4 }, () => this.createTrack(whistleblowUrl, false, vol));
+      this.fallbackOneShots.set(whistleblowUrl, pool);
+    }
+    let chosen = pool.find((el) => el.paused || el.ended);
+    if (!chosen) {
+      const idx = this.fallbackCursor.get(whistleblowUrl) ?? 0;
+      chosen = pool[idx % pool.length];
+      this.fallbackCursor.set(whistleblowUrl, idx + 1);
+    }
+    chosen.volume = vol;
+    chosen.currentTime = 0;
+    const p = chosen.play();
+    if (p && typeof p.then === 'function') {
+      this.pendingWhistle = false;
+      p.catch(() => {
+        if (!this.disposed) {
+          this.pendingWhistle = true;
+        }
+      });
+    } else {
+      this.pendingWhistle = false;
+    }
   }
 
   public playNerfShoot(): void {
@@ -849,8 +929,9 @@ export class SoundEngine {
     });
   }
 
-  public playBombVariantExplosion(variantId: BombVariantId): void {
+  public playBombVariantExplosion(variantId: BombVariantId, forceBombSound = false): void {
     if (
+      forceBombSound ||
       variantId === 'classic' ||
       variantId === 'mega' ||
       variantId === 'cluster' ||

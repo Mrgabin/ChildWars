@@ -714,6 +714,15 @@ export class RandomProp {
     this.grounded = false;
   }
 
+  public applyVortexPull(ax: number, ay: number, az: number, dt: number): void {
+    if (this.state !== 'ground') return;
+    const massScale = THREE.MathUtils.clamp(0.24 / Math.max(0.08, this.radius), 0.4, 1.35);
+    this.vx += ax * massScale * dt;
+    this.vy += ay * massScale * dt;
+    this.vz += az * massScale * dt;
+    this.grounded = false;
+  }
+
   public addAttachedDecal(
     mesh: THREE.Mesh,
     geometry: THREE.BufferGeometry,

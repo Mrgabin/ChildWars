@@ -36,6 +36,8 @@ interface RemotePlayerEntry {
   renderZ: number;
   renderYaw: number;
   renderPitch: number;
+  slimeUntil: number;
+  cryoUntil: number;
 }
 
 interface HitSpark {
@@ -380,6 +382,8 @@ export class RemotePlayerManager {
       renderZ: snapshot.z,
       renderYaw: snapshot.yaw,
       renderPitch: snapshot.pitch,
+      slimeUntil: 0,
+      cryoUntil: 0,
     });
   }
 
@@ -494,7 +498,33 @@ export class RemotePlayerManager {
     }
   }
 
-  public update(dt: number): void {
+  public markBombStatusEffect(
+    variantId: 'slime' | 'cryo',
+    origin: THREE.Vector3,
+    radius: number,
+  ): void {
+    const now = performance.now();
+    const durationMs = variantId === 'slime' ? 2800 : 2800;
+    const rSq = radius * radius;
+    for (const entry of this.entries.values()) {
+      const dx = entry.renderX - origin.x;
+      const dy = entry.renderY + 0.9 - origin.y;
+      const dz = entry.renderZ - origin.z;
+      if (dx * dx + dy * dy + dz * dz <= rSq) {
+        if (variantId === 'slime') {
+          entry.slimeUntil = Math.max(entry.slimeUntil, now + durationMs);
+        } else {
+          entry.cryoUntil = Math.max(entry.cryoUntil, now + durationMs);
+        }
+      }
+    }
+  }
+
+  public update(
+    dt: number,
+    sampleZones?: (x: number, y: number, z: number) => { inSlime: boolean; inCryo: boolean },
+  ): void {
+    const now = performance.now();
     const posAlpha = 1 - Math.exp(-18 * dt);
     for (const entry of this.entries.values()) {
       const s = entry.snapshot;
@@ -514,6 +544,14 @@ export class RemotePlayerManager {
       entry.rig.root.visible = !s.drivingCar;
       entry.rig.root.position.set(entry.renderX, entry.renderY, entry.renderZ);
       entry.rig.root.rotation.y = entry.renderYaw;
+
+      const zoneFlags = sampleZones ? sampleZones(entry.renderX, entry.renderY, entry.renderZ) : null;
+      entry.rig.setSlimeEncased(
+        !s.eliminated && !s.drivingCar && (Boolean(zoneFlags?.inSlime) || now < entry.slimeUntil),
+      );
+      entry.rig.setCryoEncased(
+        !s.eliminated && !s.drivingCar && (Boolean(zoneFlags?.inCryo) || now < entry.cryoUntil),
+      );
 
       const horizSpeed = Math.hypot(s.vx, s.vz);
       entry.rig.updateAnimation(

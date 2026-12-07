@@ -1,4 +1,4 @@
-import type { BombVariantId } from './bombVariants';
+import { BOMB_VARIANT_IDS, type BombVariantId } from './bombVariants';
 
 export type GamePhase = 'playing' | 'paused';
 
@@ -155,6 +155,7 @@ export interface RoomConfig {
   randomItemsMode: boolean;
   allowedItems: RoomItemId[];
   activeItems: RoomItemId[];
+  kamikazeBombs?: BombVariantId[];
 }
 
 export function getMaxPlayersForMode(
@@ -223,6 +224,7 @@ export function createDefaultRoomConfig(
       randomItemsMode: false,
       allowedItems: ['bomb'],
       activeItems: ['bomb'],
+      kamikazeBombs: [...BOMB_VARIANT_IDS],
     };
   }
   return {

@@ -34,8 +34,8 @@ export class ToothpickSystem {
   private stuck: StuckToothpick[] = [];
   private disposables: { dispose: () => void }[] = [];
 
-  private static readonly MAX_FLYING = 140;
-  private static readonly MAX_STUCK = 120;
+  private static readonly MAX_FLYING = 64;
+  private static readonly MAX_STUCK = 70;
   private static readonly SPEED = 34;
   private static readonly GRAVITY = -9.5;
 
@@ -60,7 +60,7 @@ export class ToothpickSystem {
     raw.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
-        mesh.castShadow = !isSoftwareGl;
+        mesh.castShadow = false;
         mesh.receiveShadow = true;
         mesh.raycast = () => {};
         sourceMeshes.push(mesh);

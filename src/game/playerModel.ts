@@ -116,12 +116,12 @@ export const DEFAULT_CHARACTER_POSE: HeldPose = {
 
 export const DEFAULT_SHEEP_RIDER_POSE: HeldPose = {
   posX: 0,
-  posY: 0.42,
+  posY: 0.2,
   posZ: 0,
   rotX: 0,
   rotY: 0,
   rotZ: 0,
-  scale: 1,
+  scale: 1.63,
 };
 
 export interface RigBoneLayout {
@@ -210,6 +210,8 @@ export interface PlayerRigInstance {
   setPose: (pose: HeldPose) => void;
   setSheepRiderPose: (pose: HeldPose) => void;
   setSheepModelPose: (pose: HeldPose) => void;
+  setSlimeEncased: (active: boolean) => void;
+  setCryoEncased: (active: boolean) => void;
   dispose: () => void;
 }
 
@@ -979,6 +981,83 @@ export function createPlayerRigInstance(
   nameSprite.raycast = () => {};
   root.add(nameSprite);
 
+  // Gelatinous slime encasement ball (lazy-created on first slime hit)
+  let slimeGroup: THREE.Group | null = null;
+  let slimeOuterMat: THREE.MeshStandardMaterial | null = null;
+  let slimeInnerMat: THREE.MeshStandardMaterial | null = null;
+  let slimeActive = false;
+  let cryoMesh: THREE.Mesh | null = null;
+  let cryoMat: THREE.MeshStandardMaterial | null = null;
+  let cryoActive = false;
+
+  const ensureSlimeVisual = () => {
+    if (slimeGroup) return;
+    slimeGroup = new THREE.Group();
+    slimeGroup.position.set(0, 0.92, 0);
+    slimeOuterMat = new THREE.MeshStandardMaterial({
+      color: 0x84cc16,
+      emissive: 0x4d7c0f,
+      emissiveIntensity: 0.45,
+      roughness: 0.08,
+      metalness: 0.04,
+      transparent: true,
+      opacity: 0.48,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const outerBlob = new THREE.Mesh(SHARED_SLIME_BLOB_GEO, slimeOuterMat);
+    outerBlob.scale.set(0.76, 1.08, 0.76);
+    outerBlob.raycast = () => {};
+    slimeGroup.add(outerBlob);
+
+    slimeInnerMat = new THREE.MeshStandardMaterial({
+      color: 0xd9f99d,
+      emissive: 0x84cc16,
+      emissiveIntensity: 0.55,
+      roughness: 0.1,
+      transparent: true,
+      opacity: 0.65,
+      depthWrite: false,
+    });
+    const bubbleOffsets: [number, number, number, number][] = [
+      [0.34, 0.45, 0.22, 0.13],
+      [-0.36, -0.22, 0.28, 0.16],
+      [0.24, -0.45, -0.32, 0.11],
+      [-0.28, 0.52, -0.26, 0.12],
+      [0.05, 0.12, 0.46, 0.10],
+    ];
+    for (const [bx, by, bz, br] of bubbleOffsets) {
+      const b = new THREE.Mesh(SHARED_SLIME_BUBBLE_GEO, slimeInnerMat);
+      b.position.set(bx, by, bz);
+      b.scale.setScalar(br);
+      b.raycast = () => {};
+      slimeGroup.add(b);
+    }
+    slimeGroup.visible = false;
+    root.add(slimeGroup);
+  };
+
+  const ensureCryoVisual = () => {
+    if (cryoMesh) return;
+    cryoMat = new THREE.MeshStandardMaterial({
+      color: 0xbae6fd,
+      emissive: 0x38bdf8,
+      emissiveIntensity: 0.45,
+      roughness: 0.12,
+      metalness: 0.18,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false,
+      flatShading: true,
+    });
+    cryoMesh = new THREE.Mesh(SHARED_CRYO_CRYSTAL_GEO, cryoMat);
+    cryoMesh.position.set(0, 0.92, 0);
+    cryoMesh.scale.set(0.74, 1.05, 0.74);
+    cryoMesh.raycast = () => {};
+    cryoMesh.visible = false;
+    root.add(cryoMesh);
+  };
+
   let lastTagKey = '';
   const updateNameTag = (
     name: string,
@@ -1056,6 +1135,26 @@ export function createPlayerRigInstance(
       return;
     }
     root.visible = true;
+
+    if (slimeGroup) {
+      slimeGroup.visible = slimeActive;
+      if (slimeActive) {
+        const t = performance.now() * 0.006;
+        const wx = 1 + Math.sin(t) * 0.09;
+        const wy = 1 - Math.sin(t * 1.15) * 0.08;
+        const wz = 1 + Math.cos(t * 0.9) * 0.09;
+        slimeGroup.scale.set(wx, wy, wz);
+        slimeGroup.position.y = (crouching ? 0.62 : 0.92) + Math.sin(t * 1.4) * 0.03;
+        slimeGroup.rotation.y += dt * 0.85;
+      }
+    }
+    if (cryoMesh) {
+      cryoMesh.visible = cryoActive;
+      if (cryoActive) {
+        cryoMesh.position.y = crouching ? 0.62 : 0.92;
+        cryoMesh.rotation.y += dt * 0.55;
+      }
+    }
 
     if (sheepRig) {
       sheepRig.root.visible = ridingSheep;
@@ -1254,8 +1353,23 @@ export function createPlayerRigInstance(
     sheepRig?.setModelPose(pose);
   };
 
+  const setSlimeEncased = (active: boolean) => {
+    slimeActive = active;
+    if (active) ensureSlimeVisual();
+    if (slimeGroup) slimeGroup.visible = active;
+  };
+
+  const setCryoEncased = (active: boolean) => {
+    cryoActive = active;
+    if (active) ensureCryoVisual();
+    if (cryoMesh) cryoMesh.visible = active;
+  };
+
   const dispose = () => {
     sheepRig?.dispose();
+    slimeOuterMat?.dispose();
+    slimeInnerMat?.dispose();
+    cryoMat?.dispose();
     root.removeFromParent();
     if (Array.isArray(mat)) {
       for (const m of mat) m.dispose();
@@ -1288,6 +1402,12 @@ export function createPlayerRigInstance(
     setPose,
     setSheepRiderPose,
     setSheepModelPose,
+    setSlimeEncased,
+    setCryoEncased,
     dispose,
   };
 }
+
+const SHARED_SLIME_BLOB_GEO = new THREE.SphereGeometry(1, 16, 12);
+const SHARED_SLIME_BUBBLE_GEO = new THREE.SphereGeometry(1, 8, 6);
+const SHARED_CRYO_CRYSTAL_GEO = new THREE.OctahedronGeometry(1, 0);

@@ -291,11 +291,36 @@ export function getBombVariant(id?: string | null): BombVariantDef {
   return BOMB_VARIANTS.classic;
 }
 
-export function pickRandomBombVariant(exclude?: BombVariantId[]): BombVariantId {
-  const pool = exclude?.length
-    ? BOMB_VARIANT_IDS.filter((id) => !exclude.includes(id))
-    : BOMB_VARIANT_IDS;
-  const source = pool.length > 0 ? pool : BOMB_VARIANT_IDS;
+export function normalizeBombPool(
+  raw: unknown,
+  fallback: BombVariantId[] = BOMB_VARIANT_IDS,
+): BombVariantId[] {
+  const cleanFallback = fallback.filter((id, idx, arr) => isBombVariantId(id) && arr.indexOf(id) === idx);
+  const safeFallback = cleanFallback.length > 0 ? cleanFallback : [...BOMB_VARIANT_IDS];
+  if (!Array.isArray(raw)) {
+    return [...safeFallback];
+  }
+  const out: BombVariantId[] = [];
+  for (const id of raw) {
+    if (typeof id === 'string' && isBombVariantId(id) && !out.includes(id)) {
+      out.push(id);
+    }
+  }
+  return out.length > 0 ? out : [...safeFallback];
+}
+
+export function pickRandomBombVariant(
+  allowedPool?: BombVariantId[],
+  exclude?: BombVariantId[],
+): BombVariantId {
+  const basePool =
+    allowedPool && allowedPool.length > 0
+      ? normalizeBombPool(allowedPool)
+      : BOMB_VARIANT_IDS;
+  const filtered = exclude?.length
+    ? basePool.filter((id) => !exclude.includes(id))
+    : basePool;
+  const source = filtered.length > 0 ? filtered : basePool;
   return source[Math.floor(Math.random() * source.length)];
 }
 
