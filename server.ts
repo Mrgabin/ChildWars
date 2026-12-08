@@ -5,6 +5,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
+import { createSeededRng } from './src/game/rng';
+import { CHAT_BAN_STRIKE_LIMIT, checkProfanity } from './src/game/profanityFilter';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -18,18 +20,29 @@ const DEFAULT_ROUND_DURATION_SEC = 300;
 const REPLAY_DURATION_MS = 4000;
 const SCOREBOARD_DURATION_MS = 4600;
 const MATCH_END_DURATION_MS = 6500;
+const LOADING_BARRIER_TIMEOUT_MS = 25000;
 
 const ELIM_RESOLUTION_WINDOW_MS = 280;
 const SIMULTANEOUS_ATTACK_GRACE_MS = 350;
 
-type RoundPhase = 'playing' | 'replay' | 'scoreboard' | 'match_end';
-type MatchMode = '1v1' | '2v2' | '3v3' | '1v1_knife' | 'ffa' | 'kamikaze';
+type RoundPhase = 'loading' | 'playing' | 'replay' | 'scoreboard' | 'match_end';
+type MatchMode =
+  | '1v1'
+  | '2v2'
+  | '3v3'
+  | '1v1_knife'
+  | 'only_sheriff'
+  | 'ffa'
+  | 'kamikaze'
+  | 'custom';
 type KamikazeTeamSize = 1 | 2 | 3 | 4 | 5;
 type QueueMode =
   | '1v1'
   | '2v2'
   | '3v3'
+  | 'ffa'
   | '1v1_knife'
+  | 'only_sheriff'
   | 'kamikaze_1v1'
   | 'kamikaze_2v2'
   | 'kamikaze_3v3'
@@ -44,8 +57,11 @@ type RoomItemId =
   | 'nerfgun'
   | 'knife'
   | 'bomb'
+  | 'fakegrenade'
   | 'dart'
   | 'minicar'
+  | 'drone'
+  | 'sheep'
   | 'randomProps';
 
 const ALL_ROOM_ITEMS: RoomItemId[] = [
@@ -54,10 +70,17 @@ const ALL_ROOM_ITEMS: RoomItemId[] = [
   'nerfgun',
   'knife',
   'bomb',
+  'fakegrenade',
   'dart',
   'minicar',
+  'drone',
+  'sheep',
   'randomProps',
 ];
+
+const DEFAULT_CLASSIC_ROOM_ITEMS: RoomItemId[] = ALL_ROOM_ITEMS.filter(
+  (id) => id !== 'fakegrenade',
+);
 
 const ALL_BOMB_VARIANT_IDS: string[] = [
   'classic',
@@ -85,6 +108,8 @@ const ALL_BOMB_VARIANT_IDS: string[] = [
 interface RoomConfig {
   mode: MatchMode;
   kamikazeTeamSize?: KamikazeTeamSize;
+  customTeamMode?: boolean;
+  customKamikazeLoadout?: boolean;
   maxPlayers: number;
   roundDurationSec: number;
   maxPain: number;
@@ -98,10 +123,12 @@ interface RoomConfig {
 function getMaxPlayersForMode(
   mode: MatchMode,
   kamikazeTeamSize: KamikazeTeamSize = 5,
+  customMaxPlayers = 10,
 ): number {
   switch (mode) {
     case '1v1':
     case '1v1_knife':
+    case 'only_sheriff':
       return 2;
     case '2v2':
       return 4;
@@ -111,6 +138,8 @@ function getMaxPlayersForMode(
       return 6;
     case 'kamikaze':
       return Math.max(2, Math.min(10, kamikazeTeamSize * 2));
+    case 'custom':
+      return Math.max(2, Math.min(10, Math.round(customMaxPlayers)));
   }
 }
 
@@ -138,7 +167,9 @@ function isValidQueueMode(raw: unknown): raw is QueueMode {
     raw === '1v1' ||
     raw === '2v2' ||
     raw === '3v3' ||
+    raw === 'ffa' ||
     raw === '1v1_knife' ||
+    raw === 'only_sheriff' ||
     raw === 'kamikaze_1v1' ||
     raw === 'kamikaze_2v2' ||
     raw === 'kamikaze_3v3' ||
@@ -163,6 +194,18 @@ function createDefaultRoomConfig(
       activeItems: ['knife'],
     };
   }
+  if (mode === 'only_sheriff') {
+    return {
+      mode,
+      maxPlayers: 2,
+      roundDurationSec: DEFAULT_ROUND_DURATION_SEC,
+      maxPain: DEFAULT_MAX_PAIN,
+      mapId: 'diningroom',
+      randomItemsMode: false,
+      allowedItems: ['nerfgun'],
+      activeItems: ['nerfgun'],
+    };
+  }
   if (mode === 'kamikaze') {
     const clampedSize = Math.max(1, Math.min(5, kamikazeTeamSize)) as KamikazeTeamSize;
     return {
@@ -173,8 +216,23 @@ function createDefaultRoomConfig(
       maxPain: DEFAULT_MAX_PAIN,
       mapId: 'squidgamemap',
       randomItemsMode: false,
-      allowedItems: ['bomb'],
-      activeItems: ['bomb'],
+      allowedItems: ['bomb', 'fakegrenade'],
+      activeItems: ['bomb', 'fakegrenade'],
+      kamikazeBombs: [...ALL_BOMB_VARIANT_IDS],
+    };
+  }
+  if (mode === 'custom') {
+    return {
+      mode: 'custom',
+      customTeamMode: false,
+      customKamikazeLoadout: false,
+      maxPlayers: 10,
+      roundDurationSec: DEFAULT_ROUND_DURATION_SEC,
+      maxPain: DEFAULT_MAX_PAIN,
+      mapId: 'diningroom',
+      randomItemsMode: false,
+      allowedItems: [...DEFAULT_CLASSIC_ROOM_ITEMS],
+      activeItems: [...DEFAULT_CLASSIC_ROOM_ITEMS],
       kamikazeBombs: [...ALL_BOMB_VARIANT_IDS],
     };
   }
@@ -185,8 +243,8 @@ function createDefaultRoomConfig(
     maxPain: DEFAULT_MAX_PAIN,
     mapId: 'diningroom',
     randomItemsMode: false,
-    allowedItems: [...ALL_ROOM_ITEMS],
-    activeItems: [...ALL_ROOM_ITEMS],
+    allowedItems: [...DEFAULT_CLASSIC_ROOM_ITEMS],
+    activeItems: [...DEFAULT_CLASSIC_ROOM_ITEMS],
   };
 }
 
@@ -196,8 +254,10 @@ function sanitizeMatchMode(raw: unknown, fallback: MatchMode = 'ffa'): MatchMode
     raw === '2v2' ||
     raw === '3v3' ||
     raw === '1v1_knife' ||
+    raw === 'only_sheriff' ||
     raw === 'ffa' ||
-    raw === 'kamikaze'
+    raw === 'kamikaze' ||
+    raw === 'custom'
   ) {
     return raw;
   }
@@ -246,25 +306,27 @@ function sanitizeKamikazeBombs(
   return out.length > 0 ? out : [...finalFallback];
 }
 
-function resolveActiveItems(config: RoomConfig): RoomItemId[] {
-  if (config.mode === '1v1_knife') {
-    return ['knife'];
-  }
-  if (config.mode === 'kamikaze') {
-    return ['bomb'];
-  }
+function resolveActiveItems(config: RoomConfig, seed: number): RoomItemId[] {
   if (!config.randomItemsMode) {
     return [...config.allowedItems];
   }
-  const pool = [...ALL_ROOM_ITEMS];
-  for (let i = pool.length - 1; i > 0; i--) {
-    const j = crypto.randomInt(0, i + 1);
-    const tmp = pool[i];
-    pool[i] = pool[j];
-    pool[j] = tmp;
+  // Custom rooms allow any item to be drawn deterministically for every player simultaneously
+  const rng = createSeededRng(seed);
+  const candidatePool =
+    config.allowedItems.length > 0
+      ? [...config.allowedItems]
+      : config.mode === 'kamikaze'
+        ? [...ALL_ROOM_ITEMS]
+        : [...DEFAULT_CLASSIC_ROOM_ITEMS];
+  for (let i = candidatePool.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const tmp = candidatePool[i];
+    candidatePool[i] = candidatePool[j];
+    candidatePool[j] = tmp;
   }
-  const count = crypto.randomInt(1, pool.length + 1);
-  return pool.slice(0, count);
+  const minCount = Math.min(2, candidatePool.length);
+  const count = minCount + Math.floor(rng() * Math.max(1, candidatePool.length - minCount + 1));
+  return candidatePool.slice(0, count);
 }
 
 function sanitizeRoomConfig(raw: unknown, prev?: RoomConfig): RoomConfig {
@@ -279,69 +341,78 @@ function sanitizeRoomConfig(raw: unknown, prev?: RoomConfig): RoomConfig {
   }
   const r = raw as Partial<RoomConfig>;
   const mode = sanitizeMatchMode(r.mode, base.mode);
+  const modeChanged = mode !== base.mode;
+  const modeDefaults = createDefaultRoomConfig(
+    mode,
+    sanitizeKamikazeTeamSize(r.kamikazeTeamSize, base.kamikazeTeamSize ?? 5),
+  );
   const kamikazeTeamSize =
     mode === 'kamikaze'
       ? sanitizeKamikazeTeamSize(r.kamikazeTeamSize, base.kamikazeTeamSize ?? 5)
       : undefined;
-  const maxPlayers = getMaxPlayersForMode(mode, kamikazeTeamSize ?? 5);
+  const customTeamMode =
+    mode === 'custom'
+      ? typeof r.customTeamMode === 'boolean'
+        ? r.customTeamMode
+        : Boolean(base.customTeamMode)
+      : undefined;
+  const customKamikazeLoadout =
+    mode === 'custom'
+      ? typeof r.customKamikazeLoadout === 'boolean'
+        ? r.customKamikazeLoadout
+        : Boolean(base.customKamikazeLoadout)
+      : undefined;
+  const requestedCustomMax =
+    typeof r.maxPlayers === 'number' && Number.isFinite(r.maxPlayers)
+      ? r.maxPlayers
+      : modeChanged
+        ? 10
+        : base.maxPlayers;
+  const maxPlayers = getMaxPlayersForMode(mode, kamikazeTeamSize ?? 5, requestedCustomMax);
   const roundDurationSec = Math.round(
     clampFinite(r.roundDurationSec, 30, 900, base.roundDurationSec),
   );
   const maxPain = Math.round(clampFinite(r.maxPain, 50, 500, base.maxPain));
-  if (mode === '1v1_knife') {
-    return {
-      mode,
-      maxPlayers: 2,
-      roundDurationSec,
-      maxPain,
-      mapId: 'basketball',
-      randomItemsMode: false,
-      allowedItems: ['knife'],
-      activeItems: ['knife'],
-    };
-  }
-  if (mode === 'kamikaze') {
-    const mapId = sanitizeMapId(
-      r.mapId,
-      base.mode === 'kamikaze' ? base.mapId : 'squidgamemap',
-    );
-    const prevBombs =
-      base.mode === 'kamikaze' && base.kamikazeBombs?.length
-        ? base.kamikazeBombs
-        : ALL_BOMB_VARIANT_IDS;
-    const kamikazeBombs =
-      r.kamikazeBombs !== undefined
-        ? sanitizeKamikazeBombs(r.kamikazeBombs, prevBombs)
-        : sanitizeKamikazeBombs(prevBombs);
-    return {
-      mode,
-      kamikazeTeamSize,
-      maxPlayers,
-      roundDurationSec,
-      maxPain,
-      mapId,
-      randomItemsMode: false,
-      allowedItems: ['bomb'],
-      activeItems: ['bomb'],
-      kamikazeBombs,
-    };
-  }
-  const mapId = sanitizeMapId(r.mapId, base.mapId === 'squidgamemap' ? 'diningroom' : base.mapId);
+
+  // Standard modes keep clean preset rules when selected; 'custom' mode unlocks full customization
+  const mapId = sanitizeMapId(r.mapId, modeChanged ? modeDefaults.mapId : base.mapId);
   const randomItemsMode =
-    typeof r.randomItemsMode === 'boolean' ? r.randomItemsMode : base.randomItemsMode;
+    typeof r.randomItemsMode === 'boolean'
+      ? r.randomItemsMode
+      : modeChanged
+        ? modeDefaults.randomItemsMode
+        : base.randomItemsMode;
+  const defaultItemFallback = modeChanged ? modeDefaults.allowedItems : base.allowedItems;
   const allowedItems =
-    r.allowedItems !== undefined ? sanitizeItemList(r.allowedItems, base.allowedItems) : [...base.allowedItems];
-  const next: RoomConfig = {
+    r.allowedItems !== undefined
+      ? sanitizeItemList(r.allowedItems, defaultItemFallback)
+      : [...defaultItemFallback];
+
+  const prevBombs =
+    base.kamikazeBombs && base.kamikazeBombs.length > 0 ? base.kamikazeBombs : ALL_BOMB_VARIANT_IDS;
+  const needBombPool = mode === 'kamikaze' || (mode === 'custom' && Boolean(customKamikazeLoadout));
+  const kamikazeBombs = needBombPool
+    ? r.kamikazeBombs !== undefined
+      ? sanitizeKamikazeBombs(r.kamikazeBombs, prevBombs)
+      : sanitizeKamikazeBombs(prevBombs)
+    : undefined;
+
+  const activeItems = randomItemsMode ? [...base.activeItems] : [...allowedItems];
+
+  return {
     mode,
+    ...(kamikazeTeamSize !== undefined ? { kamikazeTeamSize } : {}),
+    ...(customTeamMode !== undefined ? { customTeamMode } : {}),
+    ...(customKamikazeLoadout !== undefined ? { customKamikazeLoadout } : {}),
     maxPlayers,
     roundDurationSec,
     maxPain,
     mapId,
     randomItemsMode,
     allowedItems,
-    activeItems: randomItemsMode ? [...base.activeItems] : [...allowedItems],
+    activeItems,
+    ...(kamikazeBombs ? { kamikazeBombs } : {}),
   };
-  return next;
 }
 
 interface RoundEndSummary {
@@ -382,6 +453,7 @@ interface ServerPlayer {
   heldKind: string | null;
   aiming: boolean;
   drivingCar: boolean;
+  drivingDrone: boolean;
   ridingSheep: boolean;
   pain: number;
   maxPain: number;
@@ -394,6 +466,24 @@ interface ServerPlayer {
   ws: WebSocket;
   isAlive: boolean;
   respawnTimer: ReturnType<typeof setTimeout> | null;
+}
+
+interface LobbyChatMessage {
+  id: string;
+  senderId: string;
+  senderName: string;
+  text: string;
+  timestamp: number;
+  system?: boolean;
+  moderated?: boolean;
+}
+
+interface RoomConfigSuggestion {
+  id: string;
+  proposerId: string;
+  proposerName: string;
+  config: RoomConfig;
+  createdAt: number;
 }
 
 type CarSyncMode = 'hidden' | 'ground' | 'held' | 'driving';
@@ -452,27 +542,42 @@ interface Room {
   code: string;
   hostId: string;
   lobbyStatus: LobbyStatus;
+  isMatchmaking: boolean;
   config: RoomConfig;
   players: Map<string, ServerPlayer>;
   createdAt: number;
   roundNumber: number;
   roundPhase: RoundPhase;
   remainingSec: number;
+  roundSeed: number;
+  readyPlayerIds: Set<string>;
+  loadingTimeout: ReturnType<typeof setTimeout> | null;
+  loadingResetScores: boolean;
   lastRoundSummary: RoundEndSummary | null;
   hadMultiplayerMatch: boolean;
   carState: RoomCarState;
   sheepState: [RoomSheepSlot, RoomSheepSlot];
+  chatMessages: LobbyChatMessage[];
+  chatStrikes: Map<string, number>;
+  bannedPlayerIds: Set<string>;
+  pendingSuggestion: RoomConfigSuggestion | null;
   timerInterval: ReturnType<typeof setInterval> | null;
   phaseTimeout: ReturnType<typeof setTimeout> | null;
   pendingElimTimer: ReturnType<typeof setTimeout> | null;
   pendingElimInfo: PendingElimInfo | null;
 }
 
-interface MatchmakingEntry {
+interface MatchmakingPlayerInfo {
   ws: WebSocket;
   playerId: string;
   name: string;
   skin: string;
+}
+
+interface MatchmakingEntry {
+  partyId: string;
+  partyRoomCode: string | null;
+  players: MatchmakingPlayerInfo[];
 }
 
 const rooms = new Map<string, Room>();
@@ -480,7 +585,9 @@ const matchmakingQueues = new Map<QueueMode, MatchmakingEntry[]>([
   ['1v1', []],
   ['2v2', []],
   ['3v3', []],
+  ['ffa', []],
   ['1v1_knife', []],
+  ['only_sheriff', []],
   ['kamikaze_1v1', []],
   ['kamikaze_2v2', []],
   ['kamikaze_3v3', []],
@@ -552,6 +659,7 @@ function serializePlayer(p: ServerPlayer) {
     heldKind: p.heldKind,
     aiming: p.aiming,
     drivingCar: p.drivingCar,
+    drivingDrone: p.drivingDrone,
     ridingSheep: p.ridingSheep,
     pain: p.pain,
     maxPain: p.maxPain,
@@ -570,16 +678,25 @@ function serializeMatchState(room: Room) {
     targetScore: TARGET_SCORE,
     roundDurationSec: room.config.roundDurationSec,
     remainingSec: room.remainingSec,
+    roundSeed: room.roundSeed,
+    readyCount: room.readyPlayerIds.size,
+    totalCount: room.players.size,
+    readyPlayerIds: Array.from(room.readyPlayerIds),
     lastRoundSummary: room.lastRoundSummary,
   };
 }
 
-function isTeamMode(mode: MatchMode): boolean {
-  return mode === '2v2' || mode === '3v3' || mode === 'kamikaze';
+function isTeamMode(config: RoomConfig): boolean {
+  return (
+    config.mode === '2v2' ||
+    config.mode === '3v3' ||
+    config.mode === 'kamikaze' ||
+    (config.mode === 'custom' && Boolean(config.customTeamMode))
+  );
 }
 
 function syncRoomTeams(room: Room): void {
-  if (!isTeamMode(room.config.mode)) {
+  if (!isTeamMode(room.config)) {
     for (const p of room.players.values()) {
       p.team = null;
     }
@@ -623,11 +740,35 @@ function clearRoomTimers(room: Room): void {
     clearTimeout(room.phaseTimeout);
     room.phaseTimeout = null;
   }
+  if (room.loadingTimeout) {
+    clearTimeout(room.loadingTimeout);
+    room.loadingTimeout = null;
+  }
   if (room.pendingElimTimer) {
     clearTimeout(room.pendingElimTimer);
     room.pendingElimTimer = null;
   }
   room.pendingElimInfo = null;
+}
+
+function appendSystemChat(room: Room, text: string): void {
+  const msg: LobbyChatMessage = {
+    id: crypto.randomUUID().slice(0, 10),
+    senderId: 'system',
+    senderName: 'Système',
+    text,
+    timestamp: Date.now(),
+    system: true,
+  };
+  room.chatMessages.push(msg);
+  if (room.chatMessages.length > 80) {
+    room.chatMessages.shift();
+  }
+  broadcastRoom(room, {
+    type: 'chat:message',
+    message: msg,
+    chatMessages: room.chatMessages,
+  });
 }
 
 function assignSpawnSlots(room: Room): void {
@@ -656,35 +797,96 @@ function broadcastRoom(room: Room, payload: unknown, exceptId?: string): void {
   }
 }
 
+function getQueuePlayerCount(queue: MatchmakingEntry[]): number {
+  let total = 0;
+  for (const e of queue) total += e.players.length;
+  return total;
+}
+
 function broadcastQueueStatus(mode: QueueMode): void {
   const queue = matchmakingQueues.get(mode);
   if (!queue) return;
   const requiredCount = getMaxPlayersForQueue(mode);
+  const foundCount = getQueuePlayerCount(queue);
   const payload = {
     type: 'matchmaking:status',
     searching: true,
     mode,
-    foundCount: queue.length,
+    foundCount,
     requiredCount,
   };
   for (const entry of queue) {
-    sendJson(entry.ws, payload);
+    for (const p of entry.players) {
+      sendJson(p.ws, payload);
+    }
+  }
+}
+
+function cancelPartyRoomMatchmaking(roomCode: string, notifyPlayers = true): void {
+  const changedModes: QueueMode[] = [];
+  const notifiedSockets: WebSocket[] = [];
+  for (const [mode, queue] of matchmakingQueues.entries()) {
+    for (let i = queue.length - 1; i >= 0; i--) {
+      if (queue[i].partyRoomCode === roomCode) {
+        const [removed] = queue.splice(i, 1);
+        for (const p of removed.players) {
+          notifiedSockets.push(p.ws);
+        }
+        changedModes.push(mode);
+      }
+    }
+  }
+  for (const mode of changedModes) {
+    broadcastQueueStatus(mode);
+  }
+  if (notifyPlayers) {
+    for (const ws of notifiedSockets) {
+      sendJson(ws, {
+        type: 'matchmaking:status',
+        searching: false,
+        mode: null,
+        foundCount: 0,
+        requiredCount: 0,
+      });
+    }
   }
 }
 
 function leaveMatchmakingQueue(ws: WebSocket, notifySelf = false): void {
   const changedModes: QueueMode[] = [];
+  const cancelledPartySockets: WebSocket[] = [];
   for (const [mode, queue] of matchmakingQueues.entries()) {
-    const idx = queue.findIndex((e) => e.ws === ws);
-    if (idx !== -1) {
-      queue.splice(idx, 1);
+    for (let i = queue.length - 1; i >= 0; i--) {
+      const entry = queue[i];
+      const idx = entry.players.findIndex((p) => p.ws === ws);
+      if (idx === -1) continue;
+      if (entry.partyRoomCode && notifySelf) {
+        queue.splice(i, 1);
+        for (const p of entry.players) {
+          cancelledPartySockets.push(p.ws);
+        }
+      } else {
+        entry.players.splice(idx, 1);
+        if (entry.players.length === 0) {
+          queue.splice(i, 1);
+        }
+      }
       changedModes.push(mode);
     }
   }
   for (const mode of changedModes) {
     broadcastQueueStatus(mode);
   }
-  if (notifySelf) {
+  for (const pws of cancelledPartySockets) {
+    sendJson(pws, {
+      type: 'matchmaking:status',
+      searching: false,
+      mode: null,
+      foundCount: 0,
+      requiredCount: 0,
+    });
+  }
+  if (notifySelf && !cancelledPartySockets.includes(ws)) {
     sendJson(ws, {
       type: 'matchmaking:status',
       searching: false,
@@ -693,6 +895,157 @@ function leaveMatchmakingQueue(ws: WebSocket, notifySelf = false): void {
       requiredCount: 0,
     });
   }
+}
+
+function findExactSubset(
+  sizes: number[],
+  target: number,
+  excluded: Set<number>,
+  startIdx: number,
+  picked: number[],
+): number[] | null {
+  if (target === 0) return picked;
+  if (target < 0) return null;
+  for (let i = startIdx; i < sizes.length; i++) {
+    if (excluded.has(i) || sizes[i] > target) continue;
+    picked.push(i);
+    const res = findExactSubset(sizes, target - sizes[i], excluded, i + 1, picked);
+    if (res) return res;
+    picked.pop();
+  }
+  return null;
+}
+
+function tryMatchQueue(qMode: QueueMode): void {
+  const queue = matchmakingQueues.get(qMode);
+  if (!queue || queue.length === 0) return;
+  const requiredCount = getMaxPlayersForQueue(qMode);
+  if (getQueuePlayerCount(queue) < requiredCount) return;
+
+  const resolved = resolveModeAndSizeFromQueue(qMode);
+  const config = createDefaultRoomConfig(resolved.mode, resolved.kamikazeTeamSize);
+  const teamBased = isTeamMode(config);
+  const windowLimit = Math.min(queue.length, 24);
+  const sizes = queue.slice(0, windowLimit).map((e) => e.players.length);
+
+  let blueIndices: number[] = [];
+  let redIndices: number[] = [];
+  let ffaIndices: number[] = [];
+
+  if (teamBased) {
+    const teamCap = Math.max(1, Math.floor(requiredCount / 2));
+    const bluePick = findExactSubset(sizes, teamCap, new Set(), 0, []);
+    if (!bluePick) return;
+    const usedForBlue = new Set(bluePick);
+    const redPick = findExactSubset(sizes, teamCap, usedForBlue, 0, []);
+    if (!redPick) return;
+    blueIndices = bluePick;
+    redIndices = redPick;
+  } else {
+    const pick = findExactSubset(sizes, requiredCount, new Set(), 0, []);
+    if (!pick) return;
+    ffaIndices = pick;
+  }
+
+  const removeSet = new Set([...blueIndices, ...redIndices, ...ffaIndices]);
+  const blueEntries = blueIndices.map((idx) => queue[idx]);
+  const redEntries = redIndices.map((idx) => queue[idx]);
+  const ffaEntries = ffaIndices.map((idx) => queue[idx]);
+
+  const remaining = queue.filter((_, idx) => !removeSet.has(idx));
+  queue.length = 0;
+  queue.push(...remaining);
+  broadcastQueueStatus(qMode);
+
+  const matchedRoster: { info: MatchmakingPlayerInfo; team: TeamId | null; partyRoomCode: string | null }[] = [];
+  if (teamBased) {
+    for (const entry of blueEntries) {
+      for (const info of entry.players) {
+        matchedRoster.push({ info, team: 'blue', partyRoomCode: entry.partyRoomCode });
+      }
+    }
+    for (const entry of redEntries) {
+      for (const info of entry.players) {
+        matchedRoster.push({ info, team: 'red', partyRoomCode: entry.partyRoomCode });
+      }
+    }
+  } else {
+    for (const entry of ffaEntries) {
+      for (const info of entry.players) {
+        matchedRoster.push({ info, team: null, partyRoomCode: entry.partyRoomCode });
+      }
+    }
+  }
+
+  for (const m of matchedRoster) {
+    if (m.partyRoomCode) {
+      leaveCurrentRoom(m.info.ws);
+    }
+  }
+
+  const code = generateRoomCode();
+  const initialSeed = crypto.randomInt(1, 2147483647);
+  const room: Room = {
+    code,
+    hostId: matchedRoster[0].info.playerId,
+    lobbyStatus: 'in_game',
+    isMatchmaking: true,
+    config,
+    players: new Map(),
+    createdAt: Date.now(),
+    roundNumber: 1,
+    roundPhase: 'loading',
+    remainingSec: config.roundDurationSec,
+    roundSeed: initialSeed,
+    readyPlayerIds: new Set(),
+    loadingTimeout: null,
+    loadingResetScores: true,
+    lastRoundSummary: null,
+    hadMultiplayerMatch: matchedRoster.length >= 2,
+    carState: createDefaultCarState(),
+    sheepState: createDefaultSheepState(),
+    chatMessages: [],
+    chatStrikes: new Map(),
+    bannedPlayerIds: new Set(),
+    pendingSuggestion: null,
+    timerInterval: null,
+    phaseTimeout: null,
+    pendingElimTimer: null,
+    pendingElimInfo: null,
+  };
+
+  for (const m of matchedRoster) {
+    const p = createInitialPlayer(
+      m.info.playerId,
+      m.info.name,
+      m.info.skin,
+      m.info.ws,
+      config.maxPain,
+      m.team,
+    );
+    room.players.set(p.id, p);
+    const entryMeta = socketToMeta.get(m.info.ws);
+    if (entryMeta) {
+      entryMeta.roomCode = code;
+    }
+  }
+
+  syncRoomTeams(room);
+  assignSpawnSlots(room);
+  rooms.set(code, room);
+
+  for (const p of room.players.values()) {
+    sendJson(p.ws, {
+      type: 'matchmaking:matched',
+      mode: qMode,
+      code,
+      isMatchmaking: true,
+      config: room.config,
+    });
+    sendRoomJoinedState(room, p);
+  }
+
+  beginLoadingBarrier(room, true);
 }
 
 function startRoundTimer(room: Room): void {
@@ -723,10 +1076,20 @@ function startRoundTimer(room: Room): void {
   }, 1000);
 }
 
-function startRound(room: Room, resetScores: boolean, playWhistle: boolean): void {
+function beginLoadingBarrier(room: Room, resetScores: boolean): void {
   clearRoomTimers(room);
   syncRoomTeams(room);
   assignSpawnSlots(room);
+  room.roundSeed = crypto.randomInt(1, 2147483647);
+  room.config = {
+    ...room.config,
+    activeItems: resolveActiveItems(room.config, room.roundSeed),
+  };
+  room.roundPhase = 'loading';
+  room.loadingResetScores = resetScores;
+  room.readyPlayerIds.clear();
+  room.remainingSec = room.config.roundDurationSec;
+  room.lastRoundSummary = null;
   for (const p of room.players.values()) {
     if (p.respawnTimer) {
       clearTimeout(p.respawnTimer);
@@ -737,6 +1100,80 @@ function startRound(room: Room, resetScores: boolean, playWhistle: boolean): voi
     p.eliminated = false;
     p.eliminatedAt = 0;
     p.drivingCar = false;
+    p.drivingDrone = false;
+    p.ridingSheep = false;
+    if (resetScores) {
+      p.score = 0;
+      p.kills = 0;
+      p.deaths = 0;
+      p.headshots = 0;
+    }
+  }
+  room.carState = createDefaultCarState();
+  room.sheepState = createDefaultSheepState();
+
+  broadcastRoom(room, {
+    type: 'round:loading',
+    lobbyStatus: room.lobbyStatus,
+    config: room.config,
+    maxPlayers: room.config.maxPlayers,
+    match: serializeMatchState(room),
+    players: Array.from(room.players.values()).map(serializePlayer),
+  });
+
+  room.loadingTimeout = setTimeout(() => {
+    room.loadingTimeout = null;
+    if (!rooms.has(room.code) || room.lobbyStatus !== 'in_game' || room.roundPhase !== 'loading') return;
+    startRound(room, room.loadingResetScores, true, false);
+  }, LOADING_BARRIER_TIMEOUT_MS);
+}
+
+function tryAdvanceLoadingBarrier(room: Room): void {
+  if (room.lobbyStatus !== 'in_game' || room.roundPhase !== 'loading') return;
+  const allReady =
+    room.players.size > 0 &&
+    Array.from(room.players.keys()).every((id) => room.readyPlayerIds.has(id));
+  if (allReady) {
+    if (room.loadingTimeout) {
+      clearTimeout(room.loadingTimeout);
+      room.loadingTimeout = null;
+    }
+    startRound(room, room.loadingResetScores, true, false);
+    return;
+  }
+  broadcastRoom(room, {
+    type: 'round:loading_progress',
+    match: serializeMatchState(room),
+  });
+}
+
+function startRound(
+  room: Room,
+  resetScores: boolean,
+  playWhistle: boolean,
+  rerollSeed = true,
+): void {
+  clearRoomTimers(room);
+  syncRoomTeams(room);
+  assignSpawnSlots(room);
+  if (rerollSeed || !room.roundSeed) {
+    room.roundSeed = crypto.randomInt(1, 2147483647);
+    room.config = {
+      ...room.config,
+      activeItems: resolveActiveItems(room.config, room.roundSeed),
+    };
+  }
+  for (const p of room.players.values()) {
+    if (p.respawnTimer) {
+      clearTimeout(p.respawnTimer);
+      p.respawnTimer = null;
+    }
+    p.pain = 0;
+    p.maxPain = room.config.maxPain;
+    p.eliminated = false;
+    p.eliminatedAt = 0;
+    p.drivingCar = false;
+    p.drivingDrone = false;
     p.ridingSheep = false;
     if (resetScores) {
       p.score = 0;
@@ -763,6 +1200,68 @@ function startRound(room: Room, resetScores: boolean, playWhistle: boolean): voi
   startRoundTimer(room);
 }
 
+function closePublicMatchRoom(room: Room): void {
+  clearRoomTimers(room);
+  for (const p of room.players.values()) {
+    if (p.respawnTimer) {
+      clearTimeout(p.respawnTimer);
+      p.respawnTimer = null;
+    }
+    const pMeta = socketToMeta.get(p.ws);
+    if (pMeta && pMeta.roomCode === room.code) {
+      pMeta.roomCode = null;
+    }
+    sendJson(p.ws, { type: 'room:left' });
+  }
+  room.players.clear();
+  rooms.delete(room.code);
+}
+
+function returnRoomToWaitingLobby(room: Room, reasonText?: string): void {
+  clearRoomTimers(room);
+  room.lobbyStatus = 'waiting';
+  room.roundNumber = 1;
+  room.roundPhase = 'playing';
+  room.remainingSec = room.config.roundDurationSec;
+  room.lastRoundSummary = null;
+  room.hadMultiplayerMatch = false;
+  room.readyPlayerIds.clear();
+  room.carState = createDefaultCarState();
+  room.sheepState = createDefaultSheepState();
+  for (const p of room.players.values()) {
+    if (p.respawnTimer) {
+      clearTimeout(p.respawnTimer);
+      p.respawnTimer = null;
+    }
+    p.pain = 0;
+    p.maxPain = room.config.maxPain;
+    p.eliminated = false;
+    p.eliminatedAt = 0;
+    p.drivingCar = false;
+    p.drivingDrone = false;
+    p.ridingSheep = false;
+    p.score = 0;
+    p.kills = 0;
+    p.deaths = 0;
+    p.headshots = 0;
+  }
+  syncRoomTeams(room);
+  assignSpawnSlots(room);
+  broadcastRoom(room, {
+    type: 'room:returned_to_lobby',
+    hostId: room.hostId,
+    lobbyStatus: room.lobbyStatus,
+    isMatchmaking: room.isMatchmaking,
+    config: room.config,
+    maxPlayers: room.config.maxPlayers,
+    match: serializeMatchState(room),
+    players: Array.from(room.players.values()).map(serializePlayer),
+  });
+  if (reasonText) {
+    appendSystemChat(room, reasonText);
+  }
+}
+
 function scheduleRoundElimination(
   room: Room,
   killer: ServerPlayer,
@@ -787,7 +1286,7 @@ function scheduleRoundElimination(
     const eliminatedPlayers = allPlayers.filter((p) => p.eliminated);
     const alivePlayers = allPlayers.filter((p) => !p.eliminated);
 
-    if (isTeamMode(room.config.mode)) {
+    if (isTeamMode(room.config)) {
       const blueAlive = alivePlayers.some((p) => p.team === 'blue');
       const redAlive = alivePlayers.some((p) => p.team === 'red');
       if (!blueAlive && !redAlive) {
@@ -970,8 +1469,21 @@ function endRoundByElimination(
     room.phaseTimeout = setTimeout(() => {
       room.phaseTimeout = null;
       if (!rooms.has(room.code) || room.players.size === 0) return;
-      room.roundNumber = isMatchWin ? 1 : room.roundNumber + 1;
-      startRound(room, isMatchWin, true);
+      if (isMatchWin) {
+        if (room.isMatchmaking) {
+          closePublicMatchRoom(room);
+        } else {
+          returnRoomToWaitingLobby(
+            room,
+            matchWinnerName
+              ? `Partie terminée ! Victoire de ${matchWinnerName}. Retour au salon.`
+              : 'Partie terminée ! Retour au salon.',
+          );
+        }
+      } else {
+        room.roundNumber += 1;
+        startRound(room, false, true);
+      }
     }, scoreboardDurationMs);
   }, REPLAY_DURATION_MS);
 }
@@ -1033,6 +1545,7 @@ function leaveCurrentRoom(ws: WebSocket): void {
     existing.respawnTimer = null;
   }
   room.players.delete(meta.playerId);
+  room.readyPlayerIds.delete(meta.playerId);
 
   if (room.players.size === 0) {
     clearRoomTimers(room);
@@ -1086,7 +1599,7 @@ function leaveCurrentRoom(ws: WebSocket): void {
     }
   }
 
-  if (room.players.size < 2) {
+  if (room.players.size < 2 && room.lobbyStatus === 'in_game') {
     clearRoomTimers(room);
     room.roundPhase = 'playing';
     room.remainingSec = room.config.roundDurationSec;
@@ -1097,6 +1610,7 @@ function leaveCurrentRoom(ws: WebSocket): void {
       p.eliminated = false;
       p.eliminatedAt = 0;
       p.drivingCar = false;
+      p.drivingDrone = false;
       p.ridingSheep = false;
     }
   }
@@ -1111,6 +1625,10 @@ function leaveCurrentRoom(ws: WebSocket): void {
     match: serializeMatchState(room),
     players: Array.from(room.players.values()).map(serializePlayer),
   });
+
+  if (room.lobbyStatus === 'in_game' && room.roundPhase === 'loading') {
+    tryAdvanceLoadingBarrier(room);
+  }
 }
 
 function createInitialPlayer(
@@ -1142,6 +1660,7 @@ function createInitialPlayer(
     heldKind: 'knife',
     aiming: false,
     drivingCar: false,
+    drivingDrone: false,
     ridingSheep: false,
     pain: 0,
     maxPain,
@@ -1165,10 +1684,13 @@ function sendRoomJoinedState(room: Room, self: ServerPlayer): void {
     hostId: room.hostId,
     maxPlayers: room.config.maxPlayers,
     lobbyStatus: room.lobbyStatus,
+    isMatchmaking: room.isMatchmaking,
     config: room.config,
     match: serializeMatchState(room),
     carState: { ...room.carState },
     sheepState: room.sheepState.map((s) => ({ ...s })),
+    chatMessages: room.chatMessages,
+    pendingSuggestion: room.pendingSuggestion,
     players: Array.from(room.players.values()).map(serializePlayer),
   });
 }
@@ -1295,75 +1817,14 @@ async function startServer(): Promise<void> {
         const queue = matchmakingQueues.get(qMode)!;
         const name = sanitizeName(msg.name);
         const skin = sanitizeSkin(msg.skin);
-        queue.push({ ws, playerId: meta.playerId, name, skin });
+        queue.push({
+          partyId: meta.playerId,
+          partyRoomCode: null,
+          players: [{ ws, playerId: meta.playerId, name, skin }],
+        });
 
-        const requiredCount = getMaxPlayersForQueue(qMode);
         broadcastQueueStatus(qMode);
-
-        if (queue.length >= requiredCount) {
-          const matchedEntries = queue.splice(0, requiredCount);
-          broadcastQueueStatus(qMode);
-
-          const code = generateRoomCode();
-          const resolved = resolveModeAndSizeFromQueue(qMode);
-          const config = createDefaultRoomConfig(resolved.mode, resolved.kamikazeTeamSize);
-          const room: Room = {
-            code,
-            hostId: matchedEntries[0].playerId,
-            lobbyStatus: 'in_game',
-            config,
-            players: new Map(),
-            createdAt: Date.now(),
-            roundNumber: 1,
-            roundPhase: 'playing',
-            remainingSec: config.roundDurationSec,
-            lastRoundSummary: null,
-            hadMultiplayerMatch: matchedEntries.length >= 2,
-            carState: createDefaultCarState(),
-            sheepState: createDefaultSheepState(),
-            timerInterval: null,
-            phaseTimeout: null,
-            pendingElimTimer: null,
-            pendingElimInfo: null,
-          };
-
-          matchedEntries.forEach((entry, idx) => {
-            const team: TeamId | null = isTeamMode(resolved.mode)
-              ? idx % 2 === 0
-                ? 'blue'
-                : 'red'
-              : null;
-            const p = createInitialPlayer(
-              entry.playerId,
-              entry.name,
-              entry.skin,
-              entry.ws,
-              config.maxPain,
-              team,
-            );
-            room.players.set(p.id, p);
-            const entryMeta = socketToMeta.get(entry.ws);
-            if (entryMeta) {
-              entryMeta.roomCode = code;
-            }
-          });
-
-          syncRoomTeams(room);
-          assignSpawnSlots(room);
-          rooms.set(code, room);
-
-          for (const p of room.players.values()) {
-            sendJson(p.ws, {
-              type: 'matchmaking:matched',
-              mode: qMode,
-              code,
-              config: room.config,
-            });
-            sendRoomJoinedState(room, p);
-          }
-
-          startRound(room, true, true);
-        }
+        tryMatchQueue(qMode);
         return;
       }
 
@@ -1378,22 +1839,32 @@ async function startServer(): Promise<void> {
         const code = generateRoomCode();
         const name = sanitizeName(msg.name);
         const skin = sanitizeSkin(msg.skin);
-        const config = sanitizeRoomConfig(msg.config, createDefaultRoomConfig('ffa'));
+        const config = sanitizeRoomConfig(msg.config, createDefaultRoomConfig('2v2'));
         const player = createInitialPlayer(meta.playerId, name, skin, ws, config.maxPain, null);
+        const initialSeed = crypto.randomInt(1, 2147483647);
         const room: Room = {
           code,
           hostId: player.id,
           lobbyStatus: 'waiting',
+          isMatchmaking: false,
           config,
           players: new Map([[player.id, player]]),
           createdAt: Date.now(),
           roundNumber: 1,
           roundPhase: 'playing',
           remainingSec: config.roundDurationSec,
+          roundSeed: initialSeed,
+          readyPlayerIds: new Set(),
+          loadingTimeout: null,
+          loadingResetScores: true,
           lastRoundSummary: null,
           hadMultiplayerMatch: false,
           carState: createDefaultCarState(),
           sheepState: createDefaultSheepState(),
+          chatMessages: [],
+          chatStrikes: new Map(),
+          bannedPlayerIds: new Set(),
+          pendingSuggestion: null,
           timerInterval: null,
           phaseTimeout: null,
           pendingElimTimer: null,
@@ -1415,6 +1886,10 @@ async function startServer(): Promise<void> {
           sendJson(ws, { type: 'room:error', message: `Salon "${code || '?'}" introuvable.` });
           return;
         }
+        if (room.bannedPlayerIds.has(meta.playerId)) {
+          sendJson(ws, { type: 'room:error', message: 'Vous êtes banni de ce salon.' });
+          return;
+        }
         if (room.players.size >= room.config.maxPlayers && !room.players.has(meta.playerId)) {
           sendJson(ws, {
             type: 'room:error',
@@ -1425,6 +1900,7 @@ async function startServer(): Promise<void> {
         if (meta.roomCode !== code) {
           leaveCurrentRoom(ws);
         }
+        cancelPartyRoomMatchmaking(code, true);
         const name = sanitizeName(msg.name);
         const skin = sanitizeSkin(msg.skin);
         let player = room.players.get(meta.playerId);
@@ -1448,6 +1924,7 @@ async function startServer(): Promise<void> {
             hostId: room.hostId,
             maxPlayers: room.config.maxPlayers,
             lobbyStatus: room.lobbyStatus,
+            isMatchmaking: room.isMatchmaking,
             config: room.config,
             player: serializePlayer(player),
             players: Array.from(room.players.values()).map(serializePlayer),
@@ -1459,7 +1936,7 @@ async function startServer(): Promise<void> {
           if (room.players.size >= 2 && !room.hadMultiplayerMatch && room.roundPhase === 'playing') {
             room.hadMultiplayerMatch = true;
             room.roundNumber = 1;
-            startRound(room, true, true);
+            beginLoadingBarrier(room, true);
           } else if (room.players.size >= 2 && room.roundPhase === 'playing' && !room.timerInterval) {
             startRoundTimer(room);
           }
@@ -1482,6 +1959,7 @@ async function startServer(): Promise<void> {
 
       if (msg.type === 'room:update_config') {
         if (sender.id !== room.hostId || room.lobbyStatus !== 'waiting') return;
+        cancelPartyRoomMatchmaking(room.code, true);
         const nextConfig = sanitizeRoomConfig(msg.config, room.config);
         room.config = nextConfig;
         room.remainingSec = nextConfig.roundDurationSec;
@@ -1502,8 +1980,88 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (msg.type === 'room:transfer_host') {
+        if (sender.id !== room.hostId) return;
+        const targetId = typeof msg.targetPlayerId === 'string' ? msg.targetPlayerId : '';
+        const target = room.players.get(targetId);
+        if (!target || target.id === sender.id) return;
+        room.hostId = target.id;
+        broadcastRoom(room, {
+          type: 'room:host_transferred',
+          hostId: room.hostId,
+          players: Array.from(room.players.values()).map(serializePlayer),
+        });
+        appendSystemChat(room, `${target.name} est maintenant l'hôte du salon.`);
+        return;
+      }
+
+      if (msg.type === 'room:suggest_config') {
+        if (sender.id === room.hostId || room.lobbyStatus !== 'waiting') return;
+        const suggestedConfig = sanitizeRoomConfig(msg.config, room.config);
+        const suggestion: RoomConfigSuggestion = {
+          id: crypto.randomUUID().slice(0, 10),
+          proposerId: sender.id,
+          proposerName: sender.name,
+          config: suggestedConfig,
+          createdAt: Date.now(),
+        };
+        room.pendingSuggestion = suggestion;
+        broadcastRoom(room, {
+          type: 'room:suggestion_updated',
+          pendingSuggestion: suggestion,
+        });
+        appendSystemChat(room, `${sender.name} propose une modification des règles du salon.`);
+        return;
+      }
+
+      if (msg.type === 'room:resolve_suggestion') {
+        if (sender.id !== room.hostId || room.lobbyStatus !== 'waiting' || !room.pendingSuggestion) return;
+        const accept = Boolean(msg.accept);
+        const suggestionId = typeof msg.suggestionId === 'string' ? msg.suggestionId : '';
+        if (suggestionId && suggestionId !== room.pendingSuggestion.id) return;
+        const resolved = room.pendingSuggestion;
+        room.pendingSuggestion = null;
+        if (accept) {
+          cancelPartyRoomMatchmaking(room.code, true);
+          room.config = sanitizeRoomConfig(resolved.config, room.config);
+          room.remainingSec = room.config.roundDurationSec;
+          for (const p of room.players.values()) {
+            p.maxPain = room.config.maxPain;
+            p.pain = 0;
+          }
+          syncRoomTeams(room);
+          assignSpawnSlots(room);
+          broadcastRoom(room, {
+            type: 'room:config_updated',
+            config: room.config,
+            maxPlayers: room.config.maxPlayers,
+            lobbyStatus: room.lobbyStatus,
+            match: serializeMatchState(room),
+            players: Array.from(room.players.values()).map(serializePlayer),
+          });
+          appendSystemChat(room, `Règles proposées par ${resolved.proposerName} acceptées par l'hôte.`);
+        } else {
+          appendSystemChat(room, `Proposition de ${resolved.proposerName} refusée par l'hôte.`);
+        }
+        broadcastRoom(room, {
+          type: 'room:suggestion_updated',
+          pendingSuggestion: null,
+        });
+        return;
+      }
+
+      if (msg.type === 'room:return_to_lobby') {
+        if (room.isMatchmaking) {
+          leaveCurrentRoom(ws);
+          sendJson(ws, { type: 'room:left' });
+          return;
+        }
+        returnRoomToWaitingLobby(room, `${sender.name} a ramené le groupe dans le salon.`);
+        return;
+      }
+
       if (msg.type === 'player:team') {
-        if (room.lobbyStatus !== 'waiting' || !isTeamMode(room.config.mode)) return;
+        if (room.lobbyStatus !== 'waiting' || !isTeamMode(room.config)) return;
         const requested = msg.team === 'blue' || msg.team === 'red' ? msg.team : null;
         if (!requested) return;
         const teamCap = Math.max(1, Math.floor(room.config.maxPlayers / 2));
@@ -1529,25 +2087,169 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (msg.type === 'room:start_matchmaking') {
+        if (sender.id !== room.hostId || room.lobbyStatus !== 'waiting') return;
+        if (room.config.mode === 'custom') {
+          sendJson(ws, {
+            type: 'room:error',
+            message: 'Le mode Custom se lance en partie privée entre amis.',
+          });
+          return;
+        }
+        const qMode: QueueMode =
+          room.config.mode === 'kamikaze'
+            ? (`kamikaze_${room.config.kamikazeTeamSize ?? 5}v${room.config.kamikazeTeamSize ?? 5}` as QueueMode)
+            : (room.config.mode as QueueMode);
+        if (!isValidQueueMode(qMode)) {
+          sendJson(ws, { type: 'room:error', message: 'Mode public indisponible.' });
+          return;
+        }
+        const count = room.players.size;
+        const requiredCount = getMaxPlayersForQueue(qMode);
+        if (isTeamMode(room.config)) {
+          const teamCap = Math.max(1, Math.floor(requiredCount / 2));
+          if (count > teamCap) {
+            sendJson(ws, {
+              type: 'room:error',
+              message: `Max ${teamCap} joueur${teamCap > 1 ? 's' : ''} par équipe en ${qMode} public (${count} dans le salon). Lancez entre amis !`,
+            });
+            return;
+          }
+        } else if (qMode === '1v1' || qMode === '1v1_knife' || qMode === 'only_sheriff') {
+          if (count > 1) {
+            sendJson(ws, {
+              type: 'room:error',
+              message: 'Vous êtes déjà 2 dans le salon : cliquez sur « Lancer entre amis » !',
+            });
+            return;
+          }
+        } else if (count >= requiredCount) {
+          sendJson(ws, {
+            type: 'room:error',
+            message: 'Le salon est déjà complet pour ce mode : lancez entre amis !',
+          });
+          return;
+        }
+
+        cancelPartyRoomMatchmaking(room.code, false);
+        const queue = matchmakingQueues.get(qMode)!;
+        const partyPlayers: MatchmakingPlayerInfo[] = Array.from(room.players.values()).map((p) => ({
+          ws: p.ws,
+          playerId: p.id,
+          name: p.name,
+          skin: p.skin,
+        }));
+        queue.push({
+          partyId: `party-${room.code}`,
+          partyRoomCode: room.code,
+          players: partyPlayers,
+        });
+        broadcastQueueStatus(qMode);
+        tryMatchQueue(qMode);
+        return;
+      }
+
+      if (msg.type === 'room:cancel_matchmaking') {
+        if (sender.id !== room.hostId) return;
+        cancelPartyRoomMatchmaking(room.code, true);
+        return;
+      }
+
       if (msg.type === 'room:start_match') {
         if (sender.id !== room.hostId) return;
-        room.config = {
-          ...room.config,
-          activeItems: resolveActiveItems(room.config),
-        };
+        cancelPartyRoomMatchmaking(room.code, true);
+        room.pendingSuggestion = null;
         room.lobbyStatus = 'in_game';
+        room.isMatchmaking = false;
         room.hadMultiplayerMatch = room.players.size >= 2;
         room.roundNumber = 1;
         syncRoomTeams(room);
+        room.roundSeed = crypto.randomInt(1, 2147483647);
+        room.config = {
+          ...room.config,
+          activeItems: resolveActiveItems(room.config, room.roundSeed),
+        };
         broadcastRoom(room, {
           type: 'room:started',
           lobbyStatus: room.lobbyStatus,
+          isMatchmaking: room.isMatchmaking,
           config: room.config,
           maxPlayers: room.config.maxPlayers,
           match: serializeMatchState(room),
           players: Array.from(room.players.values()).map(serializePlayer),
         });
-        startRound(room, true, true);
+        beginLoadingBarrier(room, true);
+        return;
+      }
+
+      if (msg.type === 'player:ready') {
+        if (room.lobbyStatus !== 'in_game' || room.roundPhase !== 'loading') return;
+        room.readyPlayerIds.add(sender.id);
+        tryAdvanceLoadingBarrier(room);
+        return;
+      }
+
+      if (msg.type === 'chat:send') {
+        if (room.bannedPlayerIds.has(sender.id)) {
+          sendJson(ws, {
+            type: 'chat:moderation',
+            banned: true,
+            strikes: CHAT_BAN_STRIKE_LIMIT,
+            limit: CHAT_BAN_STRIKE_LIMIT,
+            message: 'Vous êtes banni du chat et du salon pour insultes.',
+          });
+          return;
+        }
+        const rawText = typeof msg.text === 'string' ? msg.text.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 220) : '';
+        if (!rawText) return;
+
+        const check = checkProfanity(rawText);
+        if (check.flagged) {
+          const nextStrikes = (room.chatStrikes.get(sender.id) ?? 0) + 1;
+          room.chatStrikes.set(sender.id, nextStrikes);
+          if (nextStrikes >= CHAT_BAN_STRIKE_LIMIT) {
+            room.bannedPlayerIds.add(sender.id);
+            sendJson(ws, {
+              type: 'chat:moderation',
+              banned: true,
+              strikes: nextStrikes,
+              limit: CHAT_BAN_STRIKE_LIMIT,
+              message: 'Banni du salon pour propos insultants répétés.',
+            });
+            appendSystemChat(room, `${sender.name} a été banni du salon (propos insultants).`);
+            leaveCurrentRoom(ws);
+            sendJson(ws, {
+              type: 'room:kicked',
+              reason: 'Vous avez été banni du salon par le filtre anti-insultes.',
+            });
+            return;
+          }
+          sendJson(ws, {
+            type: 'chat:moderation',
+            banned: false,
+            strikes: nextStrikes,
+            limit: CHAT_BAN_STRIKE_LIMIT,
+            message: `Message bloqué (insulte détectée) — avertissement ${nextStrikes}/${CHAT_BAN_STRIKE_LIMIT} avant bannissement.`,
+          });
+          return;
+        }
+
+        const chatMsg: LobbyChatMessage = {
+          id: crypto.randomUUID().slice(0, 10),
+          senderId: sender.id,
+          senderName: sender.name,
+          text: rawText,
+          timestamp: Date.now(),
+        };
+        room.chatMessages.push(chatMsg);
+        if (room.chatMessages.length > 80) {
+          room.chatMessages.shift();
+        }
+        broadcastRoom(room, {
+          type: 'chat:message',
+          message: chatMsg,
+          chatMessages: room.chatMessages,
+        });
         return;
       }
 
@@ -1591,6 +2293,7 @@ async function startServer(): Promise<void> {
           typeof msg.heldKind === 'string' ? msg.heldKind.slice(0, 24) : null;
         sender.aiming = Boolean(msg.aiming);
         sender.drivingCar = Boolean(msg.drivingCar);
+        sender.drivingDrone = Boolean(msg.drivingDrone);
         sender.ridingSheep = Boolean(msg.ridingSheep);
 
         broadcastRoom(
@@ -1598,6 +2301,55 @@ async function startServer(): Promise<void> {
           {
             type: 'player:state',
             player: serializePlayer(sender),
+          },
+          sender.id,
+        );
+        return;
+      }
+
+      if (msg.type === 'drone:event') {
+        const event = typeof msg.event === 'string' ? msg.event.slice(0, 24) : '';
+        const x = clampFinite(msg.x, -80, 80, sender.x);
+        const y = clampFinite(msg.y, -25, 40, sender.y + 1);
+        const z = clampFinite(msg.z, -80, 80, sender.z);
+        const yaw = clampFinite(msg.yaw, -100, 100, sender.yaw);
+        if (event === 'start' || event === 'state') {
+          sender.drivingDrone = true;
+        } else if (event === 'detonate' || event === 'expire') {
+          sender.drivingDrone = false;
+        } else {
+          return;
+        }
+        broadcastRoom(
+          room,
+          {
+            type: 'drone:event',
+            event,
+            playerId: sender.id,
+            x,
+            y,
+            z,
+            yaw,
+          },
+          sender.id,
+        );
+        return;
+      }
+
+      if (msg.type === 'item:event') {
+        const event = typeof msg.event === 'string' ? msg.event.slice(0, 24) : '';
+        const itemKey = typeof msg.itemKey === 'string' ? msg.itemKey.slice(0, 48) : '';
+        if (!itemKey || !event) return;
+        broadcastRoom(
+          room,
+          {
+            type: 'item:event',
+            event,
+            itemKey,
+            playerId: sender.id,
+            x: clampFinite(msg.x, -80, 80, 0),
+            y: clampFinite(msg.y, -25, 40, 0),
+            z: clampFinite(msg.z, -80, 80, 0),
           },
           sender.id,
         );
@@ -1805,10 +2557,10 @@ async function startServer(): Promise<void> {
           !sender.eliminated ||
           (room.pendingElimTimer !== null &&
             Date.now() - sender.eliminatedAt <= SIMULTANEOUS_ATTACK_GRACE_MS);
-        if (!victim || victim.eliminated || victim.drivingCar || !senderCanStillTrade) return;
+        if (!victim || victim.eliminated || victim.drivingCar || victim.drivingDrone || !senderCanStillTrade) return;
 
         if (
-          isTeamMode(room.config.mode) &&
+          isTeamMode(room.config) &&
           sender.id !== victim.id &&
           sender.team &&
           victim.team &&
@@ -1830,6 +2582,7 @@ async function startServer(): Promise<void> {
           victim.eliminated = true;
           victim.eliminatedAt = Date.now();
           victim.drivingCar = false;
+          victim.drivingDrone = false;
           victim.ridingSheep = false;
           for (const s of room.sheepState) {
             if (s.ownerId === victim.id) {
@@ -1889,6 +2642,7 @@ async function startServer(): Promise<void> {
               victimRef.eliminated = false;
               victimRef.eliminatedAt = 0;
               victimRef.drivingCar = false;
+              victimRef.drivingDrone = false;
               broadcastRoom(roomRef, {
                 type: 'player:respawned',
                 playerId: victimRef.id,
@@ -1905,10 +2659,9 @@ async function startServer(): Promise<void> {
         if (sender.eliminated) return;
         const roomMaxPain = room.config.maxPain;
         const damage = Math.round(clampFinite(msg.damage, 1, roomMaxPain, 10));
+        const rawKind = typeof msg.weaponKind === 'string' ? msg.weaponKind.slice(0, 24) : 'bomb';
         const weaponKind =
-          typeof msg.weaponKind === 'string' && msg.weaponKind.slice(0, 24) === 'minicar'
-            ? 'minicar'
-            : 'bomb';
+          rawKind === 'minicar' || rawKind === 'fakegrenade' || rawKind === 'drone' ? rawKind : 'bomb';
         sender.pain = Math.min(roomMaxPain, sender.pain + damage);
         sender.maxPain = roomMaxPain;
         const eliminatedNow = sender.pain >= roomMaxPain;

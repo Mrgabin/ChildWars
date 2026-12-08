@@ -398,8 +398,9 @@ export class RandomProp {
   }
 
   public stash(): void {
-    if (this.state !== 'held') return;
+    if (this.state !== 'held' && this.state !== 'stashed') return;
     this.state = 'stashed';
+    this.root.visible = false;
     this.root.removeFromParent();
   }
 
@@ -798,14 +799,15 @@ export class RandomPropManager {
     pools?: RoomSpawnPools,
     onPropProgress?: (id: string, label: string, phase: 'start' | 'done', fromCache?: boolean) => void,
     tableBudget?: DiningRoomTableBudget,
+    rng: () => number = Math.random,
   ): Promise<RandomPropManager> {
     const mgr = new RandomPropManager();
     const entries = getRdmEntriesForMap(map.mapId);
     if (entries.length === 0) return mgr;
 
     const metas = entries.map(([path]) => inferPropMeta(path));
-    const activePools = pools ?? scanRoomSpawnPools(map);
-    const spots = RandomPropManager.pickSpotsForMetas(map, activePools, avoidSpots, metas, tableBudget);
+    const activePools = pools ?? scanRoomSpawnPools(map, rng);
+    const spots = RandomPropManager.pickSpotsForMetas(map, activePools, avoidSpots, metas, tableBudget, rng);
 
     const loadedProps = await Promise.all(
       entries.map(async ([, url], i) => {
@@ -837,6 +839,7 @@ export class RandomPropManager {
     avoidSpots: THREE.Vector3[],
     metas: { targetSize: number }[],
     tableBudget?: DiningRoomTableBudget,
+    rng: () => number = Math.random,
   ): THREE.Vector3[] {
     const sp = map.spawnPoint;
     const found: THREE.Vector3[] = [];
@@ -844,9 +847,9 @@ export class RandomPropManager {
     for (let i = 0; i < metas.length; i++) {
       const isLarge = metas[i].targetSize >= 0.45;
       const fallback = new THREE.Vector3(
-        sp.x + (Math.random() - 0.5) * 3.0,
+        sp.x + (rng() - 0.5) * 3.0,
         sp.y,
-        sp.z - 1.4 + (Math.random() - 0.5) * 1.6,
+        sp.z - 1.4 + (rng() - 0.5) * 1.6,
       );
       found.push(
         pickRoomItemSpot(pools, map, avoidSpots, {
@@ -854,6 +857,7 @@ export class RandomPropManager {
           fallback,
           tableBudget,
           allowTable: !isLarge,
+          rng,
         }),
       );
     }
@@ -1021,6 +1025,7 @@ export class RandomPropManager {
     pools?: RoomSpawnPools,
     avoidSpots?: THREE.Vector3[],
     tableBudget?: DiningRoomTableBudget,
+    rng: () => number = Math.random,
   ): void {
     this.heldProp = null;
     this.targetedProp = null;
@@ -1031,6 +1036,7 @@ export class RandomPropManager {
         avoidSpots,
         this.props.map((p) => ({ targetSize: p.baseTargetSize })),
         tableBudget,
+        rng,
       );
       for (let i = 0; i < this.props.length; i++) {
         this.props[i].setSpawnSpot(spots[i]);

@@ -55,8 +55,8 @@ export class KnifeProp {
   private slashCooldown = 0;
   private outlineMeshes: THREE.Mesh[] = [];
 
-  private static readonly SLASH_DURATION = 0.28;
-  private static readonly SLASH_COOLDOWN = 0.34;
+  private static readonly SLASH_DURATION = 0.24;
+  private static readonly SLASH_COOLDOWN = 0.26;
   private static readonly PICKUP_RANGE = 2.8;
   private static readonly COLLIDER_RADIUS = 0.06;
   private static readonly GRAVITY = -19;
@@ -220,9 +220,10 @@ export class KnifeProp {
   }
 
   public holster(): void {
-    if (this.state !== 'held') return;
+    if (this.state === 'ground') return;
     this.state = 'stashed';
     this.slashTimer = 0;
+    this.root.visible = false;
     this.root.removeFromParent();
   }
 

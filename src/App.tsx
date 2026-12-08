@@ -1,10 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import { BookOpen, Lock, MessageSquare, Send, Shield, Sparkles, Unlock, Zap } from 'lucide-react';
 import { BasketballBackdrop3D } from './components/BasketballBackdrop3D';
 import { HomeScreen } from './components/HomeScreen';
+import { WikiModal } from './components/WikiModal';
 import { DEFAULT_AUDIO_VOLUMES } from './game/audio';
 import { DEFAULT_BOMB_HELD_POSE } from './game/bomb';
-import { getBombVariant, type BombVariantId } from './game/bombVariants';
+import {
+  BOMB_VARIANT_IDS,
+  BOMB_VARIANTS,
+  getBombVariant,
+  type BombVariantId,
+} from './game/bombVariants';
 import { DEFAULT_DART_HELD_POSE } from './game/dart';
 import { GameEngine } from './game/engine';
 import {
@@ -34,6 +41,7 @@ import {
   createDefaultRoomConfig,
   DEFAULT_GAME_SETTINGS,
   DEFAULT_KEY_BINDINGS,
+  isTeamModeConfig,
   type AudioVolumes,
   type GamePhase,
   type GameSettings,
@@ -65,21 +73,24 @@ const KEY_ACTION_ITEMS: { action: KeyAction; label: string; group: 'move' | 'act
   { action: 'pickup', label: 'Ramasser', group: 'actions' },
   { action: 'drop', label: 'Lâcher', group: 'actions' },
   { action: 'reload', label: 'Recharger', group: 'actions' },
-  { action: 'slot1', label: 'Équipement 1 (Couteau)', group: 'actions' },
-  { action: 'slot2', label: 'Équipement 2 (Objet)', group: 'actions' },
+  { action: 'slot1', label: 'Équipement 1 (Couteau/Nerf/Sheriff)', group: 'actions' },
+  { action: 'slot2', label: 'Équipement 2 (Objet/Bombes)', group: 'actions' },
   { action: 'dismount', label: 'Descendre du mouton', group: 'actions' },
+  { action: 'droneDetonate', label: 'Détoner Drone', group: 'actions' },
   { action: 'calibrate', label: 'Ajuster position / taille', group: 'actions' },
   { action: 'noclip', label: 'Passe-murs', group: 'actions' },
 ];
 
 const WEAPON_DISPLAY_NAMES: Record<string, string> = {
   watergun: 'Pistolet peinture',
-  woodgun: 'Pistolet cure-dents',
+  woodgun: 'Revolver Sheriff',
   nerfgun: 'Nerf',
   knife: 'Couteau',
   bomb: 'Grenade',
+  fakegrenade: 'Grenade piégée',
   dart: 'Fléchette',
   minicar: 'Mini voiture',
+  drone: 'Drone kamikaze',
 };
 
 function formatWeaponDisplayName(kind: string): string {
@@ -222,18 +233,25 @@ function createInitialMultiplayerState(): MultiplayerRoomState {
     hostId: null,
     maxPlayers: 6,
     lobbyStatus: 'waiting',
+    isMatchmaking: false,
     config: createDefaultRoomConfig('ffa'),
     matchmaking: createDefaultMatchmakingState(),
     players: [],
     match: createDefaultMatchState(),
+    chatMessages: [],
+    pendingSuggestion: null,
+    bannedNotice: null,
     error: null,
   };
 }
 
 function createInitialHudState(roomConfig?: RoomConfig): HudState {
   const cfg = roomConfig ?? createDefaultRoomConfig('ffa');
-  const hasKnife = cfg.activeItems.includes('knife');
-  const hasStartNerf = cfg.mode === 'kamikaze';
+  const hasStartSheriff = cfg.mode === 'only_sheriff';
+  const hasStartNerf =
+    cfg.mode === 'kamikaze' ||
+    (cfg.mode === 'custom' && Boolean(cfg.customKamikazeLoadout));
+  const hasKnife = !hasStartSheriff && !hasStartNerf && cfg.activeItems.includes('knife');
   return {
     pointerLocked: false,
     loaded: false,
@@ -249,22 +267,41 @@ function createInitialHudState(roomConfig?: RoomConfig): HudState {
     crouching: false,
     sprinting: false,
     activeSlot: 1,
-    slot1Label: hasKnife ? 'Couteau' : hasStartNerf ? 'Pistolet Nerf' : null,
+    slot1Label: hasStartSheriff
+      ? 'Pistolet Nerf (Sheriff)'
+      : hasKnife
+        ? 'Couteau'
+        : hasStartNerf
+          ? 'Pistolet Nerf'
+          : null,
     slot2Label: null,
-    heldWeaponKind: hasKnife ? 'knife' : hasStartNerf ? 'nerfgun' : null,
-    heldItemLabel: hasKnife ? 'Couteau' : hasStartNerf ? 'Pistolet Nerf' : null,
+    heldWeaponKind: hasStartSheriff
+      ? 'nerfgun'
+      : hasKnife
+        ? 'knife'
+        : hasStartNerf
+          ? 'nerfgun'
+          : null,
+    heldItemLabel: hasStartSheriff
+      ? 'Pistolet Nerf (Sheriff)'
+      : hasKnife
+        ? 'Couteau'
+        : hasStartNerf
+          ? 'Pistolet Nerf'
+          : null,
     pickupPromptLabel: null,
     calibratingGun: false,
     calibratingProp: false,
     calibratingCharacter: false,
     calibratingSheep: false,
+    adminUnlocked: false,
     heldPropId: null,
     heldPropScale: 1,
     heldPropSizeMeters: 0,
     aimingGun: false,
     aimMode: DEFAULT_GAME_SETTINGS.aimMode,
-    waterGunAmmo: hasStartNerf ? 1 : 40,
-    waterGunMaxAmmo: hasStartNerf ? 1 : 40,
+    waterGunAmmo: hasStartSheriff || hasStartNerf ? 1 : 40,
+    waterGunMaxAmmo: hasStartSheriff || hasStartNerf ? 1 : 40,
     reloadingWaterGun: false,
     bombArmed: false,
     bombFuseRemaining: 0,
@@ -273,6 +310,12 @@ function createInitialHudState(roomConfig?: RoomConfig): HudState {
     sheepMountPrompt: false,
     carFuseRemaining: 0,
     carSpeed: 0,
+    droneHud: {
+      piloting: false,
+      remainingSec: 0,
+      maxDurationSec: 60,
+      altitude: 0,
+    },
     playerPain: 0,
     playerMaxPain: cfg.maxPain,
     damageFlash: 0,
@@ -286,7 +329,9 @@ function createInitialHudState(roomConfig?: RoomConfig): HudState {
       config: cfg,
     },
     kamikazeHud: {
-      enabled: cfg.mode === 'kamikaze',
+      enabled:
+        cfg.mode === 'kamikaze' ||
+        (cfg.mode === 'custom' && Boolean(cfg.customKamikazeLoadout)),
       inventory: [],
       activeIndex: 0,
       supplyTimerSec: 7,
@@ -346,9 +391,25 @@ export default function App() {
     nerfgun: { held: { ...DEFAULT_NERFGUN_HELD_POSE }, aim: { ...DEFAULT_NERFGUN_AIM_POSE } },
     knife: { held: { ...DEFAULT_KNIFE_HELD_POSE }, aim: { ...DEFAULT_KNIFE_HELD_POSE } },
     bomb: { held: { ...DEFAULT_BOMB_HELD_POSE }, aim: { ...DEFAULT_BOMB_HELD_POSE } },
+    fakegrenade: { held: { ...DEFAULT_BOMB_HELD_POSE }, aim: { ...DEFAULT_BOMB_HELD_POSE } },
     dart: { held: { ...DEFAULT_DART_HELD_POSE }, aim: { ...DEFAULT_DART_HELD_POSE } },
     minicar: { held: { ...DEFAULT_MINICAR_HELD_POSE }, aim: { ...DEFAULT_MINICAR_HELD_POSE } },
+    drone: { held: { ...DEFAULT_BOMB_HELD_POSE }, aim: { ...DEFAULT_BOMB_HELD_POSE } },
   }));
+  const [mpClientInstance, setMpClientInstance] = useState<MultiplayerClient | null>(null);
+  const [wikiOpen, setWikiOpen] = useState(false);
+  const [adminUnlocked, setAdminUnlocked] = useState(false);
+  const [adminPromptOpen, setAdminPromptOpen] = useState(false);
+  const [adminCodeInput, setAdminCodeInput] = useState('');
+  const [adminCodeError, setAdminCodeError] = useState(false);
+  const [adminMenuOpen, setAdminMenuOpen] = useState(false);
+  const [adminBombVariant, setAdminBombVariant] = useState<BombVariantId>('classic');
+  const adminInputRef = useRef<HTMLInputElement | null>(null);
+  const adminUnlockedRef = useRef(adminUnlocked);
+  adminUnlockedRef.current = adminUnlocked;
+  const [inGameChatOpen, setInGameChatOpen] = useState(false);
+  const [inGameChatInput, setInGameChatInput] = useState('');
+  const inGameChatInputRef = useRef<HTMLInputElement | null>(null);
   const [audioVolumes, setAudioVolumes] = useState<AudioVolumes>(() => loadSavedAudioVolumes());
   const [gameSettings, setGameSettings] = useState<GameSettings>(() => loadSavedGameSettings());
   const [keyBindings, setKeyBindings] = useState<KeyBindings>(() => loadSavedKeyBindings());
@@ -398,6 +459,7 @@ export default function App() {
   appScreenRef.current = appScreen;
   const activeRoomConfigRef = useRef(activeRoomConfig);
   activeRoomConfigRef.current = activeRoomConfig;
+  const inMpRoomInGameRef = useRef(false);
 
   const phaseRef = useRef<GamePhase>(phase);
   phaseRef.current = phase;
@@ -902,6 +964,21 @@ export default function App() {
         setPhase('playing');
         setAppScreen('game');
       },
+      onRoomReturnedToLobby: (config, players, match) => {
+        activeRoomConfigRef.current = config;
+        setActiveRoomConfig(config);
+        setMpRoomState((prev) => ({
+          ...prev,
+          lobbyStatus: 'waiting',
+          config,
+          maxPlayers: config.maxPlayers,
+          players,
+          match,
+          pendingSuggestion: null,
+        }));
+        setPhase('playing');
+        setAppScreen('home');
+      },
       onRoundStart: (players, selfId, match) => {
         setMpRoomState((prev) => ({ ...prev, players, selfId, match }));
       },
@@ -936,10 +1013,12 @@ export default function App() {
       onMatchTimer: () => {},
     });
     mpClientRef.current = client;
+    setMpClientInstance(client);
     bindHomeMpCallbacks(client);
     return () => {
       client.dispose();
       mpClientRef.current = null;
+      setMpClientInstance(null);
     };
   }, [bindHomeMpCallbacks]);
 
@@ -982,6 +1061,15 @@ export default function App() {
     mpClientRef.current?.leaveMatchmaking();
   }, []);
 
+  const handleStartPartyMatchmaking = useCallback(() => {
+    setRebindingAction(null);
+    mpClientRef.current?.startPartyMatchmaking();
+  }, []);
+
+  const handleCancelPartyMatchmaking = useCallback(() => {
+    mpClientRef.current?.cancelPartyMatchmaking();
+  }, []);
+
   const handleCreateWaitingRoom = useCallback(() => {
     setRebindingAction(null);
     mpClientRef.current?.createRoom(
@@ -1003,6 +1091,26 @@ export default function App() {
     mpClientRef.current?.updateRoomConfig(config);
   }, []);
 
+  const handleTransferHost = useCallback((targetPlayerId: string) => {
+    mpClientRef.current?.transferHost(targetPlayerId);
+  }, []);
+
+  const handleSuggestRoomConfig = useCallback((config: Partial<RoomConfig>) => {
+    mpClientRef.current?.suggestRoomConfig(config);
+  }, []);
+
+  const handleResolveSuggestion = useCallback((suggestionId: string, accept: boolean) => {
+    mpClientRef.current?.resolveSuggestion(suggestionId, accept);
+  }, []);
+
+  const handleSendChatMessage = useCallback((text: string) => {
+    mpClientRef.current?.sendChatMessage(text);
+  }, []);
+
+  const handleClearBannedNotice = useCallback(() => {
+    mpClientRef.current?.clearBannedNotice();
+  }, []);
+
   const handleSwitchTeam = useCallback((team: TeamId) => {
     mpClientRef.current?.switchTeam(team);
   }, []);
@@ -1017,9 +1125,21 @@ export default function App() {
     mpClientRef.current?.leaveRoom();
   }, []);
 
+  const returnToWaitingLobby = useCallback(() => {
+    setRebindingAction(null);
+    setPauseTab('general');
+    if (mpClientRef.current && mpClientRef.current.state.roomCode) {
+      mpClientRef.current.returnToLobby();
+      return;
+    }
+    setPhase('playing');
+    setAppScreen('home');
+  }, []);
+
   const returnToHome = useCallback(() => {
     setRebindingAction(null);
     setPauseTab('general');
+    inMpRoomInGameRef.current = false;
     if (mpClientRef.current) {
       bindHomeMpCallbacks(mpClientRef.current);
       mpClientRef.current.leaveMatchmaking();
@@ -1035,14 +1155,55 @@ export default function App() {
     setHudState(createInitialHudState(defCfg));
   }, [bindHomeMpCallbacks]);
 
+  const handlePauseQuitMatch = useCallback(() => {
+    if (hudState.multiplayer.roomCode && !hudState.multiplayer.isMatchmaking) {
+      returnToWaitingLobby();
+    } else {
+      returnToHome();
+    }
+  }, [
+    hudState.multiplayer.roomCode,
+    hudState.multiplayer.isMatchmaking,
+    returnToWaitingLobby,
+    returnToHome,
+  ]);
+
   useEffect(() => {
     if (appScreen !== 'game') return;
     const container = mountRef.current;
     if (!container) return;
 
     const mpClient = mpClientRef.current;
+    inMpRoomInGameRef.current = Boolean(mpClient?.state.roomCode);
     const engine = new GameEngine(container, {
-      onStateChange: (next) => setHudState(next),
+      onStateChange: (next) => {
+        setHudState(next);
+        setMpRoomState(next.multiplayer);
+        if (next.multiplayer.roomCode) {
+          inMpRoomInGameRef.current = true;
+        }
+        if (
+          appScreenRef.current === 'game' &&
+          next.multiplayer.roomCode &&
+          next.multiplayer.lobbyStatus === 'waiting'
+        ) {
+          activeRoomConfigRef.current = next.multiplayer.config;
+          setActiveRoomConfig(next.multiplayer.config);
+          setPhase('playing');
+          setAppScreen('home');
+        } else if (
+          appScreenRef.current === 'game' &&
+          inMpRoomInGameRef.current &&
+          !next.multiplayer.roomCode
+        ) {
+          inMpRoomInGameRef.current = false;
+          const defCfg = createDefaultRoomConfig('ffa');
+          activeRoomConfigRef.current = defCfg;
+          setActiveRoomConfig(defCfg);
+          setPhase('playing');
+          setAppScreen('home');
+        }
+      },
       onRequestPause: () => {
         if (phaseRef.current === 'playing') {
           setPhase('paused');
@@ -1061,6 +1222,7 @@ export default function App() {
     engine.setPlayerSkin(playerSkinRef.current);
     engine.setSheepRiderPose(sheepRiderPoseRef.current);
     engine.setSheepModelPose(sheepModelPoseRef.current);
+    engine.setAdminUnlocked(adminUnlockedRef.current);
 
     engineRef.current = engine;
     return () => {
@@ -1109,14 +1271,111 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (rebindingAction) return;
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
+      const isCaretKey =
+        e.key === '^' ||
+        e.code === 'BracketLeft' ||
+        (e.key === 'Dead' && e.code === 'BracketLeft');
+
+      if (!isTyping && isCaretKey && !e.repeat) {
+        e.preventDefault();
+        document.exitPointerLock?.();
+        if (adminUnlockedRef.current) {
+          setAdminMenuOpen((prev) => !prev);
+        } else {
+          setAdminCodeInput('');
+          setAdminCodeError(false);
+          setAdminPromptOpen(true);
+          window.setTimeout(() => adminInputRef.current?.focus(), 30);
+        }
+        return;
+      }
+
+      if (e.code === 'Escape') {
+        if (adminPromptOpen) {
+          e.preventDefault();
+          setAdminPromptOpen(false);
+          return;
+        }
+        if (adminMenuOpen) {
+          e.preventDefault();
+          setAdminMenuOpen(false);
+          return;
+        }
+        if (inGameChatOpen) {
+          e.preventDefault();
+          setInGameChatOpen(false);
+          return;
+        }
+      }
+
       if (phaseRef.current === 'paused' && e.code === 'Escape') {
         e.preventDefault();
-        resumeGame();
+        if (wikiOpen) {
+          setWikiOpen(false);
+        } else {
+          resumeGame();
+        }
+        return;
+      }
+      if (
+        appScreenRef.current === 'game' &&
+        phaseRef.current === 'playing' &&
+        !isTyping &&
+        e.code === 'KeyT' &&
+        mpRoomState.roomCode
+      ) {
+        e.preventDefault();
+        document.exitPointerLock?.();
+        setInGameChatOpen(true);
+        window.setTimeout(() => inGameChatInputRef.current?.focus(), 30);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [rebindingAction, resumeGame]);
+  }, [
+    rebindingAction,
+    resumeGame,
+    wikiOpen,
+    mpRoomState.roomCode,
+    adminPromptOpen,
+    adminMenuOpen,
+    inGameChatOpen,
+  ]);
+
+  const visibleKeyActionItems = useMemo(
+    () =>
+      adminUnlocked
+        ? KEY_ACTION_ITEMS
+        : KEY_ACTION_ITEMS.filter((it) => it.action !== 'noclip' && it.action !== 'calibrate'),
+    [adminUnlocked],
+  );
+
+  const handleSubmitAdminCode = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      if (adminCodeInput.trim() === 'binbin') {
+        setAdminUnlocked(true);
+        engineRef.current?.setAdminUnlocked(true);
+        setAdminPromptOpen(false);
+        setAdminCodeError(false);
+        setAdminCodeInput('');
+        setAdminMenuOpen(true);
+      } else {
+        setAdminCodeError(true);
+      }
+    },
+    [adminCodeInput],
+  );
+
+  const handleLockAdmin = useCallback(() => {
+    setAdminUnlocked(false);
+    setAdminMenuOpen(false);
+    setAdminPromptOpen(false);
+    engineRef.current?.setAdminUnlocked(false);
+  }, []);
 
   const postureLabel = hudState.ridingSheep
     ? `Sur un mouton [${keyBindings.dismount.label}]`
@@ -1127,6 +1386,8 @@ export default function App() {
         : 'Debout';
 
   const mpMatch = hudState.multiplayer.match;
+  const isLoadingBarrierPhase =
+    Boolean(hudState.multiplayer.roomCode) && mpMatch.roundPhase === 'loading';
   const isRoundPlaying =
     !hudState.multiplayer.roomCode || mpMatch.roundPhase === 'playing';
   const isReplayPhase =
@@ -1142,6 +1403,249 @@ export default function App() {
     });
   }, [hudState.multiplayer.players]);
 
+  const wikiNode = <WikiModal open={wikiOpen} onClose={() => setWikiOpen(false)} />;
+
+  const adminCodeModalNode = adminPromptOpen && !adminUnlocked && (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs pointer-events-auto">
+      <form
+        onSubmit={handleSubmitAdminCode}
+        className="w-full max-w-xs rounded-2xl bg-slate-900 border-2 border-amber-400/80 p-4 shadow-2xl space-y-3"
+      >
+        <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+          <div className="flex items-center gap-2 text-amber-300 font-bold text-sm">
+            <Lock className="w-4 h-4" />
+            <span>Accès Administrateur</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setAdminPromptOpen(false)}
+            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 cursor-pointer"
+          >
+            ×
+          </button>
+        </div>
+        <div className="space-y-1.5">
+          <label className="text-[11px] text-slate-300 block">
+            Entrez le code administrateur :
+          </label>
+          <input
+            ref={adminInputRef}
+            type="password"
+            value={adminCodeInput}
+            onChange={(e) => {
+              setAdminCodeInput(e.target.value);
+              if (adminCodeError) setAdminCodeError(false);
+            }}
+            placeholder="Code..."
+            className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-amber-400 font-mono"
+          />
+          {adminCodeError && (
+            <p className="text-[11px] text-rose-400 font-semibold">
+              Code incorrect. Accès refusé.
+            </p>
+          )}
+        </div>
+        <div className="flex gap-2">
+          <button
+            type="submit"
+            className="flex-1 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs cursor-pointer"
+          >
+            Valider
+          </button>
+          <button
+            type="button"
+            onClick={() => setAdminPromptOpen(false)}
+            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer"
+          >
+            Annuler
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+
+  const adminMenuNode = adminUnlocked && adminMenuOpen && (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs pointer-events-auto">
+      <div className="w-full max-w-xl max-h-[88vh] overflow-y-auto rounded-2xl bg-slate-900 border-2 border-amber-400/80 p-4 shadow-2xl space-y-3.5 text-xs">
+        <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
+          <div className="flex items-center gap-2">
+            <Shield className="w-4 h-4 text-amber-300" />
+            <span className="font-bold text-sm text-amber-300">
+              Menu Administrateur [^]
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleLockAdmin}
+              className="px-2.5 py-1 rounded-lg bg-rose-950/80 hover:bg-rose-900 border border-rose-500/60 text-[11px] text-rose-200 font-semibold cursor-pointer flex items-center gap-1"
+            >
+              <Unlock className="w-3 h-3" />
+              <span>Verrouiller</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setAdminMenuOpen(false)}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[11px] text-slate-200 cursor-pointer"
+            >
+              Fermer
+            </button>
+          </div>
+        </div>
+
+        {appScreen === 'home' ? (
+          <div className="rounded-xl bg-slate-950/90 border border-slate-800 p-3 text-slate-300 leading-relaxed">
+            Mode Administrateur <strong className="text-emerald-300">déverrouillé</strong> pour cette session. Lancez une partie et appuyez sur <strong className="text-amber-300">^</strong> pour utiliser le passe-murs, la calibration, le spawn d’objets et les événements.
+          </div>
+        ) : (
+          <>
+            {/* Movement & Size/Calibration Tools */}
+            <div className="space-y-2 rounded-xl bg-slate-950/85 border border-slate-800 p-3">
+              <div className="text-[11px] uppercase tracking-wider font-bold text-sky-300">
+                Déplacement, Vol &amp; Taille
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.toggleNoclipAdmin()}
+                  className={`py-2 px-3 rounded-lg border font-bold cursor-pointer transition-colors ${
+                    hudState.noclip
+                      ? 'bg-amber-500 text-slate-950 border-amber-300'
+                      : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
+                  }`}
+                >
+                  Passe-murs / Vol [{keyBindings.noclip.label}] : {hudState.noclip ? 'ON' : 'OFF'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const eng = engineRef.current;
+                    if (!eng) return;
+                    if (hudState.heldWeaponKind || (!hudState.heldWeaponKind && hudState.heldItemLabel)) {
+                      eng.setCalibratingGun(!hudState.calibratingGun && !hudState.calibratingProp);
+                    } else if (hudState.ridingSheep && !hudState.heldItemLabel) {
+                      eng.setCalibratingSheep(!hudState.calibratingSheep);
+                    } else {
+                      eng.setCalibratingCharacter(!hudState.calibratingCharacter);
+                    }
+                    setAdminMenuOpen(false);
+                  }}
+                  className="py-2 px-3 rounded-lg border bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-100 font-bold cursor-pointer"
+                >
+                  Ajuster position / taille [{keyBindings.calibrate.label}]
+                </button>
+              </div>
+              {!hudState.heldWeaponKind && hudState.heldItemLabel && (
+                <label className="block pt-1 space-y-1">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-slate-300">
+                      Taille objet en main ({hudState.heldItemLabel})
+                    </span>
+                    <span className="font-mono text-sky-300">
+                      {hudState.heldPropScale.toFixed(2)}×
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.25}
+                    max={4.0}
+                    step={0.05}
+                    value={hudState.heldPropScale}
+                    onChange={(e) => engineRef.current?.setHeldPropScale(Number(e.target.value))}
+                    className="w-full accent-sky-400 cursor-pointer"
+                  />
+                </label>
+              )}
+            </div>
+
+            {/* Spawn Objects in Front of Player */}
+            <div className="space-y-2 rounded-xl bg-slate-950/85 border border-slate-800 p-3">
+              <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider font-bold text-emerald-300">
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Faire apparaître un objet devant vous</span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                {(
+                  [
+                    ['nerfgun', 'Pistolet Nerf'],
+                    ['woodgun', 'Pistolet cure-dents'],
+                    ['watergun', 'Pistolet à eau'],
+                    ['knife', 'Couteau'],
+                    ['fakegrenade', 'Grenade piégée'],
+                    ['dart', 'Fléchette'],
+                    ['drone', 'Drone kamikaze'],
+                    ['minicar', 'Mini voiture RC'],
+                    ['sheep', 'Mouton'],
+                    ['prop', 'Objet aléatoire'],
+                  ] as const
+                ).map(([kind, label]) => (
+                  <button
+                    key={kind}
+                    type="button"
+                    onClick={() => void engineRef.current?.adminSpawnItem(kind)}
+                    className="py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-emerald-900/60 border border-slate-700 hover:border-emerald-400/70 text-slate-100 font-semibold cursor-pointer text-left truncate"
+                  >
+                    + {label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <select
+                  value={adminBombVariant}
+                  onChange={(e) => setAdminBombVariant(e.target.value as BombVariantId)}
+                  className="flex-1 min-w-44 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-amber-400"
+                >
+                  {BOMB_VARIANT_IDS.map((vid) => (
+                    <option key={vid} value={vid}>
+                      {BOMB_VARIANTS[vid].name} — {BOMB_VARIANTS[vid].shortEffect}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => void engineRef.current?.adminSpawnItem('bomb', adminBombVariant)}
+                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
+                >
+                  + Bombe choisie
+                </button>
+              </div>
+            </div>
+
+            {/* Trigger Admin Events */}
+            <div className="space-y-2 rounded-xl bg-slate-950/85 border border-slate-800 p-3">
+              <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider font-bold text-amber-300">
+                <Zap className="w-3.5 h-3.5" />
+                <span>Déclencher un événement</span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                {(
+                  [
+                    ['explosion', 'Explosion Méga'],
+                    ['confetti', 'Pluie Confetti'],
+                    ['cryo', 'Vague Cryo'],
+                    ['chaos', 'Onde Chaos'],
+                    ['heal', 'Soin 100%'],
+                    ['teleport_spawn', 'TP au Spawn'],
+                    ['clear_splats', 'Nettoyer taches'],
+                  ] as const
+                ).map(([evId, label]) => (
+                  <button
+                    key={evId}
+                    type="button"
+                    onClick={() => engineRef.current?.adminTriggerEvent(evId)}
+                    className="py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-amber-900/55 border border-slate-700 hover:border-amber-400/70 text-slate-100 font-semibold cursor-pointer truncate"
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+
   if (appScreen === 'home') {
     return (
       <div
@@ -1155,7 +1659,7 @@ export default function App() {
           audioVolumes={audioVolumes}
           gameSettings={gameSettings}
           keyBindings={keyBindings}
-          keyActionItems={KEY_ACTION_ITEMS}
+          keyActionItems={visibleKeyActionItems}
           rebindingAction={rebindingAction}
           roomCodeInput={roomCodeInput}
           mpState={mpRoomState}
@@ -1172,13 +1676,24 @@ export default function App() {
           onStartSoloKamikaze={handleStartSoloKamikaze}
           onStartMatchmaking={handleStartMatchmaking}
           onCancelMatchmaking={handleCancelMatchmaking}
+          onStartPartyMatchmaking={handleStartPartyMatchmaking}
+          onCancelPartyMatchmaking={handleCancelPartyMatchmaking}
           onCreateWaitingRoom={handleCreateWaitingRoom}
           onJoinRoom={handleJoinRoom}
           onUpdateRoomConfig={handleUpdateRoomConfig}
+          onTransferHost={handleTransferHost}
+          onSuggestRoomConfig={handleSuggestRoomConfig}
+          onResolveSuggestion={handleResolveSuggestion}
+          onSendChatMessage={handleSendChatMessage}
+          onClearBannedNotice={handleClearBannedNotice}
           onSwitchTeam={handleSwitchTeam}
           onStartLobbyMatch={handleStartLobbyMatch}
           onLeaveLobby={handleLeaveLobby}
+          onOpenWiki={() => setWikiOpen(true)}
         />
+        {wikiNode}
+        {adminCodeModalNode}
+        {adminMenuNode}
       </div>
     );
   }
@@ -1189,10 +1704,7 @@ export default function App() {
       : activeRoomConfig.mapId === 'squidgamemap'
         ? 'Squid Game'
         : 'DiningRoom';
-  const isTeamHudMode =
-    hudState.multiplayer.config.mode === '2v2' ||
-    hudState.multiplayer.config.mode === '3v3' ||
-    hudState.multiplayer.config.mode === 'kamikaze';
+  const isTeamHudMode = isTeamModeConfig(hudState.multiplayer.config);
   const blueTeamScore = sortedMatchPlayers
     .filter((p) => p.team === 'blue')
     .reduce((max, p) => Math.max(max, p.score), 0);
@@ -1200,11 +1712,19 @@ export default function App() {
     .filter((p) => p.team === 'red')
     .reduce((max, p) => Math.max(max, p.score), 0);
 
+  const remainingHp = Math.max(0, hudState.playerMaxPain - hudState.playerPain);
+  const criticalHpThreshold = Math.max(6, Math.round(hudState.playerMaxPain * 0.14));
+  const isCriticalHp =
+    hudState.loaded && !hudState.eliminated && remainingHp > 0 && remainingHp <= criticalHpThreshold;
+
   return (
     <div
       className="relative w-screen h-screen overflow-hidden bg-[#0e1318] text-slate-100"
       onContextMenu={(e) => e.preventDefault()}
     >
+      {wikiNode}
+      {adminCodeModalNode}
+      {adminMenuNode}
       <div ref={mountRef} className="absolute inset-0 cursor-crosshair" />
 
       {!hudState.loaded && (
@@ -1325,9 +1845,11 @@ export default function App() {
             >
               {postureLabel}
             </span>
-            <span className={hudState.noclip ? 'text-amber-300 font-semibold' : 'text-slate-400'}>
-              [{keyBindings.noclip.label}] {hudState.noclip ? 'Passe-murs ACTIF' : 'Collisions'}
-            </span>
+            {hudState.adminUnlocked && (
+              <span className={hudState.noclip ? 'text-amber-300 font-semibold' : 'text-slate-400'}>
+                [{keyBindings.noclip.label}] {hudState.noclip ? 'Passe-murs ACTIF' : 'Collisions'}
+              </span>
+            )}
           </div>
 
           {/* Top-center Multiplayer Match Timer & Score Bar */}
@@ -1445,8 +1967,8 @@ export default function App() {
             </div>
           )}
 
-          {/* Left-side live weapon calibration drawer */}
-          {hudState.heldWeaponKind && hudState.calibratingGun && (
+          {/* Left-side live weapon calibration drawer (Admin only) */}
+          {hudState.adminUnlocked && hudState.heldWeaponKind && hudState.calibratingGun && (
             <div
               className="absolute top-12 left-3 w-72 max-h-[calc(100vh-5rem)] overflow-y-auto rounded-lg border border-slate-700/80 p-3 space-y-2.5 text-xs pointer-events-auto"
               style={{ background: 'rgba(10, 14, 22, 0.92)' }}
@@ -1627,8 +2149,8 @@ export default function App() {
             </div>
           )}
 
-          {/* Left-side live size editor drawer for any held random prop [G] */}
-          {!hudState.heldWeaponKind && hudState.heldItemLabel && hudState.calibratingProp && (
+          {/* Left-side live size editor drawer for any held random prop [G] (Admin only) */}
+          {hudState.adminUnlocked && !hudState.heldWeaponKind && hudState.heldItemLabel && hudState.calibratingProp && (
             <div
               className="absolute top-12 left-3 w-72 rounded-lg border border-slate-700/80 p-3 space-y-3 text-xs pointer-events-auto"
               style={{ background: 'rgba(10, 14, 22, 0.92)' }}
@@ -1720,8 +2242,8 @@ export default function App() {
             </div>
           )}
 
-          {/* Left-side live 3D Character calibration drawer [G with empty hands] */}
-          {hudState.calibratingCharacter && (
+          {/* Left-side live 3D Character calibration drawer [G with empty hands] (Admin only) */}
+          {hudState.adminUnlocked && hudState.calibratingCharacter && (
             <div
               className="absolute top-12 left-3 w-72 max-h-[calc(100vh-5rem)] overflow-y-auto rounded-lg border border-emerald-700/80 p-3 space-y-2.5 text-xs pointer-events-auto"
               style={{ background: 'rgba(10, 14, 22, 0.92)' }}
@@ -1873,8 +2395,8 @@ export default function App() {
             </div>
           )}
 
-          {/* Left-side live 3D Sheep & Rider calibration drawer [G on sheep in Slot 2 empty-handed] */}
-          {hudState.calibratingSheep && (
+          {/* Left-side live 3D Sheep & Rider calibration drawer [G on sheep in Slot 2 empty-handed] (Admin only) */}
+          {hudState.adminUnlocked && hudState.calibratingSheep && (
             <div
               className="absolute top-12 left-3 w-76 max-h-[calc(100vh-5rem)] overflow-y-auto rounded-lg border border-cyan-500/80 p-3 space-y-2.5 text-xs pointer-events-auto"
               style={{ background: 'rgba(10, 14, 22, 0.94)' }}
@@ -2194,6 +2716,159 @@ export default function App() {
             />
           )}
 
+          {/* Critical low-HP red peripheral vignette / contour (1-6+ PV restants) */}
+          {isCriticalHp && (
+            <div
+              className="absolute inset-0 pointer-events-none animate-pulse"
+              style={{
+                background:
+                  'radial-gradient(circle, rgba(220,38,38,0) 56%, rgba(220,38,38,0.44) 86%, rgba(185,28,28,0.78) 100%)',
+                boxShadow:
+                  'inset 0 0 70px rgba(239, 68, 68, 0.72), inset 0 0 18px rgba(248, 113, 113, 0.9)',
+              }}
+            />
+          )}
+
+          {/* Pre-match Loading Sync Barrier Overlay (BUG-02) */}
+          {isLoadingBarrierPhase && (
+            <div className="absolute inset-0 flex items-center justify-center p-4 pointer-events-auto bg-[#070e1d]/80 backdrop-blur-sm">
+              <div className="w-full max-w-md rounded-2xl bg-slate-950/95 border-2 border-amber-400/70 p-5 shadow-2xl space-y-3 text-center">
+                <div className="text-xs font-mono uppercase tracking-widest text-amber-300 font-bold">
+                  Barrière de synchronisation
+                </div>
+                <h2 className="text-lg font-bold text-white">
+                  En attente que tous les joueurs soient prêts...
+                </h2>
+                <div className="text-sm font-mono font-bold text-emerald-300">
+                  {mpMatch.readyCount} / {Math.max(mpMatch.totalCount, hudState.multiplayer.players.length)} joueurs prêts
+                </div>
+                <div className="space-y-1.5 text-left">
+                  {hudState.multiplayer.players.map((p) => {
+                    const ready = mpMatch.readyPlayerIds.includes(p.id);
+                    return (
+                      <div
+                        key={p.id}
+                        className={`px-3 py-1.5 rounded-lg border text-xs flex items-center justify-between ${
+                          ready
+                            ? 'bg-emerald-950/50 border-emerald-500/60 text-emerald-100'
+                            : 'bg-slate-900 border-slate-700 text-slate-300'
+                        }`}
+                      >
+                        <span className="font-semibold truncate">{p.name}</span>
+                        <span className="font-mono text-[11px] font-bold">
+                          {ready ? 'PRÊT' : 'CHARGEMENT...'}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  Le coup de sifflet et le chrono démarrent automatiquement ensemble.
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* In-Game Public Text Chat Widget */}
+          {hudState.multiplayer.roomCode &&
+            !hudState.calibratingGun &&
+            !hudState.calibratingProp &&
+            !hudState.calibratingCharacter &&
+            !hudState.calibratingSheep && (
+              <div className="absolute top-12 left-3 w-72 max-w-[78vw] flex flex-col gap-1.5 pointer-events-auto">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInGameChatOpen((prev) => {
+                        const next = !prev;
+                        if (next) {
+                          document.exitPointerLock?.();
+                          window.setTimeout(() => inGameChatInputRef.current?.focus(), 30);
+                        }
+                        return next;
+                      });
+                    }}
+                    className="px-2.5 py-1 rounded bg-slate-950/80 hover:bg-slate-900 border border-slate-700 text-[11px] font-semibold text-sky-200 cursor-pointer flex items-center gap-1"
+                  >
+                    <MessageSquare className="w-3 h-3" />
+                    <span>[T] Chat</span>
+                  </button>
+                </div>
+
+                {hudState.multiplayer.bannedNotice && (
+                  <div className="px-2.5 py-1 rounded bg-rose-950/90 border border-amber-400 text-[10px] text-amber-100 flex items-center justify-between gap-2">
+                    <span>{hudState.multiplayer.bannedNotice}</span>
+                    <button
+                      type="button"
+                      onClick={handleClearBannedNotice}
+                      className="text-amber-300 font-bold cursor-pointer"
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+
+                {(inGameChatOpen || hudState.multiplayer.chatMessages.length > 0) && (
+                  <div className="rounded bg-slate-950/75 border border-slate-700/70 p-2 space-y-1.5 backdrop-blur-xs">
+                    {hudState.multiplayer.chatMessages.length > 0 && (
+                      <div className="max-h-24 overflow-y-auto space-y-0.5 text-[11px] leading-snug">
+                        {hudState.multiplayer.chatMessages.slice(-5).map((m) => (
+                          <div key={m.id} className="break-words">
+                            {m.system ? (
+                              <span className="text-amber-300 font-semibold">{m.text}</span>
+                            ) : (
+                              <>
+                                <span className="font-bold text-sky-300">{m.senderName}: </span>
+                                <span className="text-slate-100">{m.text}</span>
+                              </>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {inGameChatOpen && (
+                      <form
+                        className="flex gap-1"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const clean = inGameChatInput.trim();
+                          if (clean) {
+                            handleSendChatMessage(clean);
+                          }
+                          setInGameChatInput('');
+                          setInGameChatOpen(false);
+                        }}
+                      >
+                        <input
+                          ref={inGameChatInputRef}
+                          type="text"
+                          maxLength={180}
+                          value={inGameChatInput}
+                          onChange={(e) => setInGameChatInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.code === 'Escape') {
+                              e.stopPropagation();
+                              setInGameChatOpen(false);
+                            }
+                          }}
+                          placeholder="Message public (Entrée)..."
+                          className="flex-1 px-2 py-1 rounded bg-slate-900 border border-slate-600 text-[11px] text-white focus:outline-none focus:border-sky-400"
+                        />
+                        <button
+                          type="submit"
+                          className="px-2 py-1 rounded bg-sky-500 text-slate-950 font-bold text-[11px] cursor-pointer"
+                        >
+                          <Send className="w-3 h-3" />
+                        </button>
+                      </form>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
           {/* Elimination notice (only when not showing killer POV replay or scoreboard) */}
           {hudState.eliminated && isRoundPlaying && (
             <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
@@ -2502,16 +3177,29 @@ export default function App() {
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
                     transition={{ delay: 0.35 }}
-                    className="px-6 py-3 bg-slate-900/90 border-t border-slate-800 flex items-center justify-between text-xs text-slate-300"
+                    className="px-6 py-3 bg-slate-900/90 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300 pointer-events-auto"
                   >
                     <span>
                       {mpMatch.roundPhase === 'match_end'
-                        ? 'Remise à zéro des scores (0/5) — Nouvelle partie imminente...'
+                        ? 'Remise à zéro des scores — Nouvelle partie imminente...'
                         : `Replacement autour de la table pour la manche ${mpMatch.roundNumber + 1}...`}
                     </span>
-                    <span className="font-mono text-amber-300 font-semibold animate-pulse">
-                      Coup de sifflet imminent
-                    </span>
+                    <div className="flex items-center gap-2.5">
+                      {hudState.multiplayer.roomCode &&
+                        !hudState.multiplayer.isMatchmaking &&
+                        hudState.multiplayer.selfId === hudState.multiplayer.hostId && (
+                          <button
+                            type="button"
+                            onClick={returnToWaitingLobby}
+                            className="px-2.5 py-1 rounded bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-[11px] cursor-pointer"
+                          >
+                            Retour au salon
+                          </button>
+                        )}
+                      <span className="font-mono text-amber-300 font-semibold animate-pulse">
+                        Coup de sifflet imminent
+                      </span>
+                    </div>
                   </motion.div>
                 </motion.div>
               </motion.div>
@@ -2649,6 +3337,63 @@ export default function App() {
             </div>
           )}
 
+          {/* Pilotable Kamikaze Drone POV Cockpit HUD */}
+          {hudState.droneHud.piloting && (
+            <div className="absolute inset-0 pointer-events-none flex flex-col items-center justify-between py-16">
+              <div className="mt-8 flex flex-col items-center gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="px-2.5 py-0.5 rounded bg-cyan-600/90 border border-cyan-300/80 text-[11px] font-black uppercase tracking-widest text-white shadow-lg">
+                    DRONE KAMIKAZE · POV
+                  </span>
+                  <span className="px-2.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-400/70 text-[10px] font-bold uppercase tracking-wider text-emerald-200">
+                    INVULNÉRABLE · ROTORS ACTIFS
+                  </span>
+                </div>
+                <div className="w-80 rounded-lg bg-slate-950/90 border border-cyan-500/75 px-3.5 py-2 shadow-2xl space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-mono">
+                    <span className="text-cyan-200 font-semibold">TEMPS DE VOL</span>
+                    <span
+                      className={`text-base font-black tabular-nums ${
+                        hudState.droneHud.remainingSec <= 10
+                          ? 'text-red-400 animate-pulse'
+                          : 'text-cyan-300'
+                      }`}
+                    >
+                      {hudState.droneHud.remainingSec.toFixed(1)}s / {hudState.droneHud.maxDurationSec}s
+                    </span>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-75 ${
+                        hudState.droneHud.remainingSec <= 10 ? 'bg-red-500' : 'bg-cyan-400'
+                      }`}
+                      style={{
+                        width: `${Math.max(
+                          0,
+                          Math.min(
+                            100,
+                            (hudState.droneHud.remainingSec /
+                              Math.max(1, hudState.droneHud.maxDurationSec)) *
+                              100,
+                          ),
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] font-mono text-slate-300">
+                    <span>Alt : {hudState.droneHud.altitude.toFixed(1)} m</span>
+                    <span className="text-amber-200">
+                      [{keyBindings.droneDetonate.label} / Clic G] Détoner
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <div className="px-3 py-1 rounded bg-slate-950/75 border border-cyan-500/40 text-[10px] font-mono text-cyan-200/90">
+                LIAISON VIDÉO STABLE · VOL 360°
+              </div>
+            </div>
+          )}
+
           {/* Bottom-left Player Pain ("Douleur"), Sheep Mount Status & Equipment Slots [1] / [2] */}
           <div className="absolute bottom-3 left-3 flex flex-col gap-1.5">
             {hudState.ridingSheep && !hudState.drivingCar && (
@@ -2681,28 +3426,32 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-1.5 text-[11px] font-mono">
-              <div
-                className={`px-2.5 py-1 rounded border ${
+              <button
+                type="button"
+                onClick={() => engineRef.current?.selectSlot(1)}
+                className={`px-2.5 py-1 rounded border pointer-events-auto cursor-pointer ${
                   hudState.activeSlot === 1
                     ? 'bg-amber-500/20 border-amber-400 text-amber-200 font-semibold'
                     : hudState.slot1Label
-                      ? 'bg-slate-950/75 border-slate-700/70 text-slate-400'
+                      ? 'bg-slate-950/75 border-slate-700/70 text-slate-400 hover:text-slate-200'
                       : 'bg-slate-950/55 border-slate-800/70 text-slate-500'
                 }`}
               >
                 [{keyBindings.slot1.label}] {hudState.slot1Label ?? 'Vide'}
-              </div>
-              <div
-                className={`px-2.5 py-1 rounded border ${
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current?.selectSlot(2)}
+                className={`px-2.5 py-1 rounded border pointer-events-auto cursor-pointer ${
                   hudState.activeSlot === 2
                     ? 'bg-sky-500/20 border-sky-400 text-sky-200 font-semibold'
                     : hudState.slot2Label
-                      ? 'bg-slate-950/75 border-slate-700/70 text-slate-300'
+                      ? 'bg-slate-950/75 border-slate-700/70 text-slate-300 hover:text-white'
                       : 'bg-slate-950/55 border-slate-800/70 text-slate-500'
                 }`}
               >
                 [{keyBindings.slot2.label}] {hudState.slot2Label ?? 'Vide'}
-              </div>
+              </button>
             </div>
           </div>
 
@@ -2743,7 +3492,7 @@ export default function App() {
                   const activeIdx = Math.min(hudState.kamikazeHud.activeIndex, inv.length - 1);
                   const activeDef = getBombVariant(inv[activeIdx]);
                   return (
-                    <div className="rounded-lg bg-slate-950/90 border border-slate-700/85 px-3 py-2 shadow-xl flex flex-col items-center gap-1.5 min-w-72 max-w-[90vw]">
+                    <div className="rounded-lg bg-slate-950/90 border border-slate-700/85 px-3 py-2 shadow-xl flex flex-col items-center gap-1.5 min-w-72 max-w-[90vw] pointer-events-auto">
                       <div className="w-full flex items-center justify-between gap-3 text-xs">
                         <div className="flex items-center gap-2 min-w-0">
                           <span
@@ -2762,12 +3511,14 @@ export default function App() {
                           const def = getBombVariant(variantId);
                           const isSelected = idx === activeIdx;
                           return (
-                            <div
+                            <button
                               key={`${variantId}-${idx}`}
-                              className={`px-2 py-0.5 rounded border text-[10px] font-mono flex items-center gap-1 ${
+                              type="button"
+                              onClick={() => engineRef.current?.selectKamikazeBomb(idx)}
+                              className={`px-2 py-0.5 rounded border text-[10px] font-mono flex items-center gap-1 cursor-pointer ${
                                 isSelected
                                   ? 'bg-slate-800 border-white text-white font-bold'
-                                  : 'bg-slate-900/80 border-slate-700 text-slate-400'
+                                  : 'bg-slate-900/80 border-slate-700 text-slate-400 hover:text-slate-200'
                               }`}
                             >
                               <span
@@ -2775,7 +3526,7 @@ export default function App() {
                                 style={{ backgroundColor: def.colorHex }}
                               />
                               <span className="max-w-20 truncate">{def.name.replace('Bombe ', '')}</span>
-                            </div>
+                            </button>
                           );
                         })}
                       </div>
@@ -2817,36 +3568,40 @@ export default function App() {
           )}
 
           <div className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded bg-slate-950/75 border border-slate-700/60 text-[11px] text-slate-200 whitespace-nowrap">
-            {hudState.drivingCar
-              ? `Conduire [${keyBindings.forward.label}/${keyBindings.backward.label}/${keyBindings.left.label}/${keyBindings.right.label} + Souris] · Turbo [${keyBindings.sprint.label}] · Saut [${keyBindings.jump.label}] · Explosion auto à 0.0s (1 dégât subi)`
-              : hudState.calibratingSheep
-                ? `Réglage Mouton & Cavalier 3D · Glisser pour tourner · Molette zoom · [${keyBindings.calibrate.label}] Fermer et reprendre`
-                : hudState.calibratingCharacter
-                  ? `Réglage Personnage 3D · Glisser pour tourner · Molette zoom · [${keyBindings.calibrate.label}] Fermer et reprendre`
-                  : hudState.calibratingGun
-                    ? `Réglage actif${isGunKind ? ' · Clic droit Visée/Normal' : ''} · [${keyBindings.calibrate.label}] Fermer et reprendre la vue`
-                    : hudState.calibratingProp
-                      ? `Réglage de la taille actif · [${keyBindings.calibrate.label}] Fermer et reprendre la vue`
-                      : hudState.heldWeaponKind === 'knife'
-                        ? `Couteau · [Clic G] Couper · ${hudState.slot2Label ? `[${keyBindings.slot2.label}] ${hudState.slot2Label}` : `[${keyBindings.slot2.label}] Mains vides · [${keyBindings.pickup.label}] Ramasser`} · [${keyBindings.calibrate.label}] Ajuster · Échap Pause`
-                        : hudState.heldWeaponKind === 'bomb'
-                          ? `${hudState.heldItemLabel ?? 'Grenade'} · ${hudState.bombArmed ? '[Clic G] Lancer' : '[Clic G] Dégoupiller'}${hudState.kamikazeHud.enabled ? ` · [Molette / ${keyBindings.reload.label}] Changer bombe` : ''}${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''}${hudState.kamikazeHud.enabled ? '' : ` · [${keyBindings.drop.label}] Lâcher`} · [${keyBindings.calibrate.label}] Ajuster`
-                          : hudState.heldWeaponKind === 'dart'
-                            ? `Fléchette (1 lancer) · [Clic G] Lancer${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''} · [${keyBindings.drop.label}] Lâcher · [${keyBindings.calibrate.label}] Ajuster`
-                            : hudState.heldWeaponKind === 'minicar'
-                              ? `Mini voiture RC · [Clic G] Conduire (explosion 5s kamikaze)${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''} · [${keyBindings.drop.label}] Lâcher · [${keyBindings.calibrate.label}] Ajuster`
-                              : hudState.heldWeaponKind === 'watergun' ||
-                                  hudState.heldWeaponKind === 'woodgun' ||
-                                  hudState.heldWeaponKind === 'nerfgun'
-                                ? `${hudState.aimingGun ? 'Visée active' : hudState.heldItemLabel} · [Clic G] Tirer · [Clic D] Viser (${hudState.aimMode === 'hold' ? 'Maintenir' : 'Basculer'}) · [${keyBindings.reload.label}] Recharger${hudState.activeSlot === 1 ? (hudState.slot2Label ? ` · [${keyBindings.slot2.label}] ${hudState.slot2Label}` : '') : ` · [${keyBindings.drop.label}] Lâcher${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''}`}`
-                                : hudState.heldItemLabel
-                                  ? `${hudState.heldItemLabel} en main · [Clic G] Lancer · [${keyBindings.drop.label}] Lâcher${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''} · [${keyBindings.calibrate.label}] Taille`
-                                  : hudState.ridingSheep
-                                    ? `Sur un mouton (Mains vides) · [${keyBindings.calibrate.label}] Régler mouton & cavalier · [${keyBindings.dismount.label}] Descendre`
-                                    : hudState.pointerLocked
-                                      ? `Mains vides · [${keyBindings.calibrate.label}] Régler perso 3D · [${keyBindings.pickup.label}] Ramasser${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''} · Échap Pause`
-                                      : `Mains vides · Cliquez pour orienter · [${keyBindings.calibrate.label}] Régler perso 3D · [${keyBindings.pickup.label}] Ramasser`}
-            {!hudState.drivingCar && hudState.ridingSheep && hudState.heldItemLabel
+            {hudState.droneHud.piloting
+              ? `Drone POV · Vol 6 axes [${keyBindings.forward.label}/${keyBindings.backward.label}/${keyBindings.left.label}/${keyBindings.right.label} · ${keyBindings.jump.label} Monter · ${keyBindings.crouch.label} Descendre] · [${keyBindings.droneDetonate.label} / Clic G] Détonation · À 0s : disparaît sans dégât`
+              : hudState.drivingCar
+                ? `Conduire [${keyBindings.forward.label}/${keyBindings.backward.label}/${keyBindings.left.label}/${keyBindings.right.label} + Souris] · Turbo [${keyBindings.sprint.label}] · Saut [${keyBindings.jump.label}] · Explosion auto à 0.0s (1 dégât subi)`
+                : hudState.adminUnlocked && hudState.calibratingSheep
+                  ? `Réglage Mouton & Cavalier 3D · Glisser pour tourner · Molette zoom · [${keyBindings.calibrate.label}] Fermer et reprendre`
+                  : hudState.adminUnlocked && hudState.calibratingCharacter
+                    ? `Réglage Personnage 3D · Glisser pour tourner · Molette zoom · [${keyBindings.calibrate.label}] Fermer et reprendre`
+                    : hudState.adminUnlocked && hudState.calibratingGun
+                      ? `Réglage actif${isGunKind ? ' · Clic droit Visée/Normal' : ''} · [${keyBindings.calibrate.label}] Fermer et reprendre la vue`
+                      : hudState.adminUnlocked && hudState.calibratingProp
+                        ? `Réglage de la taille actif · [${keyBindings.calibrate.label}] Fermer et reprendre la vue`
+                        : hudState.heldWeaponKind === 'drone'
+                          ? `Drone kamikaze · [Clic G] Activer le vol POV (60s)${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''} · [${keyBindings.drop.label}] Lâcher`
+                          : hudState.heldWeaponKind === 'knife'
+                            ? `Couteau · [Clic G] Couper · ${hudState.slot2Label ? `[${keyBindings.slot2.label}] ${hudState.slot2Label}` : `[${keyBindings.slot2.label}] Mains vides · [${keyBindings.pickup.label}] Ramasser`}${hudState.adminUnlocked ? ` · [${keyBindings.calibrate.label}] Ajuster` : ''} · Échap Pause`
+                            : hudState.heldWeaponKind === 'bomb'
+                              ? `${hudState.heldItemLabel ?? 'Grenade'} · ${hudState.bombArmed ? '[Clic G / Clic D] Lancer' : '[Clic G] Dégoupiller · [Clic D] Lancer direct'}${hudState.kamikazeHud.enabled ? ` · [Molette / ${keyBindings.reload.label}] Changer bombe` : ''}${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''}${hudState.kamikazeHud.enabled ? '' : ` · [${keyBindings.drop.label}] Lâcher`}${hudState.adminUnlocked ? ` · [${keyBindings.calibrate.label}] Ajuster` : ''}`
+                              : hudState.heldWeaponKind === 'dart'
+                                ? `Fléchette (1 lancer) · [Clic G] Lancer${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''} · [${keyBindings.drop.label}] Lâcher${hudState.adminUnlocked ? ` · [${keyBindings.calibrate.label}] Ajuster` : ''}`
+                                : hudState.heldWeaponKind === 'minicar'
+                                  ? `Mini voiture RC · [Clic G] Conduire (explosion 5s kamikaze)${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''} · [${keyBindings.drop.label}] Lâcher${hudState.adminUnlocked ? ` · [${keyBindings.calibrate.label}] Ajuster` : ''}`
+                                  : hudState.heldWeaponKind === 'watergun' ||
+                                      hudState.heldWeaponKind === 'woodgun' ||
+                                      hudState.heldWeaponKind === 'nerfgun'
+                                    ? `${hudState.aimingGun ? 'Visée active' : hudState.heldItemLabel} · [Clic G] Tirer · [Clic D] Viser (${hudState.aimMode === 'hold' ? 'Maintenir' : 'Basculer'}) · [${keyBindings.reload.label}] Recharger${hudState.activeSlot === 1 ? (hudState.slot2Label ? ` · [${keyBindings.slot2.label}${hudState.kamikazeHud.enabled ? ' / Molette' : ''}] ${hudState.slot2Label}` : '') : ` · [${keyBindings.drop.label}] Lâcher${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''}`}`
+                                    : hudState.heldItemLabel
+                                      ? `${hudState.heldItemLabel} en main · [Clic G] Lancer · [${keyBindings.drop.label}] Lâcher${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''}${hudState.adminUnlocked ? ` · [${keyBindings.calibrate.label}] Taille` : ''}`
+                                      : hudState.ridingSheep
+                                        ? `Sur un mouton (Mains vides)${hudState.adminUnlocked ? ` · [${keyBindings.calibrate.label}] Régler mouton & cavalier` : ''} · [${keyBindings.dismount.label}] Descendre`
+                                        : hudState.pointerLocked
+                                          ? `Mains vides${hudState.adminUnlocked ? ` · [${keyBindings.calibrate.label}] Régler perso 3D` : ''} · [${keyBindings.pickup.label}] Ramasser${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''} · Échap Pause`
+                                          : `Mains vides · Cliquez pour orienter${hudState.adminUnlocked ? ` · [${keyBindings.calibrate.label}] Régler perso 3D` : ''} · [${keyBindings.pickup.label}] Ramasser`}
+            {!hudState.drivingCar && !hudState.droneHud.piloting && hudState.ridingSheep && hudState.heldItemLabel
               ? ` · [${keyBindings.dismount.label}] Descendre du mouton`
               : ''}
           </div>
@@ -2861,7 +3616,7 @@ export default function App() {
           <div className="w-full max-w-3xl max-h-[calc(100vh-2rem)] overflow-y-auto rounded-lg bg-slate-900/95 border border-slate-700/80 p-4 space-y-3.5">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-slate-800 pb-3">
               <h2 className="text-lg font-bold text-slate-100">Pause — {activeMapTitle}</h2>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => {
@@ -2874,7 +3629,7 @@ export default function App() {
                       : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
                   }`}
                 >
-                  Paramètres & Sons
+                  Paramètres &amp; Sons
                 </button>
                 <button
                   type="button"
@@ -2906,6 +3661,14 @@ export default function App() {
                   {hudState.multiplayer.roomCode
                     ? ` (${hudState.multiplayer.players.length}/${hudState.multiplayer.maxPlayers})`
                     : ''}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWikiOpen(true)}
+                  className="px-3 py-1.5 rounded text-xs font-semibold border bg-teal-500/20 hover:bg-teal-500/35 border-teal-400/70 text-teal-200 cursor-pointer transition-colors flex items-center gap-1"
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  <span>Wiki</span>
                 </button>
               </div>
             </div>
@@ -3254,7 +4017,7 @@ export default function App() {
                       <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
                         {group === 'move' ? 'Déplacements' : 'Actions & Équipement'}
                       </div>
-                      {KEY_ACTION_ITEMS.filter((it) => it.group === group).map((item) => {
+                      {visibleKeyActionItems.filter((it) => it.group === group).map((item) => {
                         const isListening = rebindingAction === item.action;
                         return (
                           <div
@@ -3532,9 +4295,13 @@ export default function App() {
                 <span className="font-mono text-amber-300">Clic G/D</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Rech. / Taille</span>
+                <span className="text-slate-400">
+                  {adminUnlocked ? 'Rech. / Taille' : 'Recharger'}
+                </span>
                 <span className="font-mono text-amber-300">
-                  {keyBindings.reload.label} / {keyBindings.calibrate.label}
+                  {adminUnlocked
+                    ? `${keyBindings.reload.label} / ${keyBindings.calibrate.label}`
+                    : keyBindings.reload.label}
                 </span>
               </div>
               <div className="flex justify-between">
@@ -3544,9 +4311,13 @@ export default function App() {
                 </span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Mouton / Passe-murs</span>
+                <span className="text-slate-400">
+                  {adminUnlocked ? 'Mouton / Passe-murs' : 'Mouton'}
+                </span>
                 <span className="font-mono text-slate-100">
-                  {keyBindings.dismount.label} / {keyBindings.noclip.label}
+                  {adminUnlocked
+                    ? `${keyBindings.dismount.label} / ${keyBindings.noclip.label}`
+                    : keyBindings.dismount.label}
                 </span>
               </div>
             </div>
@@ -3568,10 +4339,10 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={returnToHome}
+                onClick={handlePauseQuitMatch}
                 className="flex-1 py-2.5 rounded bg-rose-950/90 hover:bg-rose-900 border border-rose-600/70 text-rose-100 font-semibold text-sm cursor-pointer transition-colors"
               >
-                Retour à l’accueil
+                Quitter la partie
               </button>
             </div>
           </div>

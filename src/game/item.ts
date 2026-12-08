@@ -404,24 +404,26 @@ export class WaterGunProp {
     map: LoadedMap,
     avoidSpots: THREE.Vector3[],
     tableBudget?: DiningRoomTableBudget,
+    rng: () => number = Math.random,
   ): void {
     const sp = map.spawnPoint;
     const fallback = new THREE.Vector3(
-      sp.x + (Math.random() - 0.5) * 2.4,
+      sp.x + (rng() - 0.5) * 2.4,
       sp.y,
-      sp.z - 1.2 - Math.random() * 1.2,
+      sp.z - 1.2 - rng() * 1.2,
     );
     const spot = pickRoomItemSpot(pools, map, avoidSpots, {
       minSeparation: 0.85,
       fallback,
       tableBudget,
+      rng,
     });
     this.spawnX = spot.x;
     this.spawnY = spot.y + WaterGunProp.REST_HALF_HEIGHT;
     this.spawnZ = spot.z;
   }
 
-  public resetToGround(scene: THREE.Scene): void {
+  public resetToGround(scene: THREE.Scene, rng: () => number = Math.random): void {
     this.state = 'ground';
     this.aiming = false;
     this.setCursorTargeted(false);
@@ -435,7 +437,7 @@ export class WaterGunProp {
     this.vx = 0;
     this.vy = 0;
     this.vz = 0;
-    this.yaw = Math.random() * Math.PI * 2;
+    this.yaw = rng() * Math.PI * 2;
     this.angVel = 0;
     this.grounded = false;
 
@@ -583,11 +585,12 @@ export class WaterGunProp {
   }
 
   public stash(): void {
-    if (this.state !== 'held') return;
+    if (this.state !== 'held' && this.state !== 'stashed') return;
     this.state = 'stashed';
     this.aiming = false;
     this.reloadTimer = 0;
     this.recoilKick = 0;
+    this.root.visible = false;
     this.root.removeFromParent();
   }
 

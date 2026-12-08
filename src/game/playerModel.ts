@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { loadCachedGltf } from './assetCache';
+import { createHeldVisualAttachment } from './heldVisuals';
 import { createSheepVisualRig, type SheepPrototype, type SheepVisualRig } from './sheep';
 import type { HeldPose } from './types';
 
@@ -905,6 +906,7 @@ export function createPlayerRigInstance(
   const rightForearm = new THREE.Bone();
   rightForearm.position.set(...layout.rightForearmPos);
   rightArm.add(rightForearm);
+  const heldVisual = createHeldVisualAttachment(rightForearm);
 
   const bones = [
     hips,
@@ -1301,6 +1303,8 @@ export function createPlayerRigInstance(
       leftForearm.rotation.x = 0;
       rightForearm.rotation.x = 0;
     }
+
+    heldVisual.setHeldKind(eliminated ? null : heldKind);
   };
 
   const _headWorld = new THREE.Vector3();
@@ -1366,6 +1370,7 @@ export function createPlayerRigInstance(
   };
 
   const dispose = () => {
+    heldVisual.dispose();
     sheepRig?.dispose();
     slimeOuterMat?.dispose();
     slimeInnerMat?.dispose();

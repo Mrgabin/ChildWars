@@ -120,6 +120,13 @@ export class SoundEngine {
   private carMotorFilter: BiquadFilterNode | null = null;
   private carMotorGain: GainNode | null = null;
 
+  private droneOsc: OscillatorNode | null = null;
+  private droneSubOsc: OscillatorNode | null = null;
+  private droneLfo: OscillatorNode | null = null;
+  private droneLfoGain: GainNode | null = null;
+  private droneFilter: BiquadFilterNode | null = null;
+  private droneGain: GainNode | null = null;
+
   constructor() {
     if (typeof window !== 'undefined') {
       this.ambientAudio = this.createTrack(familyDinnerUrl, true, this.volumes.ambiance);
@@ -711,6 +718,150 @@ export class SoundEngine {
     }
   }
 
+  public playDroneActivate(): void {
+    const ctx = this.ensureSfxContext();
+    if (!ctx) return;
+    const vol = Math.max(0, Math.min(1, this.volumes.objets));
+    if (vol <= 0.001) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(340, now);
+    osc.frequency.exponentialRampToValueAtTime(860, now + 0.14);
+    osc.frequency.exponentialRampToValueAtTime(1240, now + 0.24);
+    gain.gain.setValueAtTime(0.16 * vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.3);
+  }
+
+  public updateDroneFlightAudio(active: boolean, speedRatio: number): void {
+    if (!active || !this.unlocked || this.disposed) {
+      this.stopDroneFlightAudio();
+      return;
+    }
+    const vol = Math.max(0, Math.min(1, this.volumes.objets));
+    if (vol <= 0.001) {
+      this.stopDroneFlightAudio();
+      return;
+    }
+    const ctx = this.ensureSfxContext();
+    if (!ctx) return;
+
+    const ratio = Math.max(0, Math.min(1.2, speedRatio));
+    const now = ctx.currentTime;
+    if (
+      !this.droneOsc ||
+      !this.droneSubOsc ||
+      !this.droneLfo ||
+      !this.droneLfoGain ||
+      !this.droneFilter ||
+      !this.droneGain
+    ) {
+      const osc = ctx.createOscillator();
+      const subOsc = ctx.createOscillator();
+      const lfo = ctx.createOscillator();
+      const lfoGain = ctx.createGain();
+      const filter = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+
+      osc.type = 'sawtooth';
+      subOsc.type = 'triangle';
+      lfo.type = 'sine';
+      lfo.frequency.setValueAtTime(28, now);
+      lfoGain.gain.setValueAtTime(0.015, now);
+
+      filter.type = 'bandpass';
+      filter.Q.setValueAtTime(1.8, now);
+      filter.frequency.setValueAtTime(880, now);
+
+      gain.gain.setValueAtTime(0.001, now);
+
+      osc.connect(filter);
+      subOsc.connect(filter);
+      filter.connect(gain);
+      lfo.connect(lfoGain);
+      lfoGain.connect(gain.gain);
+      gain.connect(ctx.destination);
+
+      osc.start(now);
+      subOsc.start(now);
+      lfo.start(now);
+
+      this.droneOsc = osc;
+      this.droneSubOsc = subOsc;
+      this.droneLfo = lfo;
+      this.droneLfoGain = lfoGain;
+      this.droneFilter = filter;
+      this.droneGain = gain;
+    }
+
+    this.droneOsc.frequency.setTargetAtTime(215 + ratio * 155, now, 0.04);
+    this.droneSubOsc.frequency.setTargetAtTime(108 + ratio * 78, now, 0.04);
+    this.droneLfo.frequency.setTargetAtTime(26 + ratio * 18, now, 0.05);
+    this.droneLfoGain.gain.setTargetAtTime((0.012 + ratio * 0.018) * vol, now, 0.05);
+    this.droneFilter.frequency.setTargetAtTime(720 + ratio * 980, now, 0.04);
+    this.droneGain.gain.setTargetAtTime((0.032 + ratio * 0.068) * vol, now, 0.05);
+  }
+
+  private stopDroneFlightAudio(): void {
+    if (this.droneOsc) {
+      try {
+        this.droneOsc.stop();
+        this.droneOsc.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.droneOsc = null;
+    }
+    if (this.droneSubOsc) {
+      try {
+        this.droneSubOsc.stop();
+        this.droneSubOsc.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.droneSubOsc = null;
+    }
+    if (this.droneLfo) {
+      try {
+        this.droneLfo.stop();
+        this.droneLfo.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.droneLfo = null;
+    }
+    if (this.droneLfoGain) {
+      try {
+        this.droneLfoGain.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.droneLfoGain = null;
+    }
+    if (this.droneFilter) {
+      try {
+        this.droneFilter.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.droneFilter = null;
+    }
+    if (this.droneGain) {
+      try {
+        this.droneGain.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.droneGain = null;
+    }
+  }
+
   public playCarMechanicalExplosion(): void {
     const ctx = this.ensureSfxContext();
     if (!ctx || !this.noiseBuffer) return;
@@ -1036,6 +1187,7 @@ export class SoundEngine {
   public stopAll(): void {
     this.stopMovement();
     this.stopCarMotorAudio();
+    this.stopDroneFlightAudio();
     this.setAmbientPlaying(false);
   }
 

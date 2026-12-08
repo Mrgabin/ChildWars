@@ -7,12 +7,12 @@ import type { LoadedMap } from './world';
 
 export const DEFAULT_SHEEP_MODEL_POSE: HeldPose = {
   posX: 0,
-  posY: -0.12,
-  posZ: -0.49,
+  posY: -0.04,
+  posZ: -0.35,
   rotX: 0,
   rotY: -180,
   rotZ: 0,
-  scale: 2.23,
+  scale: 1.5,
 };
 
 const sheepGlbModules = import.meta.glob('./Objet/utiliter/*sheep*.{glb,GLB}', {

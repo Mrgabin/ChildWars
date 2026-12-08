@@ -18,6 +18,7 @@ export type KeyAction =
   | 'slot1'
   | 'slot2'
   | 'dismount'
+  | 'droneDetonate'
   | 'calibrate'
   | 'noclip';
 
@@ -42,6 +43,7 @@ export const DEFAULT_KEY_BINDINGS: KeyBindings = {
   slot1: { code: 'Digit1', label: '1' },
   slot2: { code: 'Digit2', label: '2' },
   dismount: { code: 'KeyX', label: 'X' },
+  droneDetonate: { code: 'KeyB', label: 'B' },
   calibrate: { code: 'KeyG', label: 'G' },
   noclip: { code: 'KeyN', label: 'N' },
 };
@@ -92,9 +94,26 @@ export interface HeldPose {
   scale: number;
 }
 
-export type WeaponKind = 'watergun' | 'woodgun' | 'nerfgun' | 'knife' | 'bomb' | 'dart' | 'minicar';
+export type WeaponKind =
+  | 'watergun'
+  | 'woodgun'
+  | 'nerfgun'
+  | 'knife'
+  | 'bomb'
+  | 'dart'
+  | 'minicar'
+  | 'fakegrenade'
+  | 'drone';
 
-export type MatchMode = '1v1' | '2v2' | '3v3' | '1v1_knife' | 'ffa' | 'kamikaze';
+export type MatchMode =
+  | '1v1'
+  | '2v2'
+  | '3v3'
+  | '1v1_knife'
+  | 'only_sheriff'
+  | 'ffa'
+  | 'kamikaze'
+  | 'custom';
 
 export type KamikazeTeamSize = 1 | 2 | 3 | 4 | 5;
 
@@ -102,7 +121,9 @@ export type QueueMode =
   | '1v1'
   | '2v2'
   | '3v3'
+  | 'ffa'
   | '1v1_knife'
+  | 'only_sheriff'
   | 'kamikaze_1v1'
   | 'kamikaze_2v2'
   | 'kamikaze_3v3'
@@ -119,8 +140,11 @@ export type RoomItemId =
   | 'nerfgun'
   | 'knife'
   | 'bomb'
+  | 'fakegrenade'
   | 'dart'
   | 'minicar'
+  | 'drone'
+  | 'sheep'
   | 'randomProps';
 
 export const ALL_ROOM_ITEMS: RoomItemId[] = [
@@ -129,10 +153,17 @@ export const ALL_ROOM_ITEMS: RoomItemId[] = [
   'nerfgun',
   'knife',
   'bomb',
+  'fakegrenade',
   'dart',
   'minicar',
+  'drone',
+  'sheep',
   'randomProps',
 ];
+
+export const DEFAULT_CLASSIC_ROOM_ITEMS: RoomItemId[] = ALL_ROOM_ITEMS.filter(
+  (id) => id !== 'fakegrenade',
+);
 
 export const ROOM_ITEM_LABELS: Record<RoomItemId, string> = {
   watergun: 'Pistolet peinture',
@@ -140,14 +171,19 @@ export const ROOM_ITEM_LABELS: Record<RoomItemId, string> = {
   nerfgun: 'Pistolet Nerf',
   knife: 'Couteau',
   bomb: 'Grenades',
+  fakegrenade: 'Grenade piégée',
   dart: 'Fléchette',
   minicar: 'Mini voiture RC',
+  drone: 'Drone kamikaze',
+  sheep: 'Mouton montable',
   randomProps: 'Objets du décor',
 };
 
 export interface RoomConfig {
   mode: MatchMode;
   kamikazeTeamSize?: KamikazeTeamSize;
+  customTeamMode?: boolean;
+  customKamikazeLoadout?: boolean;
   maxPlayers: number;
   roundDurationSec: number;
   maxPain: number;
@@ -158,13 +194,26 @@ export interface RoomConfig {
   kamikazeBombs?: BombVariantId[];
 }
 
+export function isTeamModeConfig(
+  config: Pick<RoomConfig, 'mode' | 'customTeamMode'>,
+): boolean {
+  return (
+    config.mode === '2v2' ||
+    config.mode === '3v3' ||
+    config.mode === 'kamikaze' ||
+    (config.mode === 'custom' && Boolean(config.customTeamMode))
+  );
+}
+
 export function getMaxPlayersForMode(
   mode: MatchMode,
   kamikazeTeamSize: KamikazeTeamSize = 5,
+  customMaxPlayers = 10,
 ): number {
   switch (mode) {
     case '1v1':
     case '1v1_knife':
+    case 'only_sheriff':
       return 2;
     case '2v2':
       return 4;
@@ -174,6 +223,8 @@ export function getMaxPlayersForMode(
       return 6;
     case 'kamikaze':
       return Math.max(2, Math.min(10, kamikazeTeamSize * 2));
+    case 'custom':
+      return Math.max(2, Math.min(10, Math.round(customMaxPlayers)));
   }
 }
 
@@ -212,6 +263,18 @@ export function createDefaultRoomConfig(
       activeItems: ['knife'],
     };
   }
+  if (mode === 'only_sheriff') {
+    return {
+      mode,
+      maxPlayers: 2,
+      roundDurationSec: 300,
+      maxPain: 200,
+      mapId: 'diningroom',
+      randomItemsMode: false,
+      allowedItems: ['nerfgun'],
+      activeItems: ['nerfgun'],
+    };
+  }
   if (mode === 'kamikaze') {
     const clampedSize = Math.max(1, Math.min(5, kamikazeTeamSize)) as KamikazeTeamSize;
     return {
@@ -222,9 +285,36 @@ export function createDefaultRoomConfig(
       maxPain: 200,
       mapId: 'squidgamemap',
       randomItemsMode: false,
-      allowedItems: ['bomb'],
-      activeItems: ['bomb'],
+      allowedItems: ['bomb', 'fakegrenade'],
+      activeItems: ['bomb', 'fakegrenade'],
       kamikazeBombs: [...BOMB_VARIANT_IDS],
+    };
+  }
+  if (mode === 'custom') {
+    return {
+      mode: 'custom',
+      customTeamMode: false,
+      customKamikazeLoadout: false,
+      maxPlayers: 10,
+      roundDurationSec: 300,
+      maxPain: 200,
+      mapId: 'diningroom',
+      randomItemsMode: false,
+      allowedItems: [...DEFAULT_CLASSIC_ROOM_ITEMS],
+      activeItems: [...DEFAULT_CLASSIC_ROOM_ITEMS],
+      kamikazeBombs: [...BOMB_VARIANT_IDS],
+    };
+  }
+  if (mode === '1v1') {
+    return {
+      mode,
+      maxPlayers: 2,
+      roundDurationSec: 300,
+      maxPain: 200,
+      mapId: 'diningroom',
+      randomItemsMode: false,
+      allowedItems: [...DEFAULT_CLASSIC_ROOM_ITEMS],
+      activeItems: [...DEFAULT_CLASSIC_ROOM_ITEMS],
     };
   }
   return {
@@ -234,9 +324,41 @@ export function createDefaultRoomConfig(
     maxPain: 200,
     mapId: 'diningroom',
     randomItemsMode: false,
-    allowedItems: [...ALL_ROOM_ITEMS],
-    activeItems: [...ALL_ROOM_ITEMS],
+    allowedItems: [...DEFAULT_CLASSIC_ROOM_ITEMS],
+    activeItems: [...DEFAULT_CLASSIC_ROOM_ITEMS],
   };
+}
+
+export interface RemotePlayerSnapshot {
+  id: string;
+  name: string;
+  skin: string;
+  spawnSlot: number;
+  team: TeamId | null;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  yaw: number;
+  pitch: number;
+  crouching: boolean;
+  sprinting: boolean;
+  grounded: boolean;
+  activeSlot: 1 | 2;
+  heldKind: string | null;
+  aiming: boolean;
+  drivingCar: boolean;
+  drivingDrone: boolean;
+  ridingSheep: boolean;
+  pain: number;
+  maxPain: number;
+  eliminated: boolean;
+  score: number;
+  kills: number;
+  deaths: number;
+  headshots: number;
 }
 
 export type LobbyStatus = 'waiting' | 'in_game';
@@ -249,7 +371,7 @@ export interface MatchmakingState {
   error: string | null;
 }
 
-export type RoundPhase = 'playing' | 'replay' | 'scoreboard' | 'match_end';
+export type RoundPhase = 'loading' | 'playing' | 'replay' | 'scoreboard' | 'match_end';
 
 export interface RoundEndSummary {
   roundNumber: number;
@@ -274,38 +396,29 @@ export interface MultiplayerMatchState {
   targetScore: number;
   roundDurationSec: number;
   remainingSec: number;
+  roundSeed: number;
+  readyCount: number;
+  totalCount: number;
+  readyPlayerIds: string[];
   lastRoundSummary: RoundEndSummary | null;
 }
 
-export interface RemotePlayerSnapshot {
+export interface LobbyChatMessage {
   id: string;
-  name: string;
-  skin: string;
-  spawnSlot: number;
-  team?: TeamId | null;
-  x: number;
-  y: number;
-  z: number;
-  vx: number;
-  vy: number;
-  vz: number;
-  yaw: number;
-  pitch: number;
-  crouching: boolean;
-  sprinting: boolean;
-  grounded: boolean;
-  activeSlot: 1 | 2;
-  heldKind: string | null;
-  aiming: boolean;
-  drivingCar: boolean;
-  ridingSheep: boolean;
-  pain: number;
-  maxPain: number;
-  eliminated: boolean;
-  score: number;
-  kills: number;
-  deaths: number;
-  headshots: number;
+  senderId: string;
+  senderName: string;
+  text: string;
+  timestamp: number;
+  system?: boolean;
+  moderated?: boolean;
+}
+
+export interface RoomConfigSuggestion {
+  id: string;
+  proposerId: string;
+  proposerName: string;
+  config: RoomConfig;
+  createdAt: number;
 }
 
 export interface MultiplayerRoomState {
@@ -316,10 +429,14 @@ export interface MultiplayerRoomState {
   hostId: string | null;
   maxPlayers: number;
   lobbyStatus: LobbyStatus;
+  isMatchmaking?: boolean;
   config: RoomConfig;
   matchmaking: MatchmakingState;
   players: RemotePlayerSnapshot[];
   match: MultiplayerMatchState;
+  chatMessages: LobbyChatMessage[];
+  pendingSuggestion: RoomConfigSuggestion | null;
+  bannedNotice: string | null;
   error: string | null;
 }
 
@@ -372,6 +489,13 @@ export interface KamikazeHudState {
   supplyNextBatch: number;
 }
 
+export interface DroneHudState {
+  piloting: boolean;
+  remainingSec: number;
+  maxDurationSec: number;
+  altitude: number;
+}
+
 export interface ActiveStatusEffects {
   flashAlpha: number;
   slimeAlpha: number;
@@ -389,6 +513,7 @@ export interface HudState {
   loaded: boolean;
   loadingProgress: LoadingProgress;
   loadError: string | null;
+  adminUnlocked: boolean;
   noclip: boolean;
   crouching: boolean;
   sprinting: boolean;
@@ -417,6 +542,7 @@ export interface HudState {
   sheepMountPrompt: boolean;
   carFuseRemaining: number;
   carSpeed: number;
+  droneHud: DroneHudState;
   playerPain: number;
   playerMaxPain: number;
   damageFlash: number;
@@ -431,4 +557,5 @@ export interface HudState {
   kamikazeHud: KamikazeHudState;
   activeStatusEffects: ActiveStatusEffects;
 }
+
 

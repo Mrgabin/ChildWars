@@ -12,3 +12,36 @@
     font-family: var(--font-sans);
   }
 }
+
+@keyframes cw-marquee-slide {
+  0%,
+  18% {
+    transform: translateX(0%);
+  }
+  52%,
+  70% {
+    transform: translateX(calc(-100% + 100cqw));
+  }
+  100% {
+    transform: translateX(0%);
+  }
+}
+
+.cw-marquee-wrap {
+  container-type: inline-size;
+  overflow: hidden;
+  white-space: nowrap;
+  position: relative;
+}
+
+.cw-marquee-track {
+  display: inline-block;
+  min-width: 100%;
+  white-space: nowrap;
+  animation: cw-marquee-slide 7.5s ease-in-out infinite;
+  will-change: transform;
+}
+
+.cw-marquee-wrap:hover .cw-marquee-track {
+  animation-duration: 4.5s;
+}

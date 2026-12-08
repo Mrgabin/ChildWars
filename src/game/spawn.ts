@@ -15,9 +15,9 @@ const _ray = new THREE.Ray();
 const _down = new THREE.Vector3(0, -1, 0);
 const _up = new THREE.Vector3(0, 1, 0);
 
-export function shuffleInPlace<T>(items: T[]): T[] {
+export function shuffleInPlace<T>(items: T[], rng: () => number = Math.random): T[] {
   for (let i = items.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
+    const j = Math.floor(rng() * (i + 1));
     const tmp = items[i];
     items[i] = items[j];
     items[j] = tmp;
@@ -29,7 +29,7 @@ export function shuffleInPlace<T>(items: T[]): T[] {
  * Scans the walkable floor, furniture surfaces (chairs, nightstands, baskets, side tables),
  * and central dining tabletops inside the loaded room, returning freshly shuffled candidate pools.
  */
-export function scanRoomSpawnPools(map: LoadedMap): RoomSpawnPools {
+export function scanRoomSpawnPools(map: LoadedMap, rng: () => number = Math.random): RoomSpawnPools {
   const sp = map.spawnPoint;
   const floorSpots: THREE.Vector3[] = [];
   const furnitureSpots: THREE.Vector3[] = [];
@@ -139,9 +139,9 @@ export function scanRoomSpawnPools(map: LoadedMap): RoomSpawnPools {
     }
   }
 
-  shuffleInPlace(floorSpots);
-  shuffleInPlace(furnitureSpots);
-  shuffleInPlace(tableSpots);
+  shuffleInPlace(floorSpots, rng);
+  shuffleInPlace(furnitureSpots, rng);
+  shuffleInPlace(tableSpots, rng);
   return { floorSpots, furnitureSpots, tableSpots };
 }
 
@@ -192,9 +192,10 @@ export function pickRoomItemSpot(
     fallback: THREE.Vector3;
     tableBudget?: DiningRoomTableBudget;
     allowTable?: boolean;
+    rng?: () => number;
   },
 ): THREE.Vector3 {
-  const { minSeparation, fallback, tableBudget, allowTable = true } = options;
+  const { minSeparation, fallback, tableBudget, allowTable = true, rng = Math.random } = options;
 
   if (map.mapId !== 'diningroom') {
     return pickSeparatedSpot([pools.floorSpots, pools.tableSpots], avoidSpots, minSeparation, fallback);
@@ -225,7 +226,7 @@ export function pickRoomItemSpot(
     return null;
   };
 
-  if (canUseTable && Math.random() < 0.24) {
+  if (canUseTable && rng() < 0.24) {
     const tableHit = tryFromPool(pools.tableSpots);
     if (tableHit) {
       if (tableBudget) {
@@ -236,7 +237,7 @@ export function pickRoomItemSpot(
   }
 
   const primaryPool =
-    pools.furnitureSpots.length > 0 && (pools.floorSpots.length === 0 || Math.random() < 0.44)
+    pools.furnitureSpots.length > 0 && (pools.floorSpots.length === 0 || rng() < 0.44)
       ? pools.furnitureSpots
       : pools.floorSpots;
   const secondaryPool = primaryPool === pools.furnitureSpots ? pools.floorSpots : pools.furnitureSpots;

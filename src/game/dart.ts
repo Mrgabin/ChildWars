@@ -287,24 +287,26 @@ export class DartProp {
     map: LoadedMap,
     avoidSpots: THREE.Vector3[],
     tableBudget?: DiningRoomTableBudget,
+    rng: () => number = Math.random,
   ): void {
     const sp = map.spawnPoint;
     const fallback = new THREE.Vector3(
-      sp.x + (Math.random() - 0.5) * 2.2,
+      sp.x + (rng() - 0.5) * 2.2,
       sp.y,
-      sp.z - 1.3 - Math.random() * 1.1,
+      sp.z - 1.3 - rng() * 1.1,
     );
     const spot = pickRoomItemSpot(pools, map, avoidSpots, {
       minSeparation: 0.78,
       fallback,
       tableBudget,
+      rng,
     });
     this.spawnX = spot.x;
     this.spawnY = spot.y + 0.025;
     this.spawnZ = spot.z;
   }
 
-  public resetToGround(scene: THREE.Scene): void {
+  public resetToGround(scene: THREE.Scene, rng: () => number = Math.random): void {
     this.state = 'ground';
     this.setCursorTargeted(false);
     this.flyAge = 0;
@@ -317,7 +319,7 @@ export class DartProp {
     scene.add(this.root);
     this.root.visible = true;
     this.root.position.set(this.x, this.y, this.z);
-    this.root.rotation.set(0, Math.random() * Math.PI * 2, 0);
+    this.root.rotation.set(0, rng() * Math.PI * 2, 0);
     this.meshPivot.rotation.set(0, 0, 0);
     this.meshPivot.scale.setScalar(1);
   }
@@ -376,8 +378,9 @@ export class DartProp {
   }
 
   public stash(): void {
-    if (this.state !== 'held') return;
+    if (this.state !== 'held' && this.state !== 'stashed') return;
     this.state = 'stashed';
+    this.root.visible = false;
     this.root.removeFromParent();
   }
 

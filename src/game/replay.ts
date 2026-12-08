@@ -16,6 +16,7 @@ export interface ReplayActorPose {
   heldKind: string | null;
   aiming: boolean;
   drivingCar?: boolean;
+  drivingDrone?: boolean;
   ridingSheep?: boolean;
   pain: number;
   maxPain: number;
@@ -189,6 +190,31 @@ export function sampleReplayClip(
       pitch: a.pitch + (b.pitch - a.pitch) * alpha,
     });
   }
+  for (const [id, b] of fB.actors.entries()) {
+    if (!actors.has(id)) {
+      actors.set(id, { ...b });
+    }
+  }
+
+  let killerPose: ReplayActorPose | null = actors.get(clip.killerId) ?? null;
+  if (!killerPose) {
+    for (let offset = 0; offset < frames.length; offset++) {
+      const idxUp = Math.min(frames.length - 1, idxA + offset);
+      const idxDown = Math.max(0, idxA - offset);
+      const foundUp = frames[idxUp]?.actors.get(clip.killerId);
+      if (foundUp) {
+        killerPose = { ...foundUp };
+        actors.set(clip.killerId, killerPose);
+        break;
+      }
+      const foundDown = frames[idxDown]?.actors.get(clip.killerId);
+      if (foundDown) {
+        killerPose = { ...foundDown };
+        actors.set(clip.killerId, killerPose);
+        break;
+      }
+    }
+  }
 
   const dueActions: ReplayActionEvent[] = [];
   for (let i = 0; i < clip.actions.length; i++) {
@@ -204,7 +230,7 @@ export function sampleReplayClip(
   return {
     progress: rawProgress,
     actors,
-    killerPose: actors.get(clip.killerId) ?? null,
+    killerPose,
     dueActions,
   };
 }

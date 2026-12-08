@@ -342,6 +342,7 @@ export class BombProp {
     pools?: RoomSpawnPools,
     preferTable = false,
     tableBudget?: DiningRoomTableBudget,
+    rng: () => number = Math.random,
   ): Promise<BombProp> {
     const bomb = new BombProp();
     const proto = await BombProp.getOrLoadPrototype(maxAnisotropy, isSoftwareGl);
@@ -372,8 +373,8 @@ export class BombProp {
       bomb.outlineMeshes.push(outlineMesh);
     }
 
-    const activePools = pools ?? scanRoomSpawnPools(map);
-    bomb.randomizeSpawn(activePools, map, avoidSpots, preferTable, tableBudget);
+    const activePools = pools ?? scanRoomSpawnPools(map, rng);
+    bomb.randomizeSpawn(activePools, map, avoidSpots, preferTable, tableBudget, rng);
     bomb.resetToGround(scene);
 
     return bomb;
@@ -385,17 +386,19 @@ export class BombProp {
     avoidSpots: THREE.Vector3[],
     _preferTable = false,
     tableBudget?: DiningRoomTableBudget,
+    rng: () => number = Math.random,
   ): void {
     const sp = map.spawnPoint;
     const fallback = new THREE.Vector3(
-      sp.x + (Math.random() - 0.5) * 2.6,
+      sp.x + (rng() - 0.5) * 2.6,
       sp.y,
-      sp.z - 1.1 - Math.random() * 1.4,
+      sp.z - 1.1 - rng() * 1.4,
     );
     const spot = pickRoomItemSpot(pools, map, avoidSpots, {
       minSeparation: 0.8,
       fallback,
       tableBudget,
+      rng,
     });
     this.spawnX = spot.x;
     this.spawnY = spot.y + BombProp.REST_HALF_HEIGHT;
@@ -501,14 +504,16 @@ export class BombProp {
     this.tickAccumulator = 0;
     this.setCursorTargeted(false);
     this.fuseGlowMat.opacity = 0;
+    this.root.visible = false;
     this.root.removeFromParent();
     this.state = 'respawning';
     this.respawnTimer = delaySec;
   }
 
   public stash(): void {
-    if (this.state !== 'held') return;
+    if (this.state !== 'held' && this.state !== 'stashed') return;
     this.state = 'stashed';
+    this.root.visible = false;
     this.root.removeFromParent();
   }
 

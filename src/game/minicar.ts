@@ -1153,8 +1153,9 @@ export class MiniCarProp {
   }
 
   public stash(): void {
-    if (this.state !== 'held') return;
+    if (this.state !== 'held' && this.state !== 'stashed') return;
     this.state = 'stashed';
+    this.root.visible = false;
     this.root.removeFromParent();
   }
 

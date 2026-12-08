@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
+  BookOpen,
   Check,
   Clock,
   Copy,
@@ -8,10 +9,13 @@ import {
   Heart,
   Keyboard,
   MapPin,
+  MessageSquare,
   Play,
   RotateCcw,
+  Send,
   Shuffle,
   SlidersHorizontal,
+  Star,
   Swords,
   UserRound,
   Users,
@@ -27,8 +31,10 @@ import {
 import { AVAILABLE_SKINS, getSkinOption } from '../game/playerModel';
 import {
   ALL_ROOM_ITEMS,
+  createDefaultRoomConfig,
   getMaxPlayersForMode,
   getMaxPlayersForQueue,
+  isTeamModeConfig,
   ROOM_ITEM_LABELS,
   type AudioVolumes,
   type GameSettings,
@@ -73,12 +79,20 @@ interface HomeScreenProps {
   onStartSoloKamikaze: () => void;
   onStartMatchmaking: (mode: QueueMode) => void;
   onCancelMatchmaking: () => void;
+  onStartPartyMatchmaking: () => void;
+  onCancelPartyMatchmaking: () => void;
   onCreateWaitingRoom: () => void;
   onJoinRoom: (roomCode: string) => void;
   onUpdateRoomConfig: (config: Partial<RoomConfig>) => void;
+  onTransferHost: (targetPlayerId: string) => void;
+  onSuggestRoomConfig: (config: Partial<RoomConfig>) => void;
+  onResolveSuggestion: (suggestionId: string, accept: boolean) => void;
+  onSendChatMessage: (text: string) => void;
+  onClearBannedNotice: () => void;
   onSwitchTeam: (team: TeamId) => void;
   onStartLobbyMatch: () => void;
   onLeaveLobby: () => void;
+  onOpenWiki: () => void;
 }
 
 type ActiveModal = null | 'arena' | 'multiplayer' | 'settings';
@@ -88,16 +102,20 @@ const MODE_LABELS: Record<MatchMode, string> = {
   '1v1': '1v1 Duel',
   '2v2': '2v2 Équipes',
   '3v3': '3v3 Équipes',
-  '1v1_knife': '1v1 Couteau',
-  kamikaze: 'Kamikaze',
   ffa: 'Chacun pour soi',
+  '1v1_knife': '1v1 Couteau',
+  only_sheriff: 'Only Sheriff',
+  kamikaze: 'Kamikaze',
+  custom: 'Mode Custom',
 };
 
 const QUEUE_LABELS: Record<QueueMode, string> = {
   '1v1': '1v1 Duel',
   '2v2': '2v2 Équipes',
   '3v3': '3v3 Équipes',
+  ffa: 'Chacun pour soi',
   '1v1_knife': '1v1 Couteau',
+  only_sheriff: 'Only Sheriff',
   kamikaze_1v1: 'Kamikaze 1v1',
   kamikaze_2v2: 'Kamikaze 2v2',
   kamikaze_3v3: 'Kamikaze 3v3',
@@ -122,6 +140,14 @@ const MAP_OPTIONS: { id: MapId; label: string; subtitle: string }[] = [
   { id: 'squidgamemap', label: 'Squid Game', subtitle: 'Arène Kamikaze · 20 bombes' },
 ];
 
+function MarqueeText({ text, className = '' }: { text: string; className?: string }) {
+  return (
+    <div className={`cw-marquee-wrap ${className}`}>
+      <span className="cw-marquee-track">{text}</span>
+    </div>
+  );
+}
+
 export function HomeScreen({
   playerName,
   playerSkin,
@@ -145,26 +171,69 @@ export function HomeScreen({
   onStartSoloKamikaze,
   onStartMatchmaking,
   onCancelMatchmaking,
+  onStartPartyMatchmaking,
+  onCancelPartyMatchmaking,
   onCreateWaitingRoom,
   onJoinRoom,
   onUpdateRoomConfig,
+  onTransferHost,
+  onSuggestRoomConfig,
+  onResolveSuggestion,
+  onSendChatMessage,
+  onClearBannedNotice,
   onSwitchTeam,
   onStartLobbyMatch,
   onLeaveLobby,
+  onOpenWiki,
 }: HomeScreenProps) {
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [arenaExpandedMode, setArenaExpandedMode] = useState<'classic' | 'kamikaze' | null>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('audio');
   const [copiedLobby, setCopiedLobby] = useState<'code' | 'link' | null>(null);
+  const [chatInput, setChatInput] = useState('');
+  const [guestDraft, setGuestDraft] = useState<RoomConfig>(mpState.config);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
 
   const selectedSkin = getSkinOption(playerSkin);
   const inWaitingLobby = Boolean(mpState.roomCode && mpState.lobbyStatus === 'waiting');
   const isMatchmakingModalOpen = Boolean(mpState.matchmaking.searching || mpState.matchmaking.error);
   const isLobbyHost = Boolean(mpState.selfId && mpState.hostId === mpState.selfId);
-  const isKamikazeMode = mpState.config.mode === 'kamikaze';
-  const isTeamMatchMode =
-    mpState.config.mode === '2v2' || mpState.config.mode === '3v3' || isKamikazeMode;
-  const isKnifeOnlyMode = mpState.config.mode === '1v1_knife';
+
+  useEffect(() => {
+    setGuestDraft(mpState.config);
+  }, [mpState.config]);
+
+  useEffect(() => {
+    if (chatScrollRef.current) {
+      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    }
+  }, [mpState.chatMessages.length]);
+
+  const effectiveConfig = isLobbyHost ? mpState.config : guestDraft;
+  const isCustomMode = effectiveConfig.mode === 'custom';
+  const isKamikazeEffective =
+    effectiveConfig.mode === 'kamikaze' ||
+    (isCustomMode && Boolean(effectiveConfig.customKamikazeLoadout));
+  const isTeamMatchMode = isTeamModeConfig(mpState.config);
+  const canQueuePartyPublic =
+    mpState.config.mode !== 'custom' &&
+    mpState.players.length >= 1 &&
+    (isTeamModeConfig(mpState.config)
+      ? mpState.players.length <= Math.max(1, Math.floor(mpState.maxPlayers / 2))
+      : mpState.players.length <= mpState.maxPlayers);
+
+  const applyRuleEdit = (patch: Partial<RoomConfig>) => {
+    if (isLobbyHost) {
+      onUpdateRoomConfig(patch);
+    } else {
+      setGuestDraft((prev) => ({
+        ...prev,
+        ...patch,
+        allowedItems: patch.allowedItems ? [...patch.allowedItems] : [...prev.allowedItems],
+        ...(patch.kamikazeBombs ? { kamikazeBombs: [...patch.kamikazeBombs] } : {}),
+      }));
+    }
+  };
 
   const copyLobbyValue = async (value: string, kind: 'code' | 'link') => {
     try {
@@ -204,33 +273,44 @@ export function HomeScreen({
           </div>
         </div>
 
-        {/* Account Quick Card */}
-        <div className="flex items-center gap-2.5 bg-[#121f3d] border-[3px] border-[#0a1326] rounded-2xl px-3.5 py-2 shadow-[0_6px_0_#070d1b]">
-          <div
-            className="w-9 h-9 rounded-xl border-2 border-[#0a1326] flex items-center justify-center font-display font-bold text-slate-950 text-base shrink-0 shadow-[inset_0_2px_0_rgba(255,255,255,0.45)]"
-            style={{ backgroundColor: selectedSkin.accentHex }}
-          >
-            {(playerName || 'J').slice(0, 1).toUpperCase()}
-          </div>
-          <div className="min-w-0 pr-1">
-            <div className="text-sm font-extrabold text-white truncate max-w-[140px]">
-              {playerName || 'Joueur'}
-            </div>
-            <div className="text-[11px] font-semibold text-sky-200 truncate max-w-[170px]">
-              Mode Invité · {selectedSkin.label}
-            </div>
-          </div>
+        {/* Account Quick Card + Wiki */}
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            onClick={() => {
-              setSettingsTab('profile');
-              setActiveModal('settings');
-            }}
-            className="px-3.5 py-2 rounded-xl bg-[#ffd166] hover:bg-[#ffe08a] text-[#0b1326] font-display font-bold text-xs sm:text-sm border-2 border-[#0a1326] shadow-[0_4px_0_#b77d0b] active:translate-y-0.5 active:shadow-[0_1px_0_#b77d0b] cursor-pointer transition-all duration-150 flex items-center gap-1.5"
+            onClick={onOpenWiki}
+            className="px-3.5 py-2.5 rounded-2xl bg-[#2dd4bf] hover:bg-[#5eead4] text-[#05241a] font-display font-bold text-xs sm:text-sm border-[3px] border-[#0a1326] shadow-[0_6px_0_#0f766e] active:translate-y-0.5 cursor-pointer transition-all flex items-center gap-1.5"
           >
-            <UserRound className="w-4 h-4" />
-            <span>Profil invité</span>
+            <BookOpen className="w-4 h-4" />
+            <span>Wiki &amp; Objets</span>
           </button>
+
+          <div className="flex items-center gap-2.5 bg-[#121f3d] border-[3px] border-[#0a1326] rounded-2xl px-3.5 py-2 shadow-[0_6px_0_#070d1b]">
+            <div
+              className="w-9 h-9 rounded-xl border-2 border-[#0a1326] flex items-center justify-center font-display font-bold text-slate-950 text-base shrink-0 shadow-[inset_0_2px_0_rgba(255,255,255,0.45)]"
+              style={{ backgroundColor: selectedSkin.accentHex }}
+            >
+              {(playerName || 'J').slice(0, 1).toUpperCase()}
+            </div>
+            <div className="min-w-0 pr-1">
+              <div className="text-sm font-extrabold text-white truncate max-w-[140px]">
+                {playerName || 'Joueur'}
+              </div>
+              <div className="text-[11px] font-semibold text-sky-200 truncate max-w-[170px]">
+                Mode Invité · {selectedSkin.label}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSettingsTab('profile');
+                setActiveModal('settings');
+              }}
+              className="px-3.5 py-2 rounded-xl bg-[#ffd166] hover:bg-[#ffe08a] text-[#0b1326] font-display font-bold text-xs sm:text-sm border-2 border-[#0a1326] shadow-[0_4px_0_#b77d0b] active:translate-y-0.5 active:shadow-[0_1px_0_#b77d0b] cursor-pointer transition-all duration-150 flex items-center gap-1.5"
+            >
+              <UserRound className="w-4 h-4" />
+              <span>Profil invité</span>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -317,10 +397,10 @@ export function HomeScreen({
             </div>
             <div className="min-w-0">
               <div className="font-display font-bold text-lg leading-tight drop-shadow-[0_1px_0_rgba(7,35,61,0.6)]">
-                MULTIJOUEUR
+                MULTIJOUEUR · ENTRE AMIS
               </div>
               <div className="text-xs font-semibold text-sky-100 truncate">
-                Salon privé & règles sur mesure
+                Inviter des amis · Modes Publics ou Mode Custom
               </div>
             </div>
           </button>
@@ -388,7 +468,7 @@ export function HomeScreen({
             <div className="flex flex-wrap items-start justify-between gap-3 border-b-2 border-[#233a66] pb-3.5">
               <div>
                 <div className="text-xs font-bold uppercase tracking-wider text-[#34d399]">
-                  Salon d’attente · Avant-partie
+                  Salon entre amis · Avant-partie
                 </div>
                 <h2 className="font-display font-bold text-2xl sm:text-3xl text-white flex flex-wrap items-center gap-2.5 mt-0.5">
                   <span>Code</span>
@@ -431,192 +511,329 @@ export function HomeScreen({
               </div>
             )}
 
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              {/* Left Column: Connected Players & Team Switch */}
-              <div className="lg:col-span-5 bg-[#0e1930] border-2 border-[#0a1326] rounded-2xl p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-extrabold uppercase tracking-wider text-[#38bdf8]">
-                    Joueurs connectés ({mpState.players.length}/{mpState.maxPlayers})
-                  </span>
-                  <span className="text-[11px] font-bold text-slate-300">
-                    {MODE_LABELS[mpState.config.mode]}
-                  </span>
-                </div>
+            {mpState.bannedNotice && (
+              <div className="rounded-xl bg-[#4c1324] border-2 border-[#fbbf24] px-3.5 py-2.5 text-xs font-semibold text-amber-100 flex items-center justify-between gap-2">
+                <span>{mpState.bannedNotice}</span>
+                <button
+                  type="button"
+                  onClick={onClearBannedNotice}
+                  className="px-2 py-0.5 rounded bg-black/30 text-[11px] cursor-pointer"
+                >
+                  OK
+                </button>
+              </div>
+            )}
 
-                {isTeamMatchMode && (
-                  <div className="grid grid-cols-2 gap-2">
+            {mpState.pendingSuggestion && (
+              <div className="rounded-2xl bg-[#162b4d] border-2 border-[#ffd166] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs space-y-0.5">
+                  <div className="font-extrabold text-[#ffd166] uppercase tracking-wider">
+                    Proposition de réglages par {mpState.pendingSuggestion.proposerName}
+                  </div>
+                  <div className="text-slate-200">
+                    Mode : <strong>{MODE_LABELS[mpState.pendingSuggestion.config.mode]}</strong> · Carte :{' '}
+                    <strong>
+                      {MAP_OPTIONS.find((m) => m.id === mpState.pendingSuggestion!.config.mapId)?.label ??
+                        mpState.pendingSuggestion.config.mapId}
+                    </strong>{' '}
+                    · PV : <strong>{mpState.pendingSuggestion.config.maxPain}</strong> · Objets :{' '}
+                    <strong>
+                      {mpState.pendingSuggestion.config.randomItemsMode
+                        ? 'Aléatoire'
+                        : `${mpState.pendingSuggestion.config.allowedItems.length} actifs`}
+                    </strong>
+                  </div>
+                </div>
+                {isLobbyHost ? (
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => onSwitchTeam('blue')}
-                      className="py-1.5 px-2.5 rounded-xl bg-[#163464] hover:bg-[#1d4685] border-2 border-[#38bdf8] text-xs font-bold text-sky-100 cursor-pointer"
+                      onClick={() => onResolveSuggestion(mpState.pendingSuggestion!.id, true)}
+                      className="px-3 py-1.5 rounded-xl bg-[#34d399] hover:bg-[#5ee7b5] text-[#05241a] font-bold text-xs border-2 border-[#0a1326] cursor-pointer"
                     >
-                      Rejoindre Équipe Bleue
+                      Accepter
                     </button>
                     <button
                       type="button"
-                      onClick={() => onSwitchTeam('red')}
-                      className="py-1.5 px-2.5 rounded-xl bg-[#52182b] hover:bg-[#70223b] border-2 border-[#fb7185] text-xs font-bold text-rose-100 cursor-pointer"
+                      onClick={() => onResolveSuggestion(mpState.pendingSuggestion!.id, false)}
+                      className="px-3 py-1.5 rounded-xl bg-[#fb7185] hover:bg-[#fda4af] text-[#280712] font-bold text-xs border-2 border-[#0a1326] cursor-pointer"
                     >
-                      Rejoindre Équipe Rouge
+                      Refuser
                     </button>
                   </div>
+                ) : (
+                  <span className="text-[11px] font-bold text-amber-200">
+                    En attente de validation par l’hôte...
+                  </span>
                 )}
+              </div>
+            )}
 
-                <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
-                  {mpState.players.map((p) => {
-                    const isSelf = p.id === mpState.selfId;
-                    const isHost = p.id === mpState.hostId;
-                    const skinOpt = getSkinOption(p.skin);
-                    return (
-                      <div
-                        key={p.id}
-                        className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border-2 text-xs ${
-                          isSelf
-                            ? 'bg-[#13383a] border-[#34d399]'
-                            : 'bg-[#162544] border-[#263c68]'
-                        }`}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              {/* Left Column: Connected Players, Voice & Public Lobby Chat */}
+              <div className="lg:col-span-5 flex flex-col gap-3">
+                <div className="bg-[#0e1930] border-2 border-[#0a1326] rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-extrabold uppercase tracking-wider text-[#38bdf8]">
+                      Joueurs connectés ({mpState.players.length}/{mpState.maxPlayers})
+                    </span>
+                    <span className="text-[11px] font-bold text-slate-300">
+                      {MODE_LABELS[mpState.config.mode]}
+                    </span>
+                  </div>
+
+                  {isTeamMatchMode && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onSwitchTeam('blue')}
+                        className="py-1.5 px-2.5 rounded-xl bg-[#163464] hover:bg-[#1d4685] border-2 border-[#38bdf8] text-xs font-bold text-sky-100 cursor-pointer"
                       >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span
-                            className="w-3.5 h-3.5 rounded-sm shrink-0 border border-white/40"
-                            style={{ backgroundColor: skinOpt.accentHex }}
-                          />
-                          <div className="min-w-0">
-                            <div className="font-bold text-white truncate flex items-center gap-1.5">
-                              <span>{p.name}</span>
-                              {isSelf && (
-                                <span className="text-[10px] text-[#34d399] font-extrabold">(Vous)</span>
-                              )}
+                        Rejoindre Équipe Bleue
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onSwitchTeam('red')}
+                        className="py-1.5 px-2.5 rounded-xl bg-[#52182b] hover:bg-[#70223b] border-2 border-[#fb7185] text-xs font-bold text-rose-100 cursor-pointer"
+                      >
+                        Rejoindre Équipe Rouge
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                    {mpState.players.map((p) => {
+                      const isSelf = p.id === mpState.selfId;
+                      const isHost = p.id === mpState.hostId;
+                      const skinOpt = getSkinOption(p.skin);
+                      return (
+                        <div
+                          key={p.id}
+                          className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border-2 text-xs ${
+                            isSelf
+                              ? 'bg-[#13383a] border-[#34d399]'
+                              : 'bg-[#162544] border-[#263c68]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className="w-3.5 h-3.5 rounded-sm shrink-0 border border-white/40"
+                              style={{ backgroundColor: skinOpt.accentHex }}
+                            />
+                            <div className="min-w-0">
+                              <div className="font-bold text-white truncate flex items-center gap-1.5">
+                                <span>{p.name}</span>
+                                {isSelf && (
+                                  <span className="text-[10px] text-[#34d399] font-extrabold">(Vous)</span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-slate-300 truncate">{skinOpt.label}</div>
                             </div>
-                            <div className="text-[10px] text-slate-300 truncate">{skinOpt.label}</div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {isTeamMatchMode && p.team && (
+                              <span
+                                className={`px-2 py-0.5 rounded-lg border text-[10px] font-extrabold ${
+                                  p.team === 'blue'
+                                    ? 'bg-[#163464] border-[#38bdf8] text-sky-200'
+                                    : 'bg-[#52182b] border-[#fb7185] text-rose-200'
+                                }`}
+                              >
+                                {p.team === 'blue' ? 'Bleu' : 'Rouge'}
+                              </span>
+                            )}
+                            {isHost ? (
+                              <span
+                                title="Chef de salon"
+                                className="px-2 py-0.5 rounded-lg bg-[#ffd166] text-[#0a1326] text-[10px] font-extrabold flex items-center gap-1"
+                              >
+                                <Star className="w-3 h-3 fill-[#0a1326]" />
+                                <span>Hôte</span>
+                              </span>
+                            ) : (
+                              isLobbyHost && (
+                                <button
+                                  type="button"
+                                  title={`Transférer le rôle d'hôte à ${p.name}`}
+                                  onClick={() => onTransferHost(p.id)}
+                                  className="p-1 rounded-lg bg-[#1d325c] hover:bg-[#ffd166] hover:text-[#0a1326] border border-[#32518c] text-[#ffd166] cursor-pointer transition-colors"
+                                >
+                                  <Star className="w-3 h-3" />
+                                </button>
+                              )
+                            )}
                           </div>
                         </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {isTeamMatchMode && p.team && (
-                            <span
-                              className={`px-2 py-0.5 rounded-lg border text-[10px] font-extrabold ${
-                                p.team === 'blue'
-                                  ? 'bg-[#163464] border-[#38bdf8] text-sky-200'
-                                  : 'bg-[#52182b] border-[#fb7185] text-rose-200'
-                              }`}
-                            >
-                              {p.team === 'blue' ? 'Bleu' : 'Rouge'}
-                            </span>
-                          )}
-                          {isHost && (
-                            <span className="px-2 py-0.5 rounded-lg bg-[#ffd166] text-[#0a1326] text-[10px] font-extrabold">
-                              Hôte
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
+                  </div>
                 </div>
 
-                <div className="pt-2 border-t border-[#223763] text-[11px] text-slate-300 leading-relaxed">
-                  {isLobbyHost
-                    ? 'Vous êtes le chef de partie : invitez vos amis avec le code ci-dessus ou lancez directement en solo.'
-                    : 'Seul le chef de partie peut modifier les règles et lancer le match.'}
+                {/* Public Lobby Text Chat */}
+                <div className="bg-[#0e1930] border-2 border-[#0a1326] rounded-2xl p-3.5 flex flex-col gap-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-extrabold uppercase tracking-wider text-[#2dd4bf] flex items-center gap-1.5">
+                      <MessageSquare className="w-3.5 h-3.5" />
+                      <span>Chat public du salon</span>
+                    </span>
+                    <span className="text-[10px] text-slate-400">Anti-insultes actif</span>
+                  </div>
+                  <div
+                    ref={chatScrollRef}
+                    className="h-28 overflow-y-auto space-y-1.5 pr-1 text-xs bg-[#0a1224] rounded-xl p-2 border border-[#1d3058]"
+                  >
+                    {mpState.chatMessages.length === 0 ? (
+                      <div className="text-[11px] text-slate-400 italic">
+                        Aucun message pour le moment. Discutez ou proposez des règles !
+                      </div>
+                    ) : (
+                      mpState.chatMessages.map((m) => (
+                        <div key={m.id} className="leading-snug break-words">
+                          {m.system ? (
+                            <span className="text-[11px] text-amber-300 font-semibold">{m.text}</span>
+                          ) : (
+                            <>
+                              <span className="font-bold text-[#38bdf8]">{m.senderName} : </span>
+                              <span className="text-slate-100">{m.text}</span>
+                            </>
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                  <form
+                    className="flex gap-1.5"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const clean = chatInput.trim();
+                      if (!clean) return;
+                      onSendChatMessage(clean);
+                      setChatInput('');
+                    }}
+                  >
+                    <input
+                      type="text"
+                      maxLength={180}
+                      value={chatInput}
+                      onChange={(e) => setChatInput(e.target.value)}
+                      placeholder="Écrire dans le salon..."
+                      className="flex-1 px-3 py-1.5 rounded-xl bg-[#17284b] border border-[#2a4375] text-xs text-white focus:outline-none focus:border-[#2dd4bf]"
+                    />
+                    <button
+                      type="submit"
+                      className="px-3 py-1.5 rounded-xl bg-[#2dd4bf] hover:bg-[#5eead4] text-[#05241a] font-bold text-xs border border-[#0a1326] cursor-pointer flex items-center gap-1"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                    </button>
+                  </form>
                 </div>
               </div>
 
-              {/* Right Column: Custom Rules (Editable by Host, Read-Only for Guests) */}
+              {/* Right Column: Mode Selector (Standard Modes with Public/Private launch OR Dedicated Custom Mode) */}
               <div className="lg:col-span-7 bg-[#0e1930] border-2 border-[#0a1326] rounded-2xl p-4 space-y-3.5">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-extrabold uppercase tracking-wider text-[#ffd166]">
-                    Règles de la partie
+                    {isCustomMode
+                      ? 'Mode Custom · Règles sur mesure'
+                      : 'Choix du mode de jeu (Public ou entre amis)'}
                   </span>
                   {!isLobbyHost && (
-                    <span className="text-[11px] font-semibold text-slate-400">
-                      Lecture seule (configuré par l’hôte)
-                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onSuggestRoomConfig(guestDraft)}
+                      className="px-3 py-1 rounded-xl bg-[#ffd166] hover:bg-[#ffe08a] text-[#0a1326] text-[11px] font-extrabold border-2 border-[#0a1326] cursor-pointer"
+                    >
+                      Proposer ces réglages à l’hôte
+                    </button>
                   )}
                 </div>
 
-                {/* Format / Mode */}
+                {/* Game Mode Selector */}
                 <div className="space-y-1.5">
                   <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
                     <Users className="w-3.5 h-3.5 text-[#38bdf8]" />
-                    <span>Format & équipes</span>
+                    <span>Modes disponibles</span>
                   </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-6 gap-1.5">
-                    {(['1v1', '2v2', '3v3', '1v1_knife', 'kamikaze', 'ffa'] as MatchMode[]).map((mode) => {
-                      const active = mpState.config.mode === mode;
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                    {(
+                      [
+                        '1v1',
+                        '2v2',
+                        '3v3',
+                        'ffa',
+                        '1v1_knife',
+                        'only_sheriff',
+                        'kamikaze',
+                        'custom',
+                      ] as MatchMode[]
+                    ).map((mode) => {
+                      const active = effectiveConfig.mode === mode;
                       const maxP =
                         mode === 'kamikaze'
-                          ? (mpState.config.kamikazeTeamSize ?? 5) * 2
-                          : getMaxPlayersForMode(mode);
+                          ? (effectiveConfig.kamikazeTeamSize ?? 5) * 2
+                          : mode === 'custom'
+                            ? effectiveConfig.mode === 'custom'
+                              ? effectiveConfig.maxPlayers
+                              : Math.max(2, Math.min(10, effectiveConfig.maxPlayers))
+                            : getMaxPlayersForMode(mode);
                       return (
                         <button
                           key={mode}
                           type="button"
-                          disabled={!isLobbyHost}
                           onClick={() => {
-                            if (mode === '1v1_knife') {
-                              onUpdateRoomConfig({
-                                mode: '1v1_knife',
-                                maxPlayers: 2,
-                                mapId: 'basketball',
-                                randomItemsMode: false,
-                                allowedItems: ['knife'],
+                            if (mode === 'custom') {
+                              applyRuleEdit({
+                                mode: 'custom',
+                                customTeamMode: isTeamModeConfig(effectiveConfig),
+                                customKamikazeLoadout:
+                                  effectiveConfig.mode === 'kamikaze' ||
+                                  Boolean(effectiveConfig.customKamikazeLoadout),
+                                maxPlayers: Math.max(2, Math.min(10, effectiveConfig.maxPlayers)),
+                                kamikazeBombs: normalizeBombPool(effectiveConfig.kamikazeBombs),
                               });
-                            } else if (mode === 'kamikaze') {
-                              const teamSize = mpState.config.kamikazeTeamSize ?? 5;
-                              onUpdateRoomConfig({
-                                mode: 'kamikaze',
-                                kamikazeTeamSize: teamSize,
-                                maxPlayers: teamSize * 2,
-                                mapId: 'squidgamemap',
-                                roundDurationSec: 300,
-                                randomItemsMode: false,
-                                allowedItems: ['bomb'],
-                                kamikazeBombs: normalizeBombPool(mpState.config.kamikazeBombs),
-                              });
-                            } else {
-                              const restoreItems =
-                                isKnifeOnlyMode ||
-                                isKamikazeMode ||
-                                (mpState.config.allowedItems.length === 1 &&
-                                  (mpState.config.allowedItems[0] === 'knife' ||
-                                    mpState.config.allowedItems[0] === 'bomb'));
-                              onUpdateRoomConfig({
-                                mode,
-                                maxPlayers: getMaxPlayersForMode(mode),
-                                ...(restoreItems ? { allowedItems: [...ALL_ROOM_ITEMS] } : {}),
-                              });
+                              return;
                             }
+                            const preset = createDefaultRoomConfig(
+                              mode,
+                              mode === 'kamikaze' ? (effectiveConfig.kamikazeTeamSize ?? 5) : undefined,
+                            );
+                            applyRuleEdit(preset);
                           }}
-                          className={`px-2 py-2 rounded-xl border-2 text-xs font-bold transition-colors ${
+                          className={`px-2.5 py-2 rounded-xl border-2 text-xs font-bold transition-colors ${
                             active
                               ? mode === 'kamikaze'
                                 ? 'bg-[#fb7185] text-[#280712] border-[#0a1326]'
-                                : 'bg-[#38bdf8] text-[#07162b] border-[#0a1326]'
+                                : mode === 'only_sheriff'
+                                  ? 'bg-[#f59e0b] text-[#1f1202] border-[#0a1326]'
+                                  : mode === 'custom'
+                                    ? 'bg-[#a78bfa] text-[#15082e] border-[#0a1326]'
+                                    : 'bg-[#38bdf8] text-[#07162b] border-[#0a1326]'
                               : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
-                          } disabled:opacity-70 disabled:cursor-not-allowed cursor-pointer`}
+                          } cursor-pointer`}
                         >
-                          <div className="truncate">{MODE_LABELS[mode]}</div>
-                          <div className="text-[10px] opacity-80">Max {maxP}</div>
+                          <MarqueeText text={MODE_LABELS[mode]} />
+                          <div className="text-[10px] opacity-80">
+                            {mode === 'custom' ? `2–${maxP} j.` : `Max ${maxP}`}
+                          </div>
                         </button>
                       );
                     })}
                   </div>
 
-                  {isKamikazeMode && (
+                  {effectiveConfig.mode === 'kamikaze' && (
                     <div className="pt-1.5 space-y-1">
                       <div className="text-[11px] font-bold text-rose-200">
                         Format d’équipe Kamikaze (1v1 à 5v5)
                       </div>
                       <div className="grid grid-cols-5 gap-1.5">
                         {([1, 2, 3, 4, 5] as KamikazeTeamSize[]).map((size) => {
-                          const active = (mpState.config.kamikazeTeamSize ?? 5) === size;
+                          const active = (effectiveConfig.kamikazeTeamSize ?? 5) === size;
                           return (
                             <button
                               key={size}
                               type="button"
-                              disabled={!isLobbyHost}
                               onClick={() =>
-                                onUpdateRoomConfig({
+                                applyRuleEdit({
                                   kamikazeTeamSize: size,
                                   maxPlayers: size * 2,
                                 })
@@ -625,7 +842,7 @@ export function HomeScreen({
                                 active
                                   ? 'bg-[#fb7185] text-[#280712] border-[#0a1326]'
                                   : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
-                              } disabled:opacity-70 disabled:cursor-not-allowed cursor-pointer`}
+                              } cursor-pointer`}
                             >
                               {size}v{size}
                             </button>
@@ -636,285 +853,433 @@ export function HomeScreen({
                   )}
                 </div>
 
-                {/* Map + Duration + Max Pain */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1.5">
-                    <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
-                      <MapPin className="w-3.5 h-3.5 text-[#34d399]" />
-                      <span>Carte{isKnifeOnlyMode ? ' (verrouillée)' : ''}</span>
-                    </div>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {MAP_OPTIONS.map((m) => {
-                        const active = mpState.config.mapId === m.id;
-                        return (
-                          <button
-                            key={m.id}
-                            type="button"
-                            disabled={!isLobbyHost || isKnifeOnlyMode}
-                            onClick={() => onUpdateRoomConfig({ mapId: m.id })}
-                            className={`px-2 py-2 rounded-xl border-2 text-left text-xs font-bold transition-colors ${
-                              active
-                                ? 'bg-[#34d399] text-[#05241a] border-[#0a1326]'
-                                : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
-                            } disabled:opacity-70 disabled:cursor-not-allowed cursor-pointer`}
-                          >
-                            <div className="truncate">{m.label}</div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
-                      <Heart className="w-3.5 h-3.5 text-[#fb7185]" />
-                      <span>Points de vie max (Douleur)</span>
-                    </div>
-                    <div className="grid grid-cols-5 gap-1">
-                      {PAIN_OPTIONS.map((hp) => {
-                        const active = mpState.config.maxPain === hp;
-                        return (
-                          <button
-                            key={hp}
-                            type="button"
-                            disabled={!isLobbyHost}
-                            onClick={() => onUpdateRoomConfig({ maxPain: hp })}
-                            className={`py-2 rounded-xl border-2 font-mono text-xs font-bold transition-colors ${
-                              active
-                                ? 'bg-[#fb7185] text-[#280712] border-[#0a1326]'
-                                : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
-                            } disabled:opacity-70 disabled:cursor-not-allowed cursor-pointer`}
-                          >
-                            {hp}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Duration */}
-                <div className="space-y-1.5">
-                  <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
-                    <Clock className="w-3.5 h-3.5 text-[#ffd166]" />
-                    <span>Durée par manche</span>
-                  </div>
-                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
-                    {DURATION_OPTIONS.map((d) => {
-                      const active = mpState.config.roundDurationSec === d.sec;
-                      return (
-                        <button
-                          key={d.sec}
-                          type="button"
-                          disabled={!isLobbyHost}
-                          onClick={() => onUpdateRoomConfig({ roundDurationSec: d.sec })}
-                          className={`py-1.5 rounded-xl border-2 text-xs font-bold transition-colors ${
-                            active
-                              ? 'bg-[#ffd166] text-[#0a1326] border-[#0a1326]'
-                              : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
-                          } disabled:opacity-70 disabled:cursor-not-allowed cursor-pointer`}
-                        >
-                          {d.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Allowed Weapons & Items */}
-                <div className="space-y-2 pt-1 border-t border-[#223763]">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
-                      <Swords className="w-3.5 h-3.5 text-[#a78bfa]" />
-                      <span>{isKamikazeMode ? 'Bombes actives en Kamikaze' : 'Objets & armes autorisés'}</span>
-                    </div>
-                    {isLobbyHost && isKamikazeMode && (
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateRoomConfig({
-                              kamikazeBombs: [...BOMB_VARIANT_IDS],
-                            })
-                          }
-                          className="px-2.5 py-1 rounded-lg bg-[#17284b] hover:bg-[#1e3562] border border-[#2b4578] text-[11px] font-bold text-slate-200 cursor-pointer"
-                        >
-                          Toutes (20)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateRoomConfig({
-                              kamikazeBombs: [
-                                'classic',
-                                'mega',
-                                'cluster',
-                                'fire',
-                                'seismic',
-                                'repulse',
-                                'sticky',
-                              ],
-                            })
-                          }
-                          className="px-2.5 py-1 rounded-lg bg-[#17284b] hover:bg-[#1e3562] border border-[#2b4578] text-[11px] font-bold text-rose-200 cursor-pointer"
-                        >
-                          Explosives
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateRoomConfig({
-                              kamikazeBombs: ['classic'],
-                            })
-                          }
-                          className="px-2.5 py-1 rounded-lg bg-[#17284b] hover:bg-[#1e3562] border border-[#2b4578] text-[11px] font-bold text-amber-200 cursor-pointer"
-                        >
-                          Classique seule
-                        </button>
-                      </div>
-                    )}
-                    {isLobbyHost && !isKnifeOnlyMode && !isKamikazeMode && (
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateRoomConfig({
-                              randomItemsMode: !mpState.config.randomItemsMode,
-                            })
-                          }
-                          className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer flex items-center gap-1 ${
-                            mpState.config.randomItemsMode
-                              ? 'bg-[#a78bfa] text-[#140a33] border-[#0a1326]'
-                              : 'bg-[#17284b] text-slate-200 border-[#2b4578] hover:bg-[#1e3562]'
-                          }`}
-                        >
-                          <Shuffle className="w-3 h-3" />
-                          <span>Tout aléatoire</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateRoomConfig({
-                              randomItemsMode: false,
-                              allowedItems: [...ALL_ROOM_ITEMS],
-                            })
-                          }
-                          className="px-2.5 py-1 rounded-lg bg-[#17284b] hover:bg-[#1e3562] border border-[#2b4578] text-[11px] font-bold text-slate-200 cursor-pointer"
-                        >
-                          Tout activer
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateRoomConfig({
-                              randomItemsMode: false,
-                              allowedItems: ['bomb'],
-                            })
-                          }
-                          className="px-2.5 py-1 rounded-lg bg-[#17284b] hover:bg-[#1e3562] border border-[#2b4578] text-[11px] font-bold text-amber-200 cursor-pointer"
-                        >
-                          Grenades seules
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {isKnifeOnlyMode ? (
-                    <div className="px-3 py-2.5 rounded-xl bg-[#271645] border border-[#a78bfa] text-xs font-semibold text-violet-100">
-                      Mode 1v1 Couteau : carte Terrain Basketball et couteau uniquement pour les deux joueurs.
-                    </div>
-                  ) : isKamikazeMode ? (
-                    (() => {
-                      const selectedBombs = normalizeBombPool(mpState.config.kamikazeBombs);
-                      return (
-                        <div className="space-y-2">
-                          <div className="px-3 py-2 rounded-xl bg-[#3d1426] border border-[#fb7185] text-[11px] font-semibold text-rose-100 leading-relaxed flex flex-wrap items-center justify-between gap-2">
-                            <span>
-                              Pistolet Nerf [1] + 3 bombes au départ et largage toutes les 7s parmi ta sélection.
-                            </span>
-                            <span className="font-mono font-bold text-[#ffd166] shrink-0">
-                              {selectedBombs.length}/{BOMB_VARIANT_IDS.length} bombes actives
-                            </span>
-                          </div>
-                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 max-h-48 overflow-y-auto pr-1">
-                            {BOMB_VARIANT_IDS.map((bombId: BombVariantId) => {
-                              const def = BOMB_VARIANTS[bombId];
-                              const enabled = selectedBombs.includes(bombId);
-                              const isLastActive = enabled && selectedBombs.length <= 1;
-                              return (
-                                <button
-                                  key={bombId}
-                                  type="button"
-                                  title={def.shortEffect}
-                                  disabled={!isLobbyHost || isLastActive}
-                                  onClick={() => {
-                                    const next = enabled
-                                      ? selectedBombs.filter((id) => id !== bombId)
-                                      : [...selectedBombs, bombId];
-                                    if (next.length === 0) return;
-                                    onUpdateRoomConfig({
-                                      kamikazeBombs: next,
-                                    });
-                                  }}
-                                  className={`px-2 py-1.5 rounded-xl border-2 text-left text-[11px] font-bold transition-colors flex items-center justify-between gap-1.5 ${
-                                    enabled
-                                      ? 'bg-[#2a1329] border-[#fb7185] text-rose-50'
-                                      : 'bg-[#161f38] border-[#263759] text-slate-400 line-through'
-                                  } disabled:opacity-75 disabled:cursor-not-allowed cursor-pointer`}
-                                >
-                                  <span className="flex items-center gap-1.5 min-w-0">
-                                    <span
-                                      className="w-2.5 h-2.5 rounded-full shrink-0 border border-black/40"
-                                      style={{ backgroundColor: def.colorHex }}
-                                    />
-                                    <span className="truncate">{def.name}</span>
-                                  </span>
-                                  <span className="text-[10px] shrink-0">{enabled ? 'ON' : 'BAN'}</span>
-                                </button>
-                              );
-                            })}
-                          </div>
+                {!isCustomMode ? (
+                  <div className="rounded-2xl bg-[#132241] border-2 border-[#233b6b] p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-extrabold uppercase tracking-wider text-[#38bdf8]">
+                          Règles officielles · {MODE_LABELS[effectiveConfig.mode]}
                         </div>
-                      );
-                    })()
-                  ) : mpState.config.randomItemsMode ? (
-                    <div className="px-3 py-2.5 rounded-xl bg-[#1b163d] border border-[#7c3aed] text-xs font-semibold text-violet-100">
-                      Mode aléatoire actif : une sélection surprise d’armes et d’objets sera tirée au sort au lancement de la partie.
+                        <p className="text-[11px] text-slate-300 mt-0.5">
+                          Lancez en Public avec votre groupe (même équipe garantie) ou directement entre amis en Privé.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          applyRuleEdit({
+                            mode: 'custom',
+                            customTeamMode: isTeamModeConfig(effectiveConfig),
+                            customKamikazeLoadout: effectiveConfig.mode === 'kamikaze',
+                            maxPlayers: Math.max(2, Math.min(10, effectiveConfig.maxPlayers)),
+                            kamikazeBombs: normalizeBombPool(effectiveConfig.kamikazeBombs),
+                          })
+                        }
+                        className="px-3 py-1.5 rounded-xl bg-[#a78bfa] hover:bg-[#c4b5fd] text-[#15082e] font-bold text-xs border-2 border-[#0a1326] cursor-pointer"
+                      >
+                        Personnaliser → Mode Custom
+                      </button>
                     </div>
-                  ) : (
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-                      {ALL_ROOM_ITEMS.map((itemId: RoomItemId) => {
-                        const enabled = mpState.config.allowedItems.includes(itemId);
-                        return (
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                      <div className="rounded-xl bg-[#0e1930] border border-[#243d6e] p-2.5">
+                        <div className="text-[10px] text-slate-400 uppercase font-bold">Carte</div>
+                        <div className="font-bold text-emerald-300 mt-0.5 truncate">
+                          {MAP_OPTIONS.find((m) => m.id === effectiveConfig.mapId)?.label ??
+                            effectiveConfig.mapId}
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-[#0e1930] border border-[#243d6e] p-2.5">
+                        <div className="text-[10px] text-slate-400 uppercase font-bold">Format</div>
+                        <div className="font-bold text-sky-300 mt-0.5">
+                          {isTeamModeConfig(effectiveConfig)
+                            ? 'Équipes Bleu / Rouge'
+                            : effectiveConfig.mode === 'ffa'
+                              ? 'Chacun pour soi'
+                              : 'Duel 1v1'}
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-[#0e1930] border border-[#243d6e] p-2.5">
+                        <div className="text-[10px] text-slate-400 uppercase font-bold">PV &amp; Durée</div>
+                        <div className="font-bold text-amber-300 mt-0.5">
+                          {effectiveConfig.maxPain} PV · {Math.round(effectiveConfig.roundDurationSec / 60)} min
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-[#0e1930] border border-[#243d6e] p-2.5">
+                        <div className="text-[10px] text-slate-400 uppercase font-bold">Arsenal</div>
+                        <div className="font-bold text-rose-200 mt-0.5 truncate">
+                          {effectiveConfig.mode === 'kamikaze'
+                            ? 'Nerf + 20 Bombes'
+                            : effectiveConfig.mode === 'only_sheriff'
+                              ? 'Nerf uniquement'
+                              : effectiveConfig.mode === '1v1_knife'
+                                ? 'Couteau uniquement'
+                                : 'Arsenal classique'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {mpState.config.mode !== 'custom' && !canQueuePartyPublic && (
+                      <div className="rounded-xl bg-[#3d1f14] border border-amber-500/60 px-3 py-2 text-[11px] font-semibold text-amber-200">
+                        {isTeamModeConfig(mpState.config)
+                          ? `Le matchmaking public ${MODE_LABELS[mpState.config.mode]} accepte jusqu’à ${Math.max(1, Math.floor(mpState.maxPlayers / 2))} joueurs dans le même groupe pour garder l’équilibre des équipes. Lancez entre amis en Privé, passez en Mode Custom, ou choisissez un format plus grand.`
+                          : `Le salon dépasse la limite du matchmaking public (${mpState.maxPlayers} joueurs).`}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-3.5">
+                    {/* Custom Mode Format (FFA vs Teams) + Max Players */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <div className="text-xs font-bold text-slate-200">Format du match</div>
+                        <div className="grid grid-cols-2 gap-1.5">
                           <button
-                            key={itemId}
                             type="button"
-                            disabled={!isLobbyHost}
-                            onClick={() => {
-                              const next = enabled
-                                ? mpState.config.allowedItems.filter((x) => x !== itemId)
-                                : [...mpState.config.allowedItems, itemId];
-                              onUpdateRoomConfig({
-                                randomItemsMode: false,
-                                allowedItems: next,
-                              });
-                            }}
-                            className={`px-2.5 py-1.5 rounded-xl border-2 text-left text-[11px] font-bold transition-colors flex items-center justify-between gap-1.5 ${
-                              enabled
-                                ? 'bg-[#123d3a] border-[#34d399] text-emerald-100'
-                                : 'bg-[#161f38] border-[#263759] text-slate-400 line-through'
-                            } disabled:opacity-75 disabled:cursor-not-allowed cursor-pointer`}
+                            onClick={() => applyRuleEdit({ customTeamMode: false })}
+                            className={`py-2 rounded-xl border-2 text-xs font-bold cursor-pointer ${
+                              !effectiveConfig.customTeamMode
+                                ? 'bg-[#38bdf8] text-[#07162b] border-[#0a1326]'
+                                : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
+                            }`}
                           >
-                            <span className="truncate">{ROOM_ITEM_LABELS[itemId]}</span>
-                            <span className="text-[10px] shrink-0">{enabled ? 'ON' : 'BAN'}</span>
+                            Chacun pour soi
                           </button>
-                        );
-                      })}
+                          <button
+                            type="button"
+                            onClick={() => applyRuleEdit({ customTeamMode: true })}
+                            className={`py-2 rounded-xl border-2 text-xs font-bold cursor-pointer ${
+                              effectiveConfig.customTeamMode
+                                ? 'bg-[#38bdf8] text-[#07162b] border-[#0a1326]'
+                                : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
+                            }`}
+                          >
+                            Équipes Bleu / Rouge
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="text-xs font-bold text-slate-200">Joueurs max</div>
+                        <div className="grid grid-cols-5 gap-1">
+                          {([2, 4, 6, 8, 10] as const).map((cap) => {
+                            const active = effectiveConfig.maxPlayers === cap;
+                            return (
+                              <button
+                                key={cap}
+                                type="button"
+                                onClick={() => applyRuleEdit({ maxPlayers: cap })}
+                                className={`py-2 rounded-xl border-2 font-mono text-xs font-bold cursor-pointer ${
+                                  active
+                                    ? 'bg-[#a78bfa] text-[#15082e] border-[#0a1326]'
+                                    : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
+                                }`}
+                              >
+                                {cap}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
                     </div>
-                  )}
-                </div>
+
+                    {/* Map + Max Pain */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
+                          <MapPin className="w-3.5 h-3.5 text-[#34d399]" />
+                          <span>Carte (toutes débloquées)</span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {MAP_OPTIONS.map((m) => {
+                            const active = effectiveConfig.mapId === m.id;
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                onClick={() => applyRuleEdit({ mapId: m.id })}
+                                className={`px-2 py-2 rounded-xl border-2 text-left text-xs font-bold transition-colors ${
+                                  active
+                                    ? 'bg-[#34d399] text-[#05241a] border-[#0a1326]'
+                                    : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
+                                } cursor-pointer`}
+                              >
+                                <MarqueeText text={m.label} />
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
+                          <Heart className="w-3.5 h-3.5 text-[#fb7185]" />
+                          <span>Points de vie max (Douleur)</span>
+                        </div>
+                        <div className="grid grid-cols-5 gap-1">
+                          {PAIN_OPTIONS.map((hp) => {
+                            const active = effectiveConfig.maxPain === hp;
+                            return (
+                              <button
+                                key={hp}
+                                type="button"
+                                onClick={() => applyRuleEdit({ maxPain: hp })}
+                                className={`py-2 rounded-xl border-2 font-mono text-xs font-bold transition-colors ${
+                                  active
+                                    ? 'bg-[#fb7185] text-[#280712] border-[#0a1326]'
+                                    : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
+                                } cursor-pointer`}
+                              >
+                                {hp}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Duration */}
+                    <div className="space-y-1.5">
+                      <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-[#ffd166]" />
+                        <span>Durée par manche</span>
+                      </div>
+                      <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+                        {DURATION_OPTIONS.map((d) => {
+                          const active = effectiveConfig.roundDurationSec === d.sec;
+                          return (
+                            <button
+                              key={d.sec}
+                              type="button"
+                              onClick={() => applyRuleEdit({ roundDurationSec: d.sec })}
+                              className={`py-1.5 rounded-xl border-2 text-xs font-bold transition-colors ${
+                                active
+                                  ? 'bg-[#ffd166] text-[#0a1326] border-[#0a1326]'
+                                  : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
+                              } cursor-pointer`}
+                            >
+                              {d.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Optional Kamikaze Loadout Toggle + 20-Bomb Selector + All Items (including Mouton) */}
+                    <div className="space-y-2 pt-1 border-t border-[#223763]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
+                          <Swords className="w-3.5 h-3.5 text-[#a78bfa]" />
+                          <span>Objets, Monture &amp; Arsenal</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              applyRuleEdit({
+                                customKamikazeLoadout: !effectiveConfig.customKamikazeLoadout,
+                                kamikazeBombs: normalizeBombPool(effectiveConfig.kamikazeBombs),
+                              })
+                            }
+                            className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                              effectiveConfig.customKamikazeLoadout
+                                ? 'bg-[#fb7185] text-[#280712] border-[#0a1326]'
+                                : 'bg-[#17284b] text-slate-200 border-[#2b4578] hover:bg-[#1e3562]'
+                            }`}
+                          >
+                            Arsenal Kamikaze (Nerf + Bombes)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              applyRuleEdit({
+                                randomItemsMode: !effectiveConfig.randomItemsMode,
+                              })
+                            }
+                            className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer flex items-center gap-1 ${
+                              effectiveConfig.randomItemsMode
+                                ? 'bg-[#a78bfa] text-[#140a33] border-[#0a1326]'
+                                : 'bg-[#17284b] text-slate-200 border-[#2b4578] hover:bg-[#1e3562]'
+                            }`}
+                          >
+                            <Shuffle className="w-3 h-3" />
+                            <span>Aléatoire commun</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              applyRuleEdit({
+                                randomItemsMode: false,
+                                allowedItems: [...ALL_ROOM_ITEMS],
+                              })
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-[#17284b] hover:bg-[#1e3562] border border-[#2b4578] text-[11px] font-bold text-emerald-200 cursor-pointer flex items-center gap-1"
+                          >
+                            <Check className="w-3 h-3" />
+                            <span>Tout activer</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {isKamikazeEffective && (
+                        (() => {
+                          const selectedBombs = normalizeBombPool(effectiveConfig.kamikazeBombs);
+                          return (
+                            <div className="space-y-2 pb-2 border-b border-[#223763]">
+                              <div className="px-3 py-2 rounded-xl bg-[#3d1426] border border-[#fb7185] text-[11px] font-semibold text-rose-100 leading-relaxed flex flex-wrap items-center justify-between gap-2">
+                                <span>
+                                  Nerf [1] + 3 bombes [2] (largage 7s) · {selectedBombs.length}/{BOMB_VARIANT_IDS.length} bombes
+                                </span>
+                                <div className="flex flex-wrap items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      applyRuleEdit({ kamikazeBombs: [...BOMB_VARIANT_IDS] })
+                                    }
+                                    className="px-2 py-0.5 rounded bg-[#17284b] border border-[#2b4578] text-[10px] font-bold text-slate-100 cursor-pointer"
+                                  >
+                                    Toutes (20)
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      applyRuleEdit({
+                                        kamikazeBombs: [
+                                          'classic',
+                                          'mega',
+                                          'cluster',
+                                          'fire',
+                                          'seismic',
+                                          'repulse',
+                                          'sticky',
+                                        ],
+                                      })
+                                    }
+                                    className="px-2 py-0.5 rounded bg-[#17284b] border border-[#2b4578] text-[10px] font-bold text-rose-200 cursor-pointer"
+                                  >
+                                    Explosives
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => applyRuleEdit({ kamikazeBombs: ['classic'] })}
+                                    className="px-2 py-0.5 rounded bg-[#17284b] border border-[#2b4578] text-[10px] font-bold text-amber-200 cursor-pointer"
+                                  >
+                                    Classique
+                                  </button>
+                                </div>
+                              </div>
+                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 max-h-36 overflow-y-auto pr-1">
+                                {BOMB_VARIANT_IDS.map((bombId: BombVariantId) => {
+                                  const def = BOMB_VARIANTS[bombId];
+                                  const enabled = selectedBombs.includes(bombId);
+                                  const isLastActive = enabled && selectedBombs.length <= 1;
+                                  return (
+                                    <button
+                                      key={bombId}
+                                      type="button"
+                                      title={def.shortEffect}
+                                      disabled={isLastActive}
+                                      onClick={() => {
+                                        const next = enabled
+                                          ? selectedBombs.filter((id) => id !== bombId)
+                                          : [...selectedBombs, bombId];
+                                        if (next.length === 0) return;
+                                        applyRuleEdit({ kamikazeBombs: next });
+                                      }}
+                                      className={`px-2 py-1.5 rounded-xl border-2 text-left text-[11px] font-bold transition-colors flex items-center justify-between gap-1.5 ${
+                                        enabled
+                                          ? 'bg-[#2a1329] border-[#fb7185] text-rose-50'
+                                          : 'bg-[#161f38] border-[#263759] text-slate-400 line-through'
+                                      } disabled:opacity-60 cursor-pointer`}
+                                    >
+                                      <span className="flex items-center gap-1.5 min-w-0 flex-1">
+                                        <span
+                                          className="w-2.5 h-2.5 rounded-full shrink-0 border border-black/40"
+                                          style={{ backgroundColor: def.colorHex }}
+                                        />
+                                        <MarqueeText text={def.name} className="flex-1" />
+                                      </span>
+                                      <span className="text-[10px] shrink-0">
+                                        {enabled ? 'ON' : 'BAN'}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })()
+                      )}
+
+                      {effectiveConfig.randomItemsMode ? (
+                        <div className="px-3 py-2.5 rounded-xl bg-[#1b163d] border border-[#7c3aed] text-xs font-semibold text-violet-100">
+                          Mode aléatoire synchronisé : un tirage commun identique pour tous les joueurs est effectué à chaque manche.
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                          {ALL_ROOM_ITEMS.map((itemId: RoomItemId) => {
+                            const enabled = effectiveConfig.allowedItems.includes(itemId);
+                            return (
+                              <button
+                                key={itemId}
+                                type="button"
+                                onClick={() => {
+                                  const next = enabled
+                                    ? effectiveConfig.allowedItems.filter((x) => x !== itemId)
+                                    : [...effectiveConfig.allowedItems, itemId];
+                                  applyRuleEdit({
+                                    randomItemsMode: false,
+                                    allowedItems: next,
+                                  });
+                                }}
+                                className={`px-2.5 py-1.5 rounded-xl border-2 text-left text-[11px] font-bold transition-colors flex items-center justify-between gap-1.5 cursor-pointer ${
+                                  enabled
+                                    ? 'bg-[#123d3a] border-[#34d399] text-emerald-100'
+                                    : 'bg-[#161f38] border-[#263759] text-slate-400 line-through'
+                                }`}
+                              >
+                                <MarqueeText text={ROOM_ITEM_LABELS[itemId]} className="flex-1" />
+                                <span className="text-[10px] shrink-0">
+                                  {enabled ? 'ON' : 'BAN'}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
+
+            {mpState.matchmaking.searching && (
+              <div className="rounded-2xl bg-[#0e1930] border-2 border-[#38bdf8] p-3.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
+                  <span className="text-[#38bdf8]">
+                    Recherche publique en cours ({MODE_LABELS[mpState.config.mode]})...
+                  </span>
+                  <span className="font-mono text-[#ffd166] text-sm">
+                    {mpState.matchmaking.foundCount} /{' '}
+                    {mpState.matchmaking.requiredCount || mpState.maxPlayers} joueurs
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {Array.from({
+                    length: Math.max(2, mpState.matchmaking.requiredCount || mpState.maxPlayers),
+                  }).map((_, idx) => (
+                    <div
+                      key={idx}
+                      className={`flex-1 h-2.5 rounded-md border ${
+                        idx < mpState.matchmaking.foundCount
+                          ? 'bg-[#34d399] border-[#0a1326]'
+                          : 'bg-[#17284b] border-[#294170]'
+                      }`}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t-2 border-[#233a66]">
               <button
@@ -926,21 +1291,57 @@ export function HomeScreen({
               </button>
 
               {isLobbyHost ? (
-                <button
-                  type="button"
-                  onClick={onStartLobbyMatch}
-                  className="px-6 py-3 rounded-2xl bg-gradient-to-b from-[#34d399] to-[#059669] hover:from-[#5ee7b5] hover:to-[#10b981] text-[#05241a] font-display font-bold text-base sm:text-lg border-[3px] border-[#0a1326] shadow-[0_6px_0_#065f46] active:translate-y-0.5 cursor-pointer transition-all flex items-center gap-2"
-                >
-                  <Play className="w-5 h-5 fill-[#05241a]" />
-                  <span>
-                    {mpState.players.length <= 1
-                      ? 'LANCER LA PARTIE (SOLO)'
-                      : `LANCER LA PARTIE (${mpState.players.length}/${mpState.maxPlayers})`}
-                  </span>
-                </button>
+                mpState.matchmaking.searching ? (
+                  <button
+                    type="button"
+                    onClick={onCancelPartyMatchmaking}
+                    className="px-6 py-3 rounded-2xl bg-[#24375f] hover:bg-[#314a7d] text-white font-display font-bold text-sm border-[3px] border-[#0a1326] cursor-pointer"
+                  >
+                    Annuler la recherche publique
+                  </button>
+                ) : mpState.config.mode === 'custom' ? (
+                  <button
+                    type="button"
+                    onClick={onStartLobbyMatch}
+                    className="px-6 py-3 rounded-2xl bg-gradient-to-b from-[#a78bfa] to-[#7c3aed] hover:from-[#c4b5fd] hover:to-[#8b5cf6] text-white font-display font-bold text-base border-[3px] border-[#0a1326] shadow-[0_6px_0_#4c1d95] active:translate-y-0.5 cursor-pointer transition-all flex items-center gap-2"
+                  >
+                    <Play className="w-5 h-5 fill-white" />
+                    <span>
+                      {mpState.players.length <= 1
+                        ? 'LANCER LA PARTIE CUSTOM (SOLO)'
+                        : `LANCER LA PARTIE CUSTOM (${mpState.players.length}/${mpState.maxPlayers})`}
+                    </span>
+                  </button>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="button"
+                      disabled={!canQueuePartyPublic}
+                      onClick={onStartPartyMatchmaking}
+                      className="px-5 py-3 rounded-2xl bg-gradient-to-b from-[#38bdf8] to-[#0284c7] hover:from-[#5cd0ff] hover:to-[#0ea5e9] disabled:opacity-45 text-white font-display font-bold text-sm sm:text-base border-[3px] border-[#0a1326] shadow-[0_6px_0_#074f78] active:translate-y-0.5 cursor-pointer disabled:cursor-not-allowed transition-all flex items-center gap-2"
+                    >
+                      <Users className="w-4 h-4" />
+                      <span>Lancer en Public</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onStartLobbyMatch}
+                      className="px-5 py-3 rounded-2xl bg-gradient-to-b from-[#34d399] to-[#059669] hover:from-[#5ee7b5] hover:to-[#10b981] text-[#05241a] font-display font-bold text-sm sm:text-base border-[3px] border-[#0a1326] shadow-[0_6px_0_#065f46] active:translate-y-0.5 cursor-pointer transition-all flex items-center gap-2"
+                    >
+                      <Play className="w-4 h-4 fill-[#05241a]" />
+                      <span>
+                        {mpState.players.length <= 1
+                          ? 'Lancer Solo (Privé)'
+                          : `Lancer entre amis (${mpState.players.length}/${mpState.maxPlayers})`}
+                      </span>
+                    </button>
+                  </div>
+                )
               ) : (
                 <div className="px-4 py-2.5 rounded-xl bg-[#0e1930] border-2 border-[#2a4375] text-xs font-bold text-amber-200">
-                  En attente que le chef de partie lance le match...
+                  {mpState.matchmaking.searching
+                    ? 'Recherche d’une partie publique avec le groupe...'
+                    : 'En attente que le chef de salon lance la partie...'}
                 </div>
               )}
             </div>
@@ -1060,7 +1461,7 @@ export function HomeScreen({
                       Mode Classique
                     </div>
                     <div className="text-xs font-bold opacity-85 mt-0.5">
-                      Toutes armes &amp; objets · Cliquez pour choisir 2, 4 ou 6 joueurs
+                      Toutes armes &amp; objets · Duel, Équipes ou Chacun pour soi
                     </div>
                   </div>
                   <ArrowRight
@@ -1073,14 +1474,15 @@ export function HomeScreen({
                 {arenaExpandedMode === 'classic' && (
                   <div className="p-3 bg-[#0e1930] border-t-2 border-[#0a1326] space-y-2">
                     <div className="text-[11px] font-bold uppercase tracking-wider text-[#ffd166]">
-                      Nombre de joueurs (Matchmaking Classique)
+                      Format (Matchmaking Classique)
                     </div>
-                    <div className="grid grid-cols-3 gap-2">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                       {(
                         [
                           { queue: '1v1' as const, players: '2 joueurs', format: '1v1 Duel' },
                           { queue: '2v2' as const, players: '4 joueurs', format: '2v2 Équipes' },
                           { queue: '3v3' as const, players: '6 joueurs', format: '3v3 Équipes' },
+                          { queue: 'ffa' as const, players: '6 joueurs', format: 'Chacun pour soi' },
                         ] as const
                       ).map((opt) => (
                         <button
@@ -1116,6 +1518,26 @@ export function HomeScreen({
                   </div>
                   <div className="text-xs font-bold opacity-90 mt-0.5">
                     2 joueurs · Terrain Basketball · Couteau uniquement
+                  </div>
+                </div>
+                <ArrowRight className="w-5 h-5 shrink-0" />
+              </button>
+
+              {/* 2b. Mode Only Sheriff */}
+              <button
+                type="button"
+                onClick={() => {
+                  closeModal();
+                  onStartMatchmaking('only_sheriff');
+                }}
+                className="w-full px-4 py-3.5 rounded-2xl bg-gradient-to-b from-[#f59e0b] to-[#d97706] hover:from-[#fbbf24] hover:to-[#f59e0b] text-[#1f1202] shadow-[0_6px_0_#92400e] border-[3px] border-[#0a1326] hover:-translate-y-0.5 active:translate-y-0.5 cursor-pointer transition-all text-left flex items-center justify-between gap-3"
+              >
+                <div>
+                  <div className="font-display font-bold text-lg leading-tight">
+                    Mode Only Sheriff
+                  </div>
+                  <div className="text-xs font-bold opacity-90 mt-0.5">
+                    2 joueurs · Pistolet Nerf uniquement
                   </div>
                 </div>
                 <ArrowRight className="w-5 h-5 shrink-0" />
@@ -1216,10 +1638,10 @@ export function HomeScreen({
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h2 className="font-display font-bold text-2xl text-[#38bdf8]">
-                  Salon Multijoueur
+                  Salon entre amis
                 </h2>
                 <p className="text-xs text-slate-300 mt-0.5">
-                  Créez un salon personnalisable (1v1, 2v2, 3v3, 1v1 Couteau, Kamikaze 1v1-5v5 ou chacun pour soi) ou rejoignez des amis.
+                  Invitez vos amis dans un salon pour lancer des modes en Public (2v2, 3v3, Kamikaze...) ou créer une partie Custom sur mesure.
                 </p>
               </div>
               <button
@@ -1291,7 +1713,7 @@ export function HomeScreen({
               onClick={onCreateWaitingRoom}
               className="w-full py-3.5 rounded-2xl bg-gradient-to-b from-[#34d399] to-[#059669] hover:from-[#5ee7b5] hover:to-[#10b981] disabled:opacity-60 text-[#05241a] font-display font-bold text-lg border-[3px] border-[#0a1326] shadow-[0_6px_0_#065f46] active:translate-y-0.5 cursor-pointer transition-all"
             >
-              {mpState.connecting ? 'Création du salon...' : 'Créer un salon d’attente'}
+              {mpState.connecting ? 'Création du salon...' : 'Créer un salon entre amis'}
             </button>
 
             <div className="pt-2 border-t-2 border-[#223763] space-y-2">

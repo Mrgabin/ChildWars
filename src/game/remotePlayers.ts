@@ -437,7 +437,7 @@ export class RemotePlayerManager {
       }
 
       const { rig } = existing;
-      rig.root.visible = !actor.drivingCar;
+      rig.root.visible = !actor.drivingCar && !actor.drivingDrone;
       rig.root.position.set(actor.x, actor.y, actor.z);
       rig.root.rotation.y = actor.yaw;
       rig.updateNameTag(actor.name, actor.pain, actor.maxPain);
@@ -541,16 +541,16 @@ export class RemotePlayerManager {
       entry.renderYaw = lerpAngle(entry.renderYaw, s.yaw, posAlpha);
       entry.renderPitch += (s.pitch - entry.renderPitch) * posAlpha;
 
-      entry.rig.root.visible = !s.drivingCar;
+      entry.rig.root.visible = !s.drivingCar && !s.drivingDrone;
       entry.rig.root.position.set(entry.renderX, entry.renderY, entry.renderZ);
       entry.rig.root.rotation.y = entry.renderYaw;
 
       const zoneFlags = sampleZones ? sampleZones(entry.renderX, entry.renderY, entry.renderZ) : null;
       entry.rig.setSlimeEncased(
-        !s.eliminated && !s.drivingCar && (Boolean(zoneFlags?.inSlime) || now < entry.slimeUntil),
+        !s.eliminated && !s.drivingCar && !s.drivingDrone && (Boolean(zoneFlags?.inSlime) || now < entry.slimeUntil),
       );
       entry.rig.setCryoEncased(
-        !s.eliminated && !s.drivingCar && (Boolean(zoneFlags?.inCryo) || now < entry.cryoUntil),
+        !s.eliminated && !s.drivingCar && !s.drivingDrone && (Boolean(zoneFlags?.inCryo) || now < entry.cryoUntil),
       );
 
       const horizSpeed = Math.hypot(s.vx, s.vz);
@@ -602,7 +602,7 @@ export class RemotePlayerManager {
     let bestDist = maxDistance;
 
     for (const entry of this.entries.values()) {
-      if (entry.snapshot.eliminated || entry.snapshot.drivingCar) continue;
+      if (entry.snapshot.eliminated || entry.snapshot.drivingCar || entry.snapshot.drivingDrone) continue;
       const { headRadius, bodyRadius } = entry.rig.getHitVolumes(
         _headCenter,
         _bodyStart,
@@ -649,6 +649,66 @@ export class RemotePlayerManager {
       }
     }
 
+    return best;
+  }
+
+  /**
+   * Forgiving close-quarters melee hit detection (knife slash): checks precise ray first,
+   * then slightly wider melee capsule/head volume so point-blank slashes connect reliably.
+   */
+  public raycastMelee(
+    origin: THREE.Vector3,
+    direction: THREE.Vector3,
+    maxDistance: number,
+    slashPad = 0.16,
+  ): RemotePlayerHit | null {
+    const exact = this.raycastProjectile(origin, direction, maxDistance);
+    if (exact) return exact;
+
+    let best: RemotePlayerHit | null = null;
+    let bestDist = maxDistance;
+    for (const entry of this.entries.values()) {
+      if (entry.snapshot.eliminated || entry.snapshot.drivingCar || entry.snapshot.drivingDrone) continue;
+      const { headRadius, bodyRadius } = entry.rig.getHitVolumes(
+        _headCenter,
+        _bodyStart,
+        _bodyEnd,
+      );
+
+      const headDist = rayIntersectSphere(origin, direction, _headCenter, headRadius + slashPad * 0.75, bestDist);
+      if (headDist !== null && headDist <= bestDist) {
+        const point = origin.clone().addScaledVector(direction, headDist);
+        bestDist = headDist;
+        best = {
+          playerId: entry.snapshot.id,
+          playerName: entry.snapshot.name,
+          distance: headDist,
+          point,
+          normal: direction.clone().negate(),
+          isHeadshot: true,
+        };
+      }
+
+      const bodyHit = rayIntersectCapsule(
+        origin,
+        direction,
+        _bodyStart,
+        _bodyEnd,
+        bodyRadius + slashPad,
+        bestDist,
+      );
+      if (bodyHit && bodyHit.dist < bestDist) {
+        bestDist = bodyHit.dist;
+        best = {
+          playerId: entry.snapshot.id,
+          playerName: entry.snapshot.name,
+          distance: bodyHit.dist,
+          point: origin.clone().addScaledVector(direction, bodyHit.dist),
+          normal: bodyHit.normal,
+          isHeadshot: false,
+        };
+      }
+    }
     return best;
   }
 

@@ -312,6 +312,7 @@ export function normalizeBombPool(
 export function pickRandomBombVariant(
   allowedPool?: BombVariantId[],
   exclude?: BombVariantId[],
+  rng: () => number = Math.random,
 ): BombVariantId {
   const basePool =
     allowedPool && allowedPool.length > 0
@@ -321,7 +322,7 @@ export function pickRandomBombVariant(
     ? basePool.filter((id) => !exclude.includes(id))
     : basePool;
   const source = filtered.length > 0 ? filtered : basePool;
-  return source[Math.floor(Math.random() * source.length)];
+  return source[Math.floor(rng() * source.length)];
 }
 
 /**
