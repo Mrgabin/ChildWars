@@ -1,5 +1,11 @@
 import * as THREE from 'three';
 import { loadCachedGltf } from './assetCache';
+import {
+  cloneObjectHierarchyIterative,
+  optimizeObjectMaterialsAndTextures,
+  traverseIterative,
+  updateWorldMatricesIterative,
+} from './gltfUtils';
 import type { BombProp } from './bomb';
 import type { RandomProp, RandomPropManager } from './props';
 import type { RemotePlayerHit, RemotePlayerManager } from './remotePlayers';
@@ -117,7 +123,8 @@ export class NerfDartSystem {
     const sourceMeshes: THREE.Mesh[] = [];
     const tipMeshes: THREE.Mesh[] = [];
 
-    raw.traverse((child) => {
+    optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
+    traverseIterative(raw, (child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
         mesh.castShadow = !isSoftwareGl;
@@ -131,17 +138,11 @@ export class NerfDartSystem {
           if (/Material\.002/i.test(m.name)) {
             tipMeshes.push(mesh);
           }
-          const std = m as THREE.MeshStandardMaterial;
-          if (std.map) {
-            std.map.anisotropy = Math.min(4, maxAnisotropy);
-            std.map.needsUpdate = true;
-          }
-          std.needsUpdate = true;
         }
       }
     });
 
-    raw.updateMatrixWorld(true);
+    updateWorldMatricesIterative(raw);
     const box = new THREE.Box3();
     const centroid = new THREE.Vector3();
     let totalVerts = 0;
@@ -259,7 +260,7 @@ export class NerfDartSystem {
       if (oldest) oldest.mesh.removeFromParent();
     }
 
-    const mesh = this.prototype.clone(true);
+    const mesh = cloneObjectHierarchyIterative(this.prototype);
     mesh.position.copy(origin);
     _lookTarget.copy(origin).add(direction);
     mesh.lookAt(_lookTarget);

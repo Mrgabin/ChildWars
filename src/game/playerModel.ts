@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { loadCachedGltf } from './assetCache';
+import { optimizeObjectMaterialsAndTextures, traverseIterative } from './gltfUtils';
 import { createHeldVisualAttachment } from './heldVisuals';
 import { createSheepVisualRig, type SheepPrototype, type SheepVisualRig } from './sheep';
 import type { HeldPose } from './types';
@@ -40,6 +41,24 @@ const KNOWN_SKIN_META: Record<
     label: 'Jax',
     subtitle: 'Personnage Fortnite',
     accentHex: '#f59e0b',
+  },
+  'bonnie_the_rabbit_-_fortnite': {
+    order: 3,
+    label: 'Bonnie',
+    subtitle: 'Skin Fortnite',
+    accentHex: '#a855f7',
+  },
+  mrbeast_fortnite_skin: {
+    order: 4,
+    label: 'MrBeast',
+    subtitle: 'Skin Fortnite',
+    accentHex: '#06b6d4',
+  },
+  fall_guys_trice_skin: {
+    order: 5,
+    label: 'Trice',
+    subtitle: 'Skin Fall Guys',
+    accentHex: '#f43f5e',
   },
 };
 
@@ -202,6 +221,7 @@ export interface PlayerRigInstance {
     aiming: boolean,
     eliminated: boolean,
     ridingSheep?: boolean,
+    hidden?: boolean,
   ) => void;
   getHitVolumes: (
     outHeadCenter: THREE.Vector3,
@@ -231,6 +251,7 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
 // 7: leftShin (calf/foot), 8: rightShin (calf/foot),
 // 9: leftForearm (lowerarm/hand), 10: rightForearm (lowerarm/hand)
 function mapNameToRigBone(name: string): number {
+  if (/^facial_/i.test(name)) return 2;
   if (
     /^(?:head|hat|faceline|hair|mask|nose|forehead|neck|faceattach|fx_visor|fx_eye|earpiece|teeth)/i.test(
       name,
@@ -333,20 +354,7 @@ export async function loadCharacterPrototype(
     const { gltf, fromCache } = await loadCachedGltf(skin.modelUrl);
     const raw = gltf.scene;
     raw.updateMatrixWorld(true);
-
-const traverseIterative = (root: THREE.Object3D, visit: (obj: THREE.Object3D) => void) => {
-      const stack: THREE.Object3D[] = [root];
-      const visited = new Set<THREE.Object3D>();
-      while (stack.length > 0) {
-        const node = stack.pop()!;
-        if (visited.has(node)) continue;
-        visited.add(node);
-        visit(node);
-        for (let i = node.children.length - 1; i >= 0; i--) {
-          stack.push(node.children[i]);
-        }
-      }
-    };
+    optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
 
     // Update any embedded SkinnedMesh skeletons before sampling rest pose
     traverseIterative(raw, (child) => {
@@ -379,12 +387,12 @@ const traverseIterative = (root: THREE.Object3D, visit: (obj: THREE.Object3D) =>
           rightWorldXCount++;
         }
         if (
-          /^(?:waist_36|spine_2_20|head_19|leg_1_l|leg_1_r|leg_2_l|leg_2_r|arm_1_l|arm_1_r|arm_2_l|arm_2_r|pelvis(?:_\d+)?|spine_02(?:_\d+)?|neck_01(?:_\d+)?|thigh_[lr](?:_\d+)?|calf_[lr](?:_\d+)?|upperarm_[lr](?:_\d+)?|lowerarm_[lr](?:_\d+)?)$/i.test(
+          /^(?:waist_36|spine_2_20|head(?:_\d+)?|head_19|leg_1_l|leg_1_r|leg_2_l|leg_2_r|arm_1_l|arm_1_r|arm_2_l|arm_2_r|pelvis(?:_\d+)?|spine_02(?:_\d+)?|thigh_[lr](?:_\d+)?|calf_[lr](?:_\d+)?|upperarm_[lr](?:_\d+)?|lowerarm_[lr](?:_\d+)?)$/i.test(
             child.name,
           )
         ) {
           jointWorldPositions.set(mapped, _tmpPos.clone());
-        } else if (mapped === 2 && !jointWorldPositions.has(2) && /^head(?:_\d+)?$/i.test(child.name)) {
+        } else if (mapped === 2 && !jointWorldPositions.has(2) && /^neck_01(?:_\d+)?$/i.test(child.name)) {
           jointWorldPositions.set(2, _tmpPos.clone());
         }
         if (/nose/i.test(child.name) && !(child as THREE.Mesh).isMesh) {
@@ -633,9 +641,17 @@ const traverseIterative = (root: THREE.Object3D, visit: (obj: THREE.Object3D) =>
       }
     }
 
+    const isFallGuysSkin = skin.id.toLowerCase().includes('fall_guys');
+    const targetStandHeight = isFallGuysSkin ? 1.48 : STAND_HEIGHT;
     const size = solidBox.getSize(new THREE.Vector3());
     const center = solidBox.getCenter(new THREE.Vector3());
-    const normScale = STAND_HEIGHT / Math.max(0.001, size.y);
+    let effectiveHeight = Math.max(0.001, size.y);
+    const headJointRaw = jointWorldPositions.get(2);
+    if (headJointRaw && solidBox.max.y - headJointRaw.y > 0.22 * size.y) {
+      // Preserve body proportion for skins with tall ears/hats (e.g. Bonnie rabbit ears)
+      effectiveHeight = Math.max(0.5, (headJointRaw.y - solidBox.min.y) * 1.13);
+    }
+    const normScale = targetStandHeight / effectiveHeight;
 
     const alignMat = new THREE.Matrix4().makeTranslation(
       -center.x,
@@ -696,6 +712,36 @@ const traverseIterative = (root: THREE.Object3D, visit: (obj: THREE.Object3D) =>
           if (!p.hasExplicitHipsWeights && w[1] > 0.99 && explicitSum < 1.01) {
             const y = pos.getY(i);
             const spineT = smoothstep(0.64, 0.88, y);
+            w[1] = spineT;
+            w[0] = 1 - spineT;
+          }
+        } else if (isFallGuysSkin) {
+          const h = targetStandHeight;
+          const x = pos.getX(i);
+          const y = pos.getY(i);
+          const absX = Math.abs(x);
+          if (absX > 0.23 * h && y < 0.72 * h) {
+            // Evaluate arms BEFORE legs so hanging bean arms/hands never bind to legs
+            const armBlend = smoothstep(0.20 * h, 0.29 * h, absX);
+            const torsoBlend = 1 - armBlend;
+            const spineT = smoothstep(0.26 * h, 0.44 * h, y);
+            if (x < 0) w[5] = armBlend;
+            else w[6] = armBlend;
+            w[1] = torsoBlend * spineT;
+            w[0] = torsoBlend * (1 - spineT);
+          } else if (y < 0.26 * h) {
+            const hipBlend = smoothstep(0.18 * h, 0.28 * h, y);
+            const legWeight = 1 - hipBlend;
+            const sideT = smoothstep(-0.03 * h, 0.03 * h, x);
+            w[3] = legWeight * (1 - sideT);
+            w[4] = legWeight * sideT;
+            w[0] = hipBlend;
+          } else if (y >= 0.66 * h && (absX <= 0.34 * h || y >= 0.74 * h)) {
+            const headBlend = smoothstep(0.62 * h, 0.74 * h, y);
+            w[2] = headBlend;
+            w[1] = 1 - headBlend;
+          } else {
+            const spineT = smoothstep(0.26 * h, 0.44 * h, y);
             w[1] = spineT;
             w[0] = 1 - spineT;
           }
@@ -799,7 +845,7 @@ const traverseIterative = (root: THREE.Object3D, visit: (obj: THREE.Object3D) =>
         ? transformJoint(10)
         : new THREE.Vector3(rArmW.x, rArmW.y - 0.25, rArmW.z);
 
-      // Compute A-pose outward angle of upper arm so we can bring arms cleanly down to athletic sides
+      // Gentle A-pose relaxation so rigged coats/shoulders never twist or collapse inward
       let armRestFixZ = 0;
       if (jointWorldPositions.has(9) || jointWorldPositions.has(10)) {
         const dxL = lForearmW.x - lArmW.x;
@@ -809,12 +855,12 @@ const traverseIterative = (root: THREE.Object3D, visit: (obj: THREE.Object3D) =>
         const dyR = rForearmW.y - rArmW.y;
         const outRadR = Math.atan2(dxR, -dyR);
         const avgOutRad = (Math.max(0, outRadL) + Math.max(0, outRadR)) * 0.5;
-        if (avgOutRad > 0.22) {
-          armRestFixZ = Math.min(0.95, Math.max(0, avgOutRad - 0.16));
+        if (avgOutRad > 0.38) {
+          armRestFixZ = Math.min(0.22, Math.max(0, (avgOutRad - 0.38) * 0.45));
         }
       }
 
-      const headTop = STAND_HEIGHT;
+      const headTop = targetStandHeight;
       const headRadius = THREE.MathUtils.clamp((headTop - headW.y) * 0.44, 0.22, 0.34);
 
       layout = {
@@ -836,6 +882,27 @@ const traverseIterative = (root: THREE.Object3D, visit: (obj: THREE.Object3D) =>
         headHitRadius: headRadius,
         bodyHitRadius: 0.28,
       };
+    } else if (isFallGuysSkin) {
+      const h = targetStandHeight;
+      layout = {
+        hipsPos: [0, 0.26 * h, 0],
+        spinePos: [0, 0.20 * h, 0],
+        headPos: [0, 0.24 * h, 0],
+        leftLegPos: [-0.09 * h, -0.02 * h, 0],
+        rightLegPos: [0.09 * h, -0.02 * h, 0],
+        leftArmPos: [-0.21 * h, 0.14 * h, 0],
+        rightArmPos: [0.21 * h, 0.14 * h, 0],
+        leftShinPos: [0, -0.14 * h, 0],
+        rightShinPos: [0, -0.14 * h, 0],
+        leftForearmPos: [0, -0.16 * h, 0],
+        rightForearmPos: [0, -0.16 * h, 0],
+        armRestFixZ: 0,
+        hasForearms: false,
+        hasShins: false,
+        headHitOffset: 0.16 * h,
+        headHitRadius: 0.20 * h,
+        bodyHitRadius: 0.25 * h,
+      };
     }
 
     const materialResult: THREE.Material | THREE.Material[] = useMultiMat
@@ -846,7 +913,7 @@ const traverseIterative = (root: THREE.Object3D, visit: (obj: THREE.Object3D) =>
       skinId: skin.id,
       geometry: merged,
       material: materialResult,
-      height: STAND_HEIGHT,
+      height: targetStandHeight,
       layout,
       fromCache,
     };
@@ -923,10 +990,8 @@ export function createPlayerRigInstance(
   ];
   const skeleton = new THREE.Skeleton(bones);
 
-  const mat = Array.isArray(proto.material)
-    ? proto.material.map((m) => m.clone())
-    : proto.material.clone();
-  const skinnedMesh = new THREE.SkinnedMesh(proto.geometry, mat);
+  // Share prototype materials across rigs to avoid duplicate GPU shader/material allocations (BUG-01)
+  const skinnedMesh = new THREE.SkinnedMesh(proto.geometry, proto.material);
   skinnedMesh.castShadow = !isSoftwareGl;
   skinnedMesh.receiveShadow = true;
   skinnedMesh.frustumCulled = false;
@@ -977,9 +1042,10 @@ export function createPlayerRigInstance(
     depthTest: true,
     depthWrite: false,
   });
+  const nameBaseY = proto.height + 0.3;
   const nameSprite = new THREE.Sprite(spriteMat);
   nameSprite.scale.set(1.15, 0.30, 1);
-  nameSprite.position.set(0, 2.02, 0);
+  nameSprite.position.set(0, nameBaseY, 0);
   nameSprite.raycast = () => {};
   root.add(nameSprite);
 
@@ -1131,9 +1197,13 @@ export function createPlayerRigInstance(
     aiming: boolean,
     eliminated: boolean,
     ridingSheep = false,
+    hidden = false,
   ) => {
-    if (eliminated) {
+    if (eliminated || hidden) {
       root.visible = false;
+      if (sheepRig) sheepRig.root.visible = false;
+      if (slimeGroup) slimeGroup.visible = false;
+      if (cryoMesh) cryoMesh.visible = false;
       return;
     }
     root.visible = true;
@@ -1191,8 +1261,8 @@ export function createPlayerRigInstance(
     const activePose = ridingSheep ? sheepRiderPose : currentPose;
     applyModelPivotPose(activePose);
 
-    // Hips height & crouch squat (articulated knees squat cleanly without burying shins)
-    const crouchDropFrac = layout.hasShins ? 0.36 : 0.52;
+    // Hips height & crouch squat (articulated knees squat cleanly without burying feet)
+    const crouchDropFrac = layout.hasShins ? 0.36 : 0.32;
     hips.position.y = ridingSheep
       ? baseHipsY * 0.90 + (grounded ? bob : 0.03)
       : baseHipsY - crouchBlend * (baseHipsY * crouchDropFrac) + bob + airBlend * 0.06;
@@ -1215,7 +1285,7 @@ export function createPlayerRigInstance(
     head.rotation.x = THREE.MathUtils.clamp(pitch * 0.68, -0.75, 0.75) - spine.rotation.x * 0.45;
     head.rotation.y = -hipTwist * 0.25;
     nameSprite.position.y =
-      (2.02 - crouchBlend * 0.60) * activePose.scale + activePose.posY;
+      (nameBaseY - crouchBlend * 0.55) * activePose.scale + activePose.posY;
 
     // Legs (seated straddle on sheep, or walk/sprint/crouch stride)
     if (ridingSheep) {
@@ -1340,7 +1410,7 @@ export function createPlayerRigInstance(
     currentPose = { ...pose };
     if (!lastRidingSheep) {
       applyModelPivotPose(currentPose);
-      nameSprite.position.y = (2.02 - crouchBlend * 0.60) * currentPose.scale + currentPose.posY;
+      nameSprite.position.y = (nameBaseY - crouchBlend * 0.55) * currentPose.scale + currentPose.posY;
     }
   };
 
@@ -1349,7 +1419,7 @@ export function createPlayerRigInstance(
     if (lastRidingSheep) {
       applyModelPivotPose(sheepRiderPose);
       nameSprite.position.y =
-        (2.02 - crouchBlend * 0.60) * sheepRiderPose.scale + sheepRiderPose.posY;
+        (nameBaseY - crouchBlend * 0.55) * sheepRiderPose.scale + sheepRiderPose.posY;
     }
   };
 
@@ -1376,11 +1446,6 @@ export function createPlayerRigInstance(
     slimeInnerMat?.dispose();
     cryoMat?.dispose();
     root.removeFromParent();
-    if (Array.isArray(mat)) {
-      for (const m of mat) m.dispose();
-    } else {
-      mat.dispose();
-    }
     tagTexture.dispose();
     spriteMat.dispose();
   };

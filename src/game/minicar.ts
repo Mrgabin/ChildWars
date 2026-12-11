@@ -1,5 +1,11 @@
 import * as THREE from 'three';
 import { loadCachedGltf } from './assetCache';
+import {
+  attachSafeOutline,
+  computeIterativeBox3,
+  optimizeObjectMaterialsAndTextures,
+  traverseIterative,
+} from './gltfUtils';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
 import type { BombProp } from './bomb';
@@ -898,7 +904,8 @@ export class MiniCarProp {
     const raw = gltf.scene;
 
     const sourceMeshes: THREE.Mesh[] = [];
-    raw.traverse((child) => {
+    optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
+    traverseIterative(raw, (child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
         sourceMeshes.push(mesh);
@@ -920,17 +927,12 @@ export class MiniCarProp {
             std.emissive = new THREE.Color(0xffe066);
             std.emissiveIntensity = 1.6;
           }
-          if (std.map) {
-            std.map.anisotropy = Math.min(4, maxAnisotropy);
-            std.map.needsUpdate = true;
-          }
           std.needsUpdate = true;
         }
       }
     });
 
-    raw.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(raw);
+    const box = computeIterativeBox3(raw);
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z, 0.001);
@@ -968,18 +970,7 @@ export class MiniCarProp {
       depthWrite: false,
     });
 
-    for (const mesh of sourceMeshes) {
-      if (!mesh.geometry.attributes.normal) {
-        mesh.geometry.computeVertexNormals();
-      }
-      const outlineMesh = new THREE.Mesh(mesh.geometry, outlineMat);
-      outlineMesh.visible = false;
-      outlineMesh.castShadow = false;
-      outlineMesh.receiveShadow = false;
-      outlineMesh.raycast = () => {};
-      mesh.add(outlineMesh);
-      car.outlineMeshes.push(outlineMesh);
-    }
+    attachSafeOutline(sourceMeshes, outlineMat, car.meshPivot, car.outlineMeshes, car.disposables);
 
     car.disposables.push({
       dispose: () => {

@@ -18,6 +18,7 @@ import {
   Star,
   Swords,
   UserRound,
+  UserX,
   Users,
   Volume2,
   X,
@@ -35,6 +36,7 @@ import {
   getMaxPlayersForMode,
   getMaxPlayersForQueue,
   isTeamModeConfig,
+  resolveRoomTeamFormat,
   ROOM_ITEM_LABELS,
   type AudioVolumes,
   type GameSettings,
@@ -47,6 +49,7 @@ import {
   type QueueMode,
   type RoomConfig,
   type RoomItemId,
+  type TeamFormat,
   type TeamId,
 } from '../game/types';
 
@@ -85,6 +88,7 @@ interface HomeScreenProps {
   onJoinRoom: (roomCode: string) => void;
   onUpdateRoomConfig: (config: Partial<RoomConfig>) => void;
   onTransferHost: (targetPlayerId: string) => void;
+  onKickPlayer: (targetPlayerId: string) => void;
   onSuggestRoomConfig: (config: Partial<RoomConfig>) => void;
   onResolveSuggestion: (suggestionId: string, accept: boolean) => void;
   onSendChatMessage: (text: string) => void;
@@ -137,6 +141,7 @@ const PAIN_OPTIONS = [100, 150, 200, 300, 500] as const;
 const MAP_OPTIONS: { id: MapId; label: string; subtitle: string }[] = [
   { id: 'diningroom', label: 'Salle à manger', subtitle: 'Tables, chaises et cachettes' },
   { id: 'basketball', label: 'Terrain Basketball', subtitle: 'Grand terrain ouvert & paniers' },
+  { id: 'cuisine', label: 'Cuisine', subtitle: 'Plans de travail & électroménager' },
   { id: 'squidgamemap', label: 'Squid Game', subtitle: 'Arène Kamikaze · 20 bombes' },
 ];
 
@@ -177,6 +182,7 @@ export function HomeScreen({
   onJoinRoom,
   onUpdateRoomConfig,
   onTransferHost,
+  onKickPlayer,
   onSuggestRoomConfig,
   onResolveSuggestion,
   onSendChatMessage,
@@ -193,6 +199,7 @@ export function HomeScreen({
   const [chatInput, setChatInput] = useState('');
   const [guestDraft, setGuestDraft] = useState<RoomConfig>(mpState.config);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const suggestDebounceRef = useRef<number | null>(null);
 
   const selectedSkin = getSkinOption(playerSkin);
   const inWaitingLobby = Boolean(mpState.roomCode && mpState.lobbyStatus === 'waiting');
@@ -204,35 +211,81 @@ export function HomeScreen({
   }, [mpState.config]);
 
   useEffect(() => {
+    return () => {
+      if (suggestDebounceRef.current !== null) {
+        clearTimeout(suggestDebounceRef.current);
+        suggestDebounceRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (chatScrollRef.current) {
       chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
     }
   }, [mpState.chatMessages.length]);
 
-  const effectiveConfig = isLobbyHost ? mpState.config : guestDraft;
+  const activeSuggestionFromOther =
+    !isLobbyHost &&
+    mpState.pendingSuggestion &&
+    mpState.pendingSuggestion.proposerId !== mpState.selfId
+      ? mpState.pendingSuggestion.config
+      : null;
+  const effectiveConfig = isLobbyHost
+    ? mpState.config
+    : activeSuggestionFromOther ?? guestDraft;
+  const effectiveTeamFormat: TeamFormat = resolveRoomTeamFormat(effectiveConfig);
   const isCustomMode = effectiveConfig.mode === 'custom';
+  const isOnlySheriffMode = effectiveConfig.mode === 'only_sheriff';
+  const isCustomizableMode =
+    Boolean(effectiveConfig.customRules) || isCustomMode || isOnlySheriffMode;
   const isKamikazeEffective =
     effectiveConfig.mode === 'kamikaze' ||
-    (isCustomMode && Boolean(effectiveConfig.customKamikazeLoadout));
+    ((isCustomMode || Boolean(effectiveConfig.customRules)) &&
+      Boolean(effectiveConfig.customKamikazeLoadout));
   const isTeamMatchMode = isTeamModeConfig(mpState.config);
+  const lobbyTeamFormat = resolveRoomTeamFormat(mpState.config);
+
+  const partyQueueMode: QueueMode | null =
+    mpState.config.mode === 'custom' || Boolean(mpState.config.customRules)
+      ? null
+      : mpState.config.mode === 'kamikaze'
+        ? (`kamikaze_${mpState.config.kamikazeTeamSize ?? 5}v${mpState.config.kamikazeTeamSize ?? 5}` as QueueMode)
+        : (mpState.config.mode as QueueMode);
+  const partyQueueRequired = partyQueueMode
+    ? getMaxPlayersForQueue(partyQueueMode)
+    : mpState.maxPlayers;
   const canQueuePartyPublic =
-    mpState.config.mode !== 'custom' &&
+    Boolean(partyQueueMode) &&
     mpState.players.length >= 1 &&
-    (isTeamModeConfig(mpState.config)
-      ? mpState.players.length <= Math.max(1, Math.floor(mpState.maxPlayers / 2))
-      : mpState.players.length <= mpState.maxPlayers);
+    (mpState.config.mode === 'only_sheriff'
+      ? resolveRoomTeamFormat(mpState.config) === 'ffa' && mpState.players.length === 1
+      : isTeamModeConfig(mpState.config)
+        ? mpState.players.length <= Math.max(1, Math.floor(partyQueueRequired / 2))
+        : mpState.players.length < partyQueueRequired);
 
   const applyRuleEdit = (patch: Partial<RoomConfig>) => {
     if (isLobbyHost) {
       onUpdateRoomConfig(patch);
-    } else {
-      setGuestDraft((prev) => ({
-        ...prev,
-        ...patch,
-        allowedItems: patch.allowedItems ? [...patch.allowedItems] : [...prev.allowedItems],
-        ...(patch.kamikazeBombs ? { kamikazeBombs: [...patch.kamikazeBombs] } : {}),
-      }));
+      return;
     }
+    setGuestDraft((prev) => {
+      const base = activeSuggestionFromOther ?? prev;
+      const next: RoomConfig = {
+        ...base,
+        ...patch,
+        allowedItems: patch.allowedItems ? [...patch.allowedItems] : [...base.allowedItems],
+        ...(patch.kamikazeBombs ? { kamikazeBombs: [...patch.kamikazeBombs] } : {}),
+      };
+      if (suggestDebounceRef.current !== null) {
+        clearTimeout(suggestDebounceRef.current);
+      }
+      suggestDebounceRef.current = window.setTimeout(() => {
+        suggestDebounceRef.current = null;
+        onSuggestRoomConfig(next);
+      }, 90);
+      return next;
+    });
   };
 
   const copyLobbyValue = async (value: string, kind: 'code' | 'link') => {
@@ -336,6 +389,20 @@ export function HomeScreen({
           </p>
         </div>
 
+        {/* Kicked / Banned Notice outside waiting lobby */}
+        {!inWaitingLobby && mpState.bannedNotice && (
+          <div className="rounded-2xl bg-[#4c1324] border-[3px] border-[#fbbf24] px-4 py-3 shadow-[0_6px_0_#070d1b] flex items-center justify-between gap-3 text-xs font-bold text-amber-100">
+            <span>{mpState.bannedNotice}</span>
+            <button
+              type="button"
+              onClick={onClearBannedNotice}
+              className="px-2.5 py-1 rounded-lg bg-black/35 hover:bg-black/55 text-[11px] cursor-pointer shrink-0"
+            >
+              OK
+            </button>
+          </div>
+        )}
+
         {/* Direct Invite Banner if URL has ?room=CODE */}
         {roomCodeInput.trim().length > 0 && !inWaitingLobby && (
           <div className="bg-[#122446] border-[3px] border-[#0a1326] rounded-2xl p-3.5 shadow-[0_7px_0_#070d1b] flex flex-wrap items-center justify-between gap-3">
@@ -379,7 +446,7 @@ export function HomeScreen({
                   ENTRER DANS L’ARÈNE
                 </div>
                 <div className="text-xs sm:text-sm font-bold text-[#4a2100] mt-1">
-                  Classique (2/4/6 joueurs) · 1v1 Couteau · Kamikaze ou Solo · {playerName || 'Joueur'}
+                  Classique (2–6 j.) · 1v1 Couteau · Only Sheriff · Kamikaze (5v5) ou Solo · {playerName || 'Joueur'}
                 </div>
               </div>
             </div>
@@ -528,10 +595,14 @@ export function HomeScreen({
               <div className="rounded-2xl bg-[#162b4d] border-2 border-[#ffd166] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
                 <div className="text-xs space-y-0.5">
                   <div className="font-extrabold text-[#ffd166] uppercase tracking-wider">
-                    Proposition de réglages par {mpState.pendingSuggestion.proposerName}
+                    Synchronisation en direct · Réglages proposés par {mpState.pendingSuggestion.proposerName}
                   </div>
                   <div className="text-slate-200">
-                    Mode : <strong>{MODE_LABELS[mpState.pendingSuggestion.config.mode]}</strong> · Carte :{' '}
+                    Mode : <strong>{MODE_LABELS[mpState.pendingSuggestion.config.mode]}</strong> ·{' '}
+                    <strong>
+                      {isTeamModeConfig(mpState.pendingSuggestion.config) ? 'Équipes' : 'Solo/FFA'}
+                    </strong>{' '}
+                    ({mpState.pendingSuggestion.config.maxPlayers} j.) · Carte :{' '}
                     <strong>
                       {MAP_OPTIONS.find((m) => m.id === mpState.pendingSuggestion!.config.mapId)?.label ??
                         mpState.pendingSuggestion.config.mapId}
@@ -563,7 +634,7 @@ export function HomeScreen({
                   </div>
                 ) : (
                   <span className="text-[11px] font-bold text-amber-200">
-                    En attente de validation par l’hôte...
+                    Visible par tout le groupe · En attente de validation par l’hôte...
                   </span>
                 )}
               </div>
@@ -584,20 +655,32 @@ export function HomeScreen({
 
                   {isTeamMatchMode && (
                     <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => onSwitchTeam('blue')}
-                        className="py-1.5 px-2.5 rounded-xl bg-[#163464] hover:bg-[#1d4685] border-2 border-[#38bdf8] text-xs font-bold text-sky-100 cursor-pointer"
-                      >
-                        Rejoindre Équipe Bleue
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onSwitchTeam('red')}
-                        className="py-1.5 px-2.5 rounded-xl bg-[#52182b] hover:bg-[#70223b] border-2 border-[#fb7185] text-xs font-bold text-rose-100 cursor-pointer"
-                      >
-                        Rejoindre Équipe Rouge
-                      </button>
+                      {(() => {
+                        const blueCount = mpState.players.filter((p) => p.team === 'blue').length;
+                        const redCount = mpState.players.filter((p) => p.team === 'red').length;
+                        const symCap =
+                          lobbyTeamFormat === 'symmetric'
+                            ? Math.max(1, Math.floor(mpState.maxPlayers / 2))
+                            : null;
+                        return (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => onSwitchTeam('blue')}
+                              className="py-1.5 px-2.5 rounded-xl bg-[#163464] hover:bg-[#1d4685] border-2 border-[#38bdf8] text-xs font-bold text-sky-100 cursor-pointer"
+                            >
+                              Équipe Bleue ({symCap ? `${blueCount}/${symCap}` : blueCount})
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onSwitchTeam('red')}
+                              className="py-1.5 px-2.5 rounded-xl bg-[#52182b] hover:bg-[#70223b] border-2 border-[#fb7185] text-xs font-bold text-rose-100 cursor-pointer"
+                            >
+                              Équipe Rouge ({symCap ? `${redCount}/${symCap}` : redCount})
+                            </button>
+                          </>
+                        );
+                      })()}
                     </div>
                   )}
 
@@ -651,19 +734,72 @@ export function HomeScreen({
                                 <span>Hôte</span>
                               </span>
                             ) : (
-                              isLobbyHost && (
-                                <button
-                                  type="button"
-                                  title={`Transférer le rôle d'hôte à ${p.name}`}
-                                  onClick={() => onTransferHost(p.id)}
-                                  className="p-1 rounded-lg bg-[#1d325c] hover:bg-[#ffd166] hover:text-[#0a1326] border border-[#32518c] text-[#ffd166] cursor-pointer transition-colors"
-                                >
-                                  <Star className="w-3 h-3" />
-                                </button>
+                              isLobbyHost &&
+                              !isSelf && (
+                                <>
+                                  <button
+                                    type="button"
+                                    title={`Transférer le rôle d'hôte à ${p.name}`}
+                                    onClick={() => onTransferHost(p.id)}
+                                    className="p-1 rounded-lg bg-[#1d325c] hover:bg-[#ffd166] hover:text-[#0a1326] border border-[#32518c] text-[#ffd166] cursor-pointer transition-colors"
+                                  >
+                                    <Star className="w-3 h-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title={`Expulser ${p.name} du salon`}
+                                    onClick={() => onKickPlayer(p.id)}
+                                    className="p-1 rounded-lg bg-[#4c1324] hover:bg-[#fb7185] hover:text-[#280712] border border-[#fb7185]/60 text-rose-200 cursor-pointer transition-colors"
+                                  >
+                                    <UserX className="w-3 h-3" />
+                                  </button>
+                                </>
                               )
                             )}
                           </div>
                         </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Inline Pseudo & Skin Selector inside Waiting Lobby */}
+                <div className="bg-[#0e1930] border-2 border-[#0a1326] rounded-2xl p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold uppercase tracking-wider text-[#ffd166] flex items-center gap-1.5">
+                      <UserRound className="w-3.5 h-3.5" />
+                      <span>Votre pseudo &amp; skin</span>
+                    </span>
+                    <span className="text-[10px] text-slate-400">Synchronisé en direct</span>
+                  </div>
+                  <input
+                    type="text"
+                    maxLength={16}
+                    value={playerName}
+                    onChange={(e) => onPlayerNameChange(e.target.value)}
+                    placeholder="Pseudo"
+                    className="w-full px-3 py-1.5 rounded-xl bg-[#17284b] border border-[#2a4375] text-xs font-bold text-white focus:outline-none focus:border-[#ffd166]"
+                  />
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 max-h-28 overflow-y-auto pr-1">
+                    {AVAILABLE_SKINS.map((skinOpt) => {
+                      const active = playerSkin === skinOpt.id;
+                      return (
+                        <button
+                          key={skinOpt.id}
+                          type="button"
+                          onClick={() => onPlayerSkinChange(skinOpt.id)}
+                          className={`px-2 py-1.5 rounded-xl border text-left cursor-pointer transition-colors flex items-center gap-1.5 ${
+                            active
+                              ? 'bg-[#1c3d5e] border-[#ffd166] text-white'
+                              : 'bg-[#162544] border-[#263c68] text-slate-300 hover:bg-[#1c2f56]'
+                          }`}
+                        >
+                          <span
+                            className="w-2.5 h-2.5 rounded-sm shrink-0 border border-white/40"
+                            style={{ backgroundColor: skinOpt.accentHex }}
+                          />
+                          <span className="text-[11px] font-bold truncate">{skinOpt.label}</span>
+                        </button>
                       );
                     })}
                   </div>
@@ -729,13 +865,17 @@ export function HomeScreen({
                 </div>
               </div>
 
-              {/* Right Column: Mode Selector (Standard Modes with Public/Private launch OR Dedicated Custom Mode) */}
+              {/* Right Column: Mode Selector (Standard Modes with Public/Private launch OR Custom / Only Sheriff) */}
               <div className="lg:col-span-7 bg-[#0e1930] border-2 border-[#0a1326] rounded-2xl p-4 space-y-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-extrabold uppercase tracking-wider text-[#ffd166]">
                     {isCustomMode
-                      ? 'Mode Custom · Règles sur mesure'
-                      : 'Choix du mode de jeu (Public ou entre amis)'}
+                      ? 'Mode Custom · Règles sur mesure (2 à 12 j.)'
+                      : effectiveConfig.customRules
+                        ? `${MODE_LABELS[effectiveConfig.mode]} · Règles personnalisées`
+                        : isOnlySheriffMode
+                          ? 'Only Sheriff · 100% personnalisable (jusqu’à 6v6)'
+                          : 'Choix du mode de jeu (Public ou entre amis)'}
                   </span>
                   {!isLobbyHost && (
                     <button
@@ -743,7 +883,7 @@ export function HomeScreen({
                       onClick={() => onSuggestRoomConfig(guestDraft)}
                       className="px-3 py-1 rounded-xl bg-[#ffd166] hover:bg-[#ffe08a] text-[#0a1326] text-[11px] font-extrabold border-2 border-[#0a1326] cursor-pointer"
                     >
-                      Proposer ces réglages à l’hôte
+                      Proposer ces réglages (Synchro auto)
                     </button>
                   )}
                 </div>
@@ -769,26 +909,32 @@ export function HomeScreen({
                     ).map((mode) => {
                       const active = effectiveConfig.mode === mode;
                       const maxP =
-                        mode === 'kamikaze'
-                          ? (effectiveConfig.kamikazeTeamSize ?? 5) * 2
-                          : mode === 'custom'
-                            ? effectiveConfig.mode === 'custom'
-                              ? effectiveConfig.maxPlayers
-                              : Math.max(2, Math.min(10, effectiveConfig.maxPlayers))
-                            : getMaxPlayersForMode(mode);
+                        active
+                          ? effectiveConfig.maxPlayers
+                          : mode === 'kamikaze'
+                            ? (effectiveConfig.kamikazeTeamSize ?? 5) * 2
+                            : mode === 'custom' || mode === 'only_sheriff'
+                              ? 12
+                              : getMaxPlayersForMode(mode);
                       return (
                         <button
                           key={mode}
                           type="button"
                           onClick={() => {
                             if (mode === 'custom') {
+                              const nextFormat = effectiveTeamFormat;
                               applyRuleEdit({
                                 mode: 'custom',
-                                customTeamMode: isTeamModeConfig(effectiveConfig),
+                                customRules: true,
+                                teamFormat: nextFormat,
+                                customTeamMode: nextFormat !== 'ffa',
                                 customKamikazeLoadout:
                                   effectiveConfig.mode === 'kamikaze' ||
                                   Boolean(effectiveConfig.customKamikazeLoadout),
-                                maxPlayers: Math.max(2, Math.min(10, effectiveConfig.maxPlayers)),
+                                maxPlayers:
+                                  nextFormat === 'symmetric'
+                                    ? Math.max(2, Math.min(12, Math.floor(effectiveConfig.maxPlayers / 2) * 2 || 2))
+                                    : Math.max(2, Math.min(12, effectiveConfig.maxPlayers)),
                                 kamikazeBombs: normalizeBombPool(effectiveConfig.kamikazeBombs),
                               });
                               return;
@@ -813,14 +959,16 @@ export function HomeScreen({
                         >
                           <MarqueeText text={MODE_LABELS[mode]} />
                           <div className="text-[10px] opacity-80">
-                            {mode === 'custom' ? `2–${maxP} j.` : `Max ${maxP}`}
+                            {mode === 'custom' || mode === 'only_sheriff'
+                              ? `2–${maxP} j.`
+                              : `Max ${maxP}`}
                           </div>
                         </button>
                       );
                     })}
                   </div>
 
-                  {effectiveConfig.mode === 'kamikaze' && (
+                  {effectiveConfig.mode === 'kamikaze' && !effectiveConfig.customRules && (
                     <div className="pt-1.5 space-y-1">
                       <div className="text-[11px] font-bold text-rose-200">
                         Format d’équipe Kamikaze (1v1 à 5v5)
@@ -853,7 +1001,7 @@ export function HomeScreen({
                   )}
                 </div>
 
-                {!isCustomMode ? (
+                {!isCustomizableMode ? (
                   <div className="rounded-2xl bg-[#132241] border-2 border-[#233b6b] p-4 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
@@ -861,23 +1009,29 @@ export function HomeScreen({
                           Règles officielles · {MODE_LABELS[effectiveConfig.mode]}
                         </div>
                         <p className="text-[11px] text-slate-300 mt-0.5">
-                          Lancez en Public avec votre groupe (même équipe garantie) ou directement entre amis en Privé.
+                          Lancez en Public avec votre groupe (même équipe garantie) ou personnalisez librement ce mode.
                         </p>
                       </div>
                       <button
                         type="button"
                         onClick={() =>
                           applyRuleEdit({
-                            mode: 'custom',
-                            customTeamMode: isTeamModeConfig(effectiveConfig),
-                            customKamikazeLoadout: effectiveConfig.mode === 'kamikaze',
-                            maxPlayers: Math.max(2, Math.min(10, effectiveConfig.maxPlayers)),
+                            customRules: true,
+                            teamFormat: effectiveTeamFormat,
+                            customTeamMode: effectiveTeamFormat !== 'ffa',
+                            customKamikazeLoadout:
+                              effectiveConfig.mode === 'kamikaze' ||
+                              Boolean(effectiveConfig.customKamikazeLoadout),
+                            maxPlayers:
+                              effectiveTeamFormat === 'symmetric'
+                                ? Math.max(2, Math.min(12, Math.floor(effectiveConfig.maxPlayers / 2) * 2 || 2))
+                                : Math.max(2, Math.min(12, effectiveConfig.maxPlayers)),
                             kamikazeBombs: normalizeBombPool(effectiveConfig.kamikazeBombs),
                           })
                         }
                         className="px-3 py-1.5 rounded-xl bg-[#a78bfa] hover:bg-[#c4b5fd] text-[#15082e] font-bold text-xs border-2 border-[#0a1326] cursor-pointer"
                       >
-                        Personnaliser → Mode Custom
+                        Personnaliser les règles
                       </button>
                     </div>
 
@@ -892,11 +1046,13 @@ export function HomeScreen({
                       <div className="rounded-xl bg-[#0e1930] border border-[#243d6e] p-2.5">
                         <div className="text-[10px] text-slate-400 uppercase font-bold">Format</div>
                         <div className="font-bold text-sky-300 mt-0.5">
-                          {isTeamModeConfig(effectiveConfig)
-                            ? 'Équipes Bleu / Rouge'
-                            : effectiveConfig.mode === 'ffa'
-                              ? 'Chacun pour soi'
-                              : 'Duel 1v1'}
+                          {effectiveTeamFormat === 'symmetric'
+                            ? `Équipes symétriques (${Math.floor(effectiveConfig.maxPlayers / 2)}v${Math.floor(effectiveConfig.maxPlayers / 2)})`
+                            : effectiveTeamFormat === 'asymmetric'
+                              ? 'Équipes asymétriques'
+                              : effectiveConfig.mode === 'ffa'
+                                ? 'Chacun pour soi'
+                                : 'Duel 1v1'}
                         </div>
                       </div>
                       <div className="rounded-xl bg-[#0e1930] border border-[#243d6e] p-2.5">
@@ -910,35 +1066,67 @@ export function HomeScreen({
                         <div className="font-bold text-rose-200 mt-0.5 truncate">
                           {effectiveConfig.mode === 'kamikaze'
                             ? 'Nerf + 20 Bombes'
-                            : effectiveConfig.mode === 'only_sheriff'
-                              ? 'Nerf uniquement'
-                              : effectiveConfig.mode === '1v1_knife'
-                                ? 'Couteau uniquement'
-                                : 'Arsenal classique'}
+                            : effectiveConfig.mode === '1v1_knife'
+                              ? 'Couteau uniquement'
+                              : 'Arsenal classique'}
                         </div>
                       </div>
                     </div>
 
-                    {mpState.config.mode !== 'custom' && !canQueuePartyPublic && (
+                    {mpState.config.mode !== 'custom' && !mpState.config.customRules && !canQueuePartyPublic && (
                       <div className="rounded-xl bg-[#3d1f14] border border-amber-500/60 px-3 py-2 text-[11px] font-semibold text-amber-200">
                         {isTeamModeConfig(mpState.config)
-                          ? `Le matchmaking public ${MODE_LABELS[mpState.config.mode]} accepte jusqu’à ${Math.max(1, Math.floor(mpState.maxPlayers / 2))} joueurs dans le même groupe pour garder l’équilibre des équipes. Lancez entre amis en Privé, passez en Mode Custom, ou choisissez un format plus grand.`
-                          : `Le salon dépasse la limite du matchmaking public (${mpState.maxPlayers} joueurs).`}
+                          ? `Le matchmaking public ${MODE_LABELS[mpState.config.mode]} accepte jusqu’à ${Math.max(1, Math.floor(partyQueueRequired / 2))} joueurs dans le même groupe pour garder l’équilibre des équipes. Lancez entre amis en Privé, personnalisez les règles, ou choisissez un format plus grand.`
+                          : `Lancez entre amis en Privé avec votre groupe (${mpState.players.length} joueurs), ou choisissez un format plus grand pour le Public.`}
                       </div>
                     )}
                   </div>
                 ) : (
                   <div className="space-y-3.5">
-                    {/* Custom Mode Format (FFA vs Teams) + Max Players */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div className="space-y-1.5">
-                        <div className="text-xs font-bold text-slate-200">Format du match</div>
-                        <div className="grid grid-cols-2 gap-1.5">
+                    {effectiveConfig.mode !== 'custom' && (
+                      <div className="px-3 py-2 rounded-xl bg-[#132241] border border-[#2b4578] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className="font-semibold text-sky-200">
+                          Mode conservé : <strong>{MODE_LABELS[effectiveConfig.mode]}</strong>
+                          {effectiveConfig.customRules ? ' · Règles personnalisées (Privé)' : ''}
+                        </span>
+                        {effectiveConfig.customRules && (
                           <button
                             type="button"
-                            onClick={() => applyRuleEdit({ customTeamMode: false })}
-                            className={`py-2 rounded-xl border-2 text-xs font-bold cursor-pointer ${
-                              !effectiveConfig.customTeamMode
+                            onClick={() =>
+                              applyRuleEdit(
+                                createDefaultRoomConfig(
+                                  effectiveConfig.mode,
+                                  effectiveConfig.kamikazeTeamSize,
+                                ),
+                              )
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-[#1d325c] hover:bg-[#274174] border border-[#3a5a99] text-slate-100 font-bold cursor-pointer"
+                          >
+                            Revenir aux règles officielles
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {isOnlySheriffMode && (
+                      <div className="px-3 py-2 rounded-xl bg-[#3d2508] border border-[#f59e0b] text-[11px] font-semibold text-amber-100">
+                        Only Sheriff débloqué : Nerf garanti en main [1] · Choisissez librement la carte, le format (Chacun pour soi, Équipes symétriques jusqu’à 6v6 ou Équipes asymétriques), et les objets additionnels.
+                      </div>
+                    )}
+                    {/* Custom / Personalized Format (FFA vs Symmetric vs Asymmetric) + Max Players (2..12) */}
+                    <div className="grid grid-cols-1 gap-3">
+                      <div className="space-y-1.5">
+                        <div className="text-xs font-bold text-slate-200">Format du match</div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              applyRuleEdit({
+                                teamFormat: 'ffa',
+                                customTeamMode: false,
+                              })
+                            }
+                            className={`py-2 px-2.5 rounded-xl border-2 text-xs font-bold cursor-pointer ${
+                              effectiveTeamFormat === 'ffa'
                                 ? 'bg-[#38bdf8] text-[#07162b] border-[#0a1326]'
                                 : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
                             }`}
@@ -947,50 +1135,104 @@ export function HomeScreen({
                           </button>
                           <button
                             type="button"
-                            onClick={() => applyRuleEdit({ customTeamMode: true })}
-                            className={`py-2 rounded-xl border-2 text-xs font-bold cursor-pointer ${
-                              effectiveConfig.customTeamMode
+                            onClick={() => {
+                              const evenCap = Math.max(
+                                2,
+                                Math.min(12, Math.floor(effectiveConfig.maxPlayers / 2) * 2 || 2),
+                              );
+                              applyRuleEdit({
+                                teamFormat: 'symmetric',
+                                customTeamMode: true,
+                                maxPlayers: evenCap,
+                              });
+                            }}
+                            className={`py-2 px-2.5 rounded-xl border-2 text-xs font-bold cursor-pointer ${
+                              effectiveTeamFormat === 'symmetric'
                                 ? 'bg-[#38bdf8] text-[#07162b] border-[#0a1326]'
                                 : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
                             }`}
                           >
-                            Équipes Bleu / Rouge
+                            Équipes symétriques
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              applyRuleEdit({
+                                teamFormat: 'asymmetric',
+                                customTeamMode: true,
+                              })
+                            }
+                            className={`py-2 px-2.5 rounded-xl border-2 text-xs font-bold cursor-pointer ${
+                              effectiveTeamFormat === 'asymmetric'
+                                ? 'bg-[#38bdf8] text-[#07162b] border-[#0a1326]'
+                                : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
+                            }`}
+                          >
+                            Équipes asymétriques
                           </button>
                         </div>
                       </div>
 
                       <div className="space-y-1.5">
-                        <div className="text-xs font-bold text-slate-200">Joueurs max</div>
-                        <div className="grid grid-cols-5 gap-1">
-                          {([2, 4, 6, 8, 10] as const).map((cap) => {
-                            const active = effectiveConfig.maxPlayers === cap;
-                            return (
-                              <button
-                                key={cap}
-                                type="button"
-                                onClick={() => applyRuleEdit({ maxPlayers: cap })}
-                                className={`py-2 rounded-xl border-2 font-mono text-xs font-bold cursor-pointer ${
-                                  active
-                                    ? 'bg-[#a78bfa] text-[#15082e] border-[#0a1326]'
-                                    : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
-                                }`}
-                              >
-                                {cap}
-                              </button>
-                            );
-                          })}
+                        <div className="text-xs font-bold text-slate-200">
+                          {effectiveTeamFormat === 'symmetric'
+                            ? `Joueurs max (${Math.floor(effectiveConfig.maxPlayers / 2)}v${Math.floor(effectiveConfig.maxPlayers / 2)} · équipes égales)`
+                            : 'Joueurs max (2 à 12 · pairs & impairs)'}
                         </div>
+                        {effectiveTeamFormat === 'symmetric' ? (
+                          <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+                            {([2, 4, 6, 8, 10, 12] as const).map((cap) => {
+                              const active = effectiveConfig.maxPlayers === cap;
+                              const perSide = cap / 2;
+                              return (
+                                <button
+                                  key={cap}
+                                  type="button"
+                                  onClick={() => applyRuleEdit({ maxPlayers: cap })}
+                                  className={`py-1.5 px-2 rounded-xl border-2 font-mono text-xs font-bold cursor-pointer ${
+                                    active
+                                      ? 'bg-[#a78bfa] text-[#15082e] border-[#0a1326]'
+                                      : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
+                                  }`}
+                                >
+                                  <div>{perSide}v{perSide}</div>
+                                  <div className="text-[10px] opacity-80">{cap} j.</div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-6 sm:grid-cols-11 gap-1">
+                            {([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] as const).map((cap) => {
+                              const active = effectiveConfig.maxPlayers === cap;
+                              return (
+                                <button
+                                  key={cap}
+                                  type="button"
+                                  onClick={() => applyRuleEdit({ maxPlayers: cap })}
+                                  className={`py-2 rounded-xl border-2 font-mono text-xs font-bold cursor-pointer ${
+                                    active
+                                      ? 'bg-[#a78bfa] text-[#15082e] border-[#0a1326]'
+                                      : 'bg-[#17284b] text-slate-200 border-[#284070] hover:bg-[#1e3562]'
+                                  }`}
+                                >
+                                  {cap}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     </div>
 
                     {/* Map + Max Pain */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 gap-3">
                       <div className="space-y-1.5">
                         <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
                           <MapPin className="w-3.5 h-3.5 text-[#34d399]" />
                           <span>Carte (toutes débloquées)</span>
                         </div>
-                        <div className="grid grid-cols-3 gap-1.5">
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                           {MAP_OPTIONS.map((m) => {
                             const active = effectiveConfig.mapId === m.id;
                             return (
@@ -1073,22 +1315,24 @@ export function HomeScreen({
                           <span>Objets, Monture &amp; Arsenal</span>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              applyRuleEdit({
-                                customKamikazeLoadout: !effectiveConfig.customKamikazeLoadout,
-                                kamikazeBombs: normalizeBombPool(effectiveConfig.kamikazeBombs),
-                              })
-                            }
-                            className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer ${
-                              effectiveConfig.customKamikazeLoadout
-                                ? 'bg-[#fb7185] text-[#280712] border-[#0a1326]'
-                                : 'bg-[#17284b] text-slate-200 border-[#2b4578] hover:bg-[#1e3562]'
-                            }`}
-                          >
-                            Arsenal Kamikaze (Nerf + Bombes)
-                          </button>
+                          {(isCustomMode || Boolean(effectiveConfig.customRules)) && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                applyRuleEdit({
+                                  customKamikazeLoadout: !effectiveConfig.customKamikazeLoadout,
+                                  kamikazeBombs: normalizeBombPool(effectiveConfig.kamikazeBombs),
+                                })
+                              }
+                              className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                                effectiveConfig.customKamikazeLoadout
+                                  ? 'bg-[#fb7185] text-[#280712] border-[#0a1326]'
+                                  : 'bg-[#17284b] text-slate-200 border-[#2b4578] hover:bg-[#1e3562]'
+                              }`}
+                            >
+                              Arsenal Kamikaze (Nerf + Bombes)
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() =>
@@ -1218,12 +1462,16 @@ export function HomeScreen({
                       ) : (
                         <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                           {ALL_ROOM_ITEMS.map((itemId: RoomItemId) => {
-                            const enabled = effectiveConfig.allowedItems.includes(itemId);
+                            const lockedRequired = isOnlySheriffMode && itemId === 'nerfgun';
+                            const enabled =
+                              lockedRequired || effectiveConfig.allowedItems.includes(itemId);
                             return (
                               <button
                                 key={itemId}
                                 type="button"
+                                disabled={lockedRequired}
                                 onClick={() => {
+                                  if (lockedRequired) return;
                                   const next = enabled
                                     ? effectiveConfig.allowedItems.filter((x) => x !== itemId)
                                     : [...effectiveConfig.allowedItems, itemId];
@@ -1232,15 +1480,17 @@ export function HomeScreen({
                                     allowedItems: next,
                                   });
                                 }}
-                                className={`px-2.5 py-1.5 rounded-xl border-2 text-left text-[11px] font-bold transition-colors flex items-center justify-between gap-1.5 cursor-pointer ${
-                                  enabled
-                                    ? 'bg-[#123d3a] border-[#34d399] text-emerald-100'
-                                    : 'bg-[#161f38] border-[#263759] text-slate-400 line-through'
+                                className={`px-2.5 py-1.5 rounded-xl border-2 text-left text-[11px] font-bold transition-colors flex items-center justify-between gap-1.5 ${
+                                  lockedRequired
+                                    ? 'bg-[#3d2508] border-[#f59e0b] text-amber-100 cursor-not-allowed'
+                                    : enabled
+                                      ? 'bg-[#123d3a] border-[#34d399] text-emerald-100 cursor-pointer'
+                                      : 'bg-[#161f38] border-[#263759] text-slate-400 line-through cursor-pointer'
                                 }`}
                               >
                                 <MarqueeText text={ROOM_ITEM_LABELS[itemId]} className="flex-1" />
                                 <span className="text-[10px] shrink-0">
-                                  {enabled ? 'ON' : 'BAN'}
+                                  {lockedRequired ? 'REQUIS' : enabled ? 'ON' : 'BAN'}
                                 </span>
                               </button>
                             );
@@ -1299,7 +1549,7 @@ export function HomeScreen({
                   >
                     Annuler la recherche publique
                   </button>
-                ) : mpState.config.mode === 'custom' ? (
+                ) : mpState.config.mode === 'custom' || mpState.config.customRules ? (
                   <button
                     type="button"
                     onClick={onStartLobbyMatch}
@@ -1307,9 +1557,13 @@ export function HomeScreen({
                   >
                     <Play className="w-5 h-5 fill-white" />
                     <span>
-                      {mpState.players.length <= 1
-                        ? 'LANCER LA PARTIE CUSTOM (SOLO)'
-                        : `LANCER LA PARTIE CUSTOM (${mpState.players.length}/${mpState.maxPlayers})`}
+                      {mpState.config.mode === 'custom'
+                        ? mpState.players.length <= 1
+                          ? 'LANCER LA PARTIE CUSTOM (SOLO)'
+                          : `LANCER LA PARTIE CUSTOM (${mpState.players.length}/${mpState.maxPlayers})`
+                        : mpState.players.length <= 1
+                          ? `LANCER ${MODE_LABELS[mpState.config.mode].toUpperCase()} (SOLO)`
+                          : `LANCER ${MODE_LABELS[mpState.config.mode].toUpperCase()} (${mpState.players.length}/${mpState.maxPlayers})`}
                     </span>
                   </button>
                 ) : (
@@ -1461,7 +1715,7 @@ export function HomeScreen({
                       Mode Classique
                     </div>
                     <div className="text-xs font-bold opacity-85 mt-0.5">
-                      Toutes armes &amp; objets · Duel, Équipes ou Chacun pour soi
+                      Salle à manger, Basketball &amp; Cuisine · Duel, Équipes ou Chacun pour soi
                     </div>
                   </div>
                   <ArrowRight
@@ -1517,7 +1771,7 @@ export function HomeScreen({
                     Mode 1v1 Couteau
                   </div>
                   <div className="text-xs font-bold opacity-90 mt-0.5">
-                    2 joueurs · Terrain Basketball · Couteau uniquement
+                    2 joueurs · Salle à manger ou Basketball · Couteau uniquement
                   </div>
                 </div>
                 <ArrowRight className="w-5 h-5 shrink-0" />
@@ -1537,7 +1791,7 @@ export function HomeScreen({
                     Mode Only Sheriff
                   </div>
                   <div className="text-xs font-bold opacity-90 mt-0.5">
-                    2 joueurs · Pistolet Nerf uniquement
+                    2 joueurs · Carte aléatoire (4 maps) · Pistolet Nerf uniquement
                   </div>
                 </div>
                 <ArrowRight className="w-5 h-5 shrink-0" />
@@ -1657,6 +1911,19 @@ export function HomeScreen({
             {mpState.error && (
               <div className="rounded-xl bg-[#4c1324] border-2 border-[#fb7185] px-3.5 py-2.5 text-xs font-semibold text-rose-100">
                 {mpState.error}
+              </div>
+            )}
+
+            {mpState.bannedNotice && (
+              <div className="rounded-xl bg-[#4c1324] border-2 border-[#fbbf24] px-3.5 py-2.5 text-xs font-semibold text-amber-100 flex items-center justify-between gap-2">
+                <span>{mpState.bannedNotice}</span>
+                <button
+                  type="button"
+                  onClick={onClearBannedNotice}
+                  className="px-2 py-0.5 rounded bg-black/30 text-[11px] cursor-pointer"
+                >
+                  OK
+                </button>
               </div>
             )}
 

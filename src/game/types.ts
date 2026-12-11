@@ -132,7 +132,46 @@ export type QueueMode =
 
 export type TeamId = 'blue' | 'red';
 
-export type MapId = 'diningroom' | 'basketball' | 'squidgamemap';
+export type MapId = 'diningroom' | 'basketball' | 'cuisine' | 'squidgamemap';
+
+export const ALL_MAP_IDS: MapId[] = [
+  'diningroom',
+  'basketball',
+  'cuisine',
+  'squidgamemap',
+];
+
+export const MAP_LABELS: Record<MapId, string> = {
+  diningroom: 'Salle à manger',
+  basketball: 'Terrain de Basket',
+  cuisine: 'Cuisine',
+  squidgamemap: 'Squid Game',
+};
+
+export const PUBLIC_MATCHMAKING_MAP_POOLS: Record<QueueMode, MapId[]> = {
+  '1v1': ['diningroom', 'basketball', 'cuisine'],
+  '2v2': ['diningroom', 'basketball', 'cuisine'],
+  '3v3': ['diningroom', 'basketball', 'cuisine'],
+  ffa: ['diningroom', 'basketball', 'cuisine'],
+  '1v1_knife': ['diningroom', 'basketball'],
+  only_sheriff: ['diningroom', 'basketball', 'cuisine', 'squidgamemap'],
+  kamikaze_1v1: ['squidgamemap'],
+  kamikaze_2v2: ['squidgamemap'],
+  kamikaze_3v3: ['squidgamemap'],
+  kamikaze_4v4: ['squidgamemap'],
+  kamikaze_5v5: ['squidgamemap'],
+};
+
+export function pickPublicMatchmakingMap(
+  queueMode: QueueMode,
+  previousMapId?: MapId | null,
+): MapId {
+  const pool = PUBLIC_MATCHMAKING_MAP_POOLS[queueMode] ?? ['diningroom'];
+  if (pool.length <= 1) return pool[0] ?? 'diningroom';
+  const filtered = previousMapId ? pool.filter((m) => m !== previousMapId) : pool;
+  const candidates = filtered.length > 0 ? filtered : pool;
+  return candidates[Math.floor(Math.random() * candidates.length)] ?? pool[0];
+}
 
 export type RoomItemId =
   | 'watergun'
@@ -179,10 +218,14 @@ export const ROOM_ITEM_LABELS: Record<RoomItemId, string> = {
   randomProps: 'Objets du décor',
 };
 
+export type TeamFormat = 'ffa' | 'symmetric' | 'asymmetric';
+
 export interface RoomConfig {
   mode: MatchMode;
   kamikazeTeamSize?: KamikazeTeamSize;
+  teamFormat?: TeamFormat;
   customTeamMode?: boolean;
+  customRules?: boolean;
   customKamikazeLoadout?: boolean;
   maxPlayers: number;
   roundDurationSec: number;
@@ -194,27 +237,54 @@ export interface RoomConfig {
   kamikazeBombs?: BombVariantId[];
 }
 
+export function resolveRoomTeamFormat(
+  config: Pick<RoomConfig, 'mode' | 'teamFormat' | 'customTeamMode'>,
+): TeamFormat {
+  if (
+    config.teamFormat === 'ffa' ||
+    config.teamFormat === 'symmetric' ||
+    config.teamFormat === 'asymmetric'
+  ) {
+    return config.teamFormat;
+  }
+  if (config.mode === '2v2' || config.mode === '3v3' || config.mode === 'kamikaze') {
+    return 'symmetric';
+  }
+  if (config.customTeamMode) {
+    return 'asymmetric';
+  }
+  return 'ffa';
+}
+
 export function isTeamModeConfig(
-  config: Pick<RoomConfig, 'mode' | 'customTeamMode'>,
+  config: Pick<RoomConfig, 'mode' | 'teamFormat' | 'customTeamMode'>,
 ): boolean {
-  return (
-    config.mode === '2v2' ||
-    config.mode === '3v3' ||
-    config.mode === 'kamikaze' ||
-    (config.mode === 'custom' && Boolean(config.customTeamMode))
-  );
+  return resolveRoomTeamFormat(config) !== 'ffa';
 }
 
 export function getMaxPlayersForMode(
   mode: MatchMode,
   kamikazeTeamSize: KamikazeTeamSize = 5,
   customMaxPlayers = 10,
+  customRules = false,
+  teamFormat?: TeamFormat,
 ): number {
+  const clampCustomizable = (raw: number): number => {
+    const clamped = Math.max(2, Math.min(12, Math.round(raw || 2)));
+    if (teamFormat === 'symmetric') {
+      return Math.max(2, Math.min(12, Math.floor(clamped / 2) * 2));
+    }
+    return clamped;
+  };
+  if (customRules) {
+    return clampCustomizable(customMaxPlayers);
+  }
   switch (mode) {
     case '1v1':
     case '1v1_knife':
-    case 'only_sheriff':
       return 2;
+    case 'only_sheriff':
+      return clampCustomizable(customMaxPlayers);
     case '2v2':
       return 4;
     case '3v3':
@@ -224,11 +294,12 @@ export function getMaxPlayersForMode(
     case 'kamikaze':
       return Math.max(2, Math.min(10, kamikazeTeamSize * 2));
     case 'custom':
-      return Math.max(2, Math.min(10, Math.round(customMaxPlayers)));
+      return clampCustomizable(customMaxPlayers);
   }
 }
 
 export function getMaxPlayersForQueue(queueMode: QueueMode): number {
+  if (queueMode === 'only_sheriff') return 2;
   if (queueMode.startsWith('kamikaze_')) {
     const n = Number(queueMode.split('_')[1]?.[0] ?? 5);
     return Math.max(2, Math.min(10, n * 2));
@@ -254,6 +325,9 @@ export function createDefaultRoomConfig(
   if (mode === '1v1_knife') {
     return {
       mode,
+      teamFormat: 'ffa',
+      customTeamMode: false,
+      customRules: false,
       maxPlayers: 2,
       roundDurationSec: 300,
       maxPain: 200,
@@ -266,7 +340,10 @@ export function createDefaultRoomConfig(
   if (mode === 'only_sheriff') {
     return {
       mode,
-      maxPlayers: 2,
+      teamFormat: 'ffa',
+      customTeamMode: false,
+      customRules: false,
+      maxPlayers: 10,
       roundDurationSec: 300,
       maxPain: 200,
       mapId: 'diningroom',
@@ -280,6 +357,9 @@ export function createDefaultRoomConfig(
     return {
       mode,
       kamikazeTeamSize: clampedSize,
+      teamFormat: 'symmetric',
+      customTeamMode: true,
+      customRules: false,
       maxPlayers: clampedSize * 2,
       roundDurationSec: 300,
       maxPain: 200,
@@ -293,7 +373,9 @@ export function createDefaultRoomConfig(
   if (mode === 'custom') {
     return {
       mode: 'custom',
+      teamFormat: 'ffa',
       customTeamMode: false,
+      customRules: true,
       customKamikazeLoadout: false,
       maxPlayers: 10,
       roundDurationSec: 300,
@@ -308,6 +390,9 @@ export function createDefaultRoomConfig(
   if (mode === '1v1') {
     return {
       mode,
+      teamFormat: 'ffa',
+      customTeamMode: false,
+      customRules: false,
       maxPlayers: 2,
       roundDurationSec: 300,
       maxPain: 200,
@@ -317,8 +402,12 @@ export function createDefaultRoomConfig(
       activeItems: [...DEFAULT_CLASSIC_ROOM_ITEMS],
     };
   }
+  const defaultTeamMode = mode === '2v2' || mode === '3v3';
   return {
     mode,
+    teamFormat: defaultTeamMode ? 'symmetric' : 'ffa',
+    customTeamMode: defaultTeamMode,
+    customRules: false,
     maxPlayers: getMaxPlayersForMode(mode),
     roundDurationSec: 300,
     maxPain: 200,
@@ -371,7 +460,7 @@ export interface MatchmakingState {
   error: string | null;
 }
 
-export type RoundPhase = 'loading' | 'playing' | 'replay' | 'scoreboard' | 'match_end';
+export type RoundPhase = 'loading' | 'countdown' | 'playing' | 'replay' | 'scoreboard' | 'match_end';
 
 export interface RoundEndSummary {
   roundNumber: number;
@@ -393,6 +482,7 @@ export interface RoundEndSummary {
 export interface MultiplayerMatchState {
   roundNumber: number;
   roundPhase: RoundPhase;
+  countdownSec: number;
   targetScore: number;
   roundDurationSec: number;
   remainingSec: number;
@@ -547,6 +637,7 @@ export interface HudState {
   playerMaxPain: number;
   damageFlash: number;
   eliminated: boolean;
+  spectating?: boolean;
   x: number;
   y: number;
   z: number;

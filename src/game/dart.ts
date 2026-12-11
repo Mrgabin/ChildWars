@@ -1,5 +1,11 @@
 import * as THREE from 'three';
 import { fetchCachedAssetBytes, loadCachedGltf } from './assetCache';
+import {
+  attachSafeOutline,
+  optimizeObjectMaterialsAndTextures,
+  traverseIterative,
+  updateWorldMatricesIterative,
+} from './gltfUtils';
 import type { BombProp } from './bomb';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
@@ -109,7 +115,8 @@ export class DartProp {
     const sourceMeshes: THREE.Mesh[] = [];
     const flightMeshes: THREE.Mesh[] = [];
 
-    raw.traverse((child) => {
+    optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
+    traverseIterative(raw, (child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
         sourceMeshes.push(mesh);
@@ -119,22 +126,11 @@ export class DartProp {
         if (/cube/i.test(mesh.name)) {
           flightMeshes.push(mesh);
         }
-
-        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-        for (const m of mats) {
-          if (!m) continue;
-          const std = m as THREE.MeshStandardMaterial;
-          if (std.map) {
-            std.map.anisotropy = Math.min(4, maxAnisotropy);
-            std.map.needsUpdate = true;
-          }
-          std.needsUpdate = true;
-        }
       }
     });
 
     // Align principal axis so the sharp needle tip points strictly toward +Z
-    raw.updateMatrixWorld(true);
+    updateWorldMatricesIterative(raw);
     const box = new THREE.Box3();
     const centroid = new THREE.Vector3();
     let totalVerts = 0;
@@ -246,18 +242,7 @@ export class DartProp {
       depthWrite: false,
     });
 
-    for (const mesh of sourceMeshes) {
-      if (!mesh.geometry.attributes.normal) {
-        mesh.geometry.computeVertexNormals();
-      }
-      const outlineMesh = new THREE.Mesh(mesh.geometry, outlineMat);
-      outlineMesh.visible = false;
-      outlineMesh.castShadow = false;
-      outlineMesh.receiveShadow = false;
-      outlineMesh.raycast = () => {};
-      mesh.add(outlineMesh);
-      dart.outlineMeshes.push(outlineMesh);
-    }
+    attachSafeOutline(sourceMeshes, outlineMat, dart.meshPivot, dart.outlineMeshes, dart.disposables, 22000);
 
     const activePools = pools ?? scanRoomSpawnPools(map);
     dart.randomizeSpawn(activePools, map, avoidSpots, tableBudget);

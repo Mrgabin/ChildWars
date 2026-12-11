@@ -187,6 +187,7 @@ export class GameEngine {
   private pointerLocked = false;
   private pendingPointerLock = false;
   private suppressNextUnlockPause = false;
+  private chatOpen = false;
   private calibratingGun = false;
   private calibratingCharacter = false;
   private calibratingSheep = false;
@@ -237,6 +238,8 @@ export class GameEngine {
   private damageFlash = 0;
   private cameraShake = 0;
   private eliminatedTimer = 0;
+  private localEliminated = false;
+  private spectatorPos = new THREE.Vector3(0, 2.2, 0);
 
   private lastFrameTime = performance.now();
   private frameId = 0;
@@ -426,6 +429,7 @@ export class GameEngine {
           activeItems: [...config.activeItems],
           ...(config.kamikazeBombs ? { kamikazeBombs: [...config.kamikazeBombs] } : {}),
         };
+        this.sound.setMapId(this.roomConfig.mapId);
         this.mpState = { ...this.multiplayer.state, config: this.roomConfig, players };
         this.emitState(true);
       },
@@ -436,6 +440,7 @@ export class GameEngine {
           activeItems: [...config.activeItems],
           ...(config.kamikazeBombs ? { kamikazeBombs: [...config.kamikazeBombs] } : {}),
         };
+        this.sound.setMapId(this.roomConfig.mapId);
         this.mpState = { ...this.multiplayer.state, config: this.roomConfig, players, match };
         this.activeReplay = null;
         this.replayInfo = null;
@@ -456,6 +461,7 @@ export class GameEngine {
           activeItems: [...latestCfg.activeItems],
           ...(latestCfg.kamikazeBombs ? { kamikazeBombs: [...latestCfg.kamikazeBombs] } : {}),
         };
+        this.sound.setMapId(this.roomConfig.mapId);
         this.mpState = { ...this.multiplayer.state, config: this.roomConfig, players, match };
         this.activeReplay = null;
         this.replayInfo = null;
@@ -464,6 +470,9 @@ export class GameEngine {
         this.remoteDrones?.clearAll();
         this.resetRoundArena();
         this.positionLocalPlayerAtTable(players, selfId);
+        if (match.roundPhase === 'loading' || match.roundPhase === 'countdown') {
+          this.startWhistlePlayed = false;
+        }
         if (this.loaded && match.roundPhase === 'loading') {
           this.multiplayer.sendPlayerReady();
         }
@@ -591,7 +600,9 @@ export class GameEngine {
         ? 'Carte Terrain Basketball'
         : this.roomConfig.mapId === 'squidgamemap'
           ? 'Carte Squid Game'
-          : 'Carte DiningRoom';
+          : this.roomConfig.mapId === 'cuisine'
+            ? 'Carte Cuisine'
+            : 'Carte Salle à manger';
     const allowed = new Set<RoomItemId>(this.roomConfig.activeItems);
     const needSheriffGun = this.isOnlySheriffMode();
     const allowWatergun = allowed.has('watergun');
@@ -739,6 +750,7 @@ export class GameEngine {
 
   private async initMap(): Promise<void> {
     try {
+      this.sound.setMapId(this.roomConfig.mapId);
       const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
       const allowed = new Set<RoomItemId>(this.roomConfig.activeItems);
       const allowWatergun = allowed.has('watergun');
@@ -945,6 +957,7 @@ export class GameEngine {
           allowWoodgun: needWoodgunAsset,
           allowNerfgun: needNerfgunAsset,
           allowBomb: needBombProto || allowFakeGrenade || allowDrone,
+          mapId: this.roomConfig.mapId,
         })
         .then(({ fromCacheCount, totalCount }) => {
           if (!this.disposed) {
@@ -963,6 +976,7 @@ export class GameEngine {
       }
       this.updateLoadingAsset('map', 'done', loadedMap.fromCache ? 'Cache web' : 'Prêt');
       this.map = loadedMap;
+      this.sound.setMapId(loadedMap.mapId);
       this.remoteDrones = new RemoteDroneManager(this.scene);
       this.controller.setSpawnPoint(loadedMap.spawnPoint);
       this.currentEyeHeight = this.controller.getTargetEyeHeight();
@@ -1096,9 +1110,9 @@ export class GameEngine {
         }
       }
 
-      // Spawn Fake / Trapped Grenades (explode instantaneously on pickup)
+      // Spawn Fake / Trapped Grenades (balanced density to keep arenas navigable)
       if (allowFakeGrenade) {
-        const FAKE_COUNT = this.isKamikazeMode() ? 3 : 2;
+        const FAKE_COUNT = this.isKamikazeMode() ? 2 : 1;
         let fakeCached = true;
         for (let i = 0; i < FAKE_COUNT; i++) {
           const fake = await FakeGrenadeProp.load(
@@ -1187,7 +1201,9 @@ export class GameEngine {
       // Silently cache large background music & ambient audio into the persistent Web Cache
       this.sound.warmMusicCacheInBackground();
       const waitingForBarrier = Boolean(
-        this.mpState.roomCode && this.mpState.match.roundPhase === 'loading',
+        this.mpState.roomCode &&
+          (this.mpState.match.roundPhase === 'loading' ||
+            this.mpState.match.roundPhase === 'countdown'),
       );
       if (this.phase === 'playing') {
         this.sound.setAmbientPlaying(true);
@@ -1255,6 +1271,16 @@ export class GameEngine {
 
   private isDrivingDrone(): boolean {
     return Boolean(this.drone && this.drone.state === 'piloting');
+  }
+
+  private isSpectating(): boolean {
+    if (!this.mpState.roomCode) return false;
+    if (this.mpState.match.roundPhase !== 'playing') return false;
+    if (this.eliminatedTimer > 0) return false;
+    const selfSnap = this.mpState.selfId
+      ? this.mpState.players.find((p) => p.id === this.mpState.selfId)
+      : null;
+    return this.localEliminated || Boolean(selfSnap?.eliminated);
   }
 
   private isCarSpawnAuthority(): boolean {
@@ -1478,7 +1504,8 @@ export class GameEngine {
       playerPain: this.playerPain,
       playerMaxPain: this.getPlayerMaxPain(),
       damageFlash: this.damageFlash,
-      eliminated: this.eliminatedTimer > 0,
+      eliminated: this.eliminatedTimer > 0 || this.isSpectating(),
+      spectating: this.isSpectating(),
       x: this.controller.x,
       y: this.controller.y,
       z: this.controller.z,
@@ -1633,6 +1660,8 @@ export class GameEngine {
     const showHands =
       !forceHidden &&
       !inIntermission &&
+      !this.localEliminated &&
+      !this.isSpectating() &&
       this.eliminatedTimer === 0 &&
       !this.isDrivingMiniCar() &&
       !this.isDrivingDrone() &&
@@ -1849,6 +1878,8 @@ export class GameEngine {
     this.damageFlash = 0;
     this.cameraShake = 0;
     this.eliminatedTimer = 0;
+    this.localEliminated = false;
+    this.spectatorPos.set(this.controller.x, this.controller.y + 1.5, this.controller.z);
     this.hitFeedback = null;
     this.splats.clear(this.randomProps);
     this.carExplosions.clear();
@@ -2196,7 +2227,13 @@ export class GameEngine {
       this.damageFlash = 1.0;
       this.cameraShake = Math.max(this.cameraShake, ev.isHeadshot ? 0.13 : 0.055);
       if (ev.eliminated) {
-        this.eliminatedTimer = 2.0;
+        this.localEliminated = true;
+        this.eliminatedTimer = 1.2;
+        this.spectatorPos.set(
+          this.controller.x,
+          Math.max(1.2, this.controller.y + 1.55),
+          this.controller.z,
+        );
         if (this.drone && this.drone.state === 'piloting') {
           this.drone.expireHarmlessly();
         }
@@ -2241,6 +2278,7 @@ export class GameEngine {
     this.damageFlash = 0;
     this.cameraShake = 0;
     this.eliminatedTimer = 0;
+    this.localEliminated = false;
     if (this.slot2Item?.kind === 'bomb' && this.slot2Item.bomb.isOneShot) {
       this.slot2Item.bomb.dispose();
     }
@@ -2887,24 +2925,38 @@ export class GameEngine {
     this.emitState(true);
   }
 
+  public setChatOpen(open: boolean): void {
+    this.chatOpen = open;
+    if (open) {
+      this.pendingPointerLock = false;
+      this.clearInputs();
+      this.sound.stopMovement();
+      this.exitPointerLock();
+    }
+  }
+
   public setPhase(phase: GamePhase): void {
     this.phase = phase;
     if (this.phase === 'playing') {
+      this.sound.setMapId(this.roomConfig.mapId);
       this.sound.setAmbientPlaying(true);
       this.sound.unlock();
       const waitingForBarrier = Boolean(
-        this.mpState.roomCode && this.mpState.match.roundPhase === 'loading',
+        this.mpState.roomCode &&
+          (this.mpState.match.roundPhase === 'loading' ||
+            this.mpState.match.roundPhase === 'countdown'),
       );
       if (this.loaded && !waitingForBarrier && !this.startWhistlePlayed) {
         this.startWhistlePlayed = true;
         this.sound.playWhistle();
       }
       this.lastFrameTime = performance.now();
-      if (!this.calibratingGun && !this.calibratingCharacter && !this.calibratingSheep) {
+      if (!this.chatOpen && !this.calibratingGun && !this.calibratingCharacter && !this.calibratingSheep) {
         this.pendingPointerLock = true;
         this.requestPointerLock();
       }
     } else {
+      this.chatOpen = false;
       this.pendingPointerLock = false;
       this.clearInputs();
       this.sound.stopMovement();
@@ -2935,6 +2987,7 @@ export class GameEngine {
     this.damageFlash = 0;
     this.cameraShake = 0;
     this.eliminatedTimer = 0;
+    this.localEliminated = false;
     this.splats.clear(this.randomProps);
     this.carExplosions.clear();
     this.toothpicks?.clear();
@@ -3018,7 +3071,9 @@ export class GameEngine {
     this.syncFirstPersonHands();
     this.sound.stopMovement();
     const waitingForBarrier = Boolean(
-      this.mpState.roomCode && this.mpState.match.roundPhase === 'loading',
+      this.mpState.roomCode &&
+        (this.mpState.match.roundPhase === 'loading' ||
+          this.mpState.match.roundPhase === 'countdown'),
     );
     if (this.phase === 'playing' && this.loaded && !waitingForBarrier) {
       this.startWhistlePlayed = true;
@@ -3231,7 +3286,17 @@ export class GameEngine {
   }
 
   private onKeyDown = (e: KeyboardEvent): void => {
-    if (this.phase !== 'playing') return;
+    if (this.phase !== 'playing' || this.chatOpen) return;
+    const targetEl = e.target as HTMLElement | null;
+    if (
+      targetEl &&
+      (targetEl.tagName === 'INPUT' ||
+        targetEl.tagName === 'TEXTAREA' ||
+        targetEl.tagName === 'SELECT' ||
+        targetEl.isContentEditable)
+    ) {
+      return;
+    }
 
     this.sound.unlock();
     this.shiftDown = e.shiftKey;
@@ -3271,6 +3336,15 @@ export class GameEngine {
     }
 
     if (this.eliminatedTimer > 0 || (this.mpState.roomCode && this.mpState.match.roundPhase !== 'playing')) {
+      return;
+    }
+
+    // Spectator free-fly mode: only movement axes allowed (no pickup, drop, slots, combat, or admin tools)
+    if (this.isSpectating()) {
+      this.heldCodes.add(e.code);
+      if (e.key.length === 1) {
+        this.heldKeys.add(e.key.toLowerCase());
+      }
       return;
     }
 
@@ -3650,12 +3724,15 @@ export class GameEngine {
       this.pendingPointerLock = false;
     } else if (unlockedFromGame) {
       const inMatchIntermission = Boolean(
-        this.mpState.roomCode && this.mpState.match.roundPhase !== 'playing',
+        this.mpState.roomCode &&
+          this.mpState.match.roundPhase !== 'playing' &&
+          this.mpState.match.roundPhase !== 'countdown',
       );
       if (this.suppressNextUnlockPause) {
         this.suppressNextUnlockPause = false;
       } else if (
         this.phase === 'playing' &&
+        !this.chatOpen &&
         !this.calibratingGun &&
         !this.calibratingCharacter &&
         !this.calibratingSheep &&
@@ -3771,7 +3848,7 @@ export class GameEngine {
   }
 
   private performPrimaryHandAction(): void {
-    if (this.eliminatedTimer > 0 || this.isDrivingMiniCar()) return;
+    if (this.eliminatedTimer > 0 || this.isSpectating() || this.isDrivingMiniCar()) return;
     if (this.mpState.roomCode && this.mpState.match.roundPhase !== 'playing') return;
 
     if (this.isDrivingDrone()) {
@@ -3796,11 +3873,11 @@ export class GameEngine {
           : null;
         const mapDist = mapHit ? mapHit.distance : Infinity;
 
-        // BUG-05 + Balance: melee capsule/head raycast and < 45 body damage (28 body / 65 headshot)
+        // Balance: knife damage tuned down slightly in duels (22 body / 52 headshot)
         const remoteHit = this.remotePlayers?.raycastMelee(origin, dir, 2.55, 0.16);
         if (remoteHit && remoteHit.distance < mapDist && !this.isFriendlyTarget(remoteHit.playerId)) {
           this.remotePlayers?.spawnImpactBurst(remoteHit.point, remoteHit.isHeadshot);
-          const dmg = remoteHit.isHeadshot ? 65 : 28;
+          const dmg = remoteHit.isHeadshot ? 52 : 22;
           this.multiplayer.sendHit(remoteHit.playerId, dmg, remoteHit.isHeadshot, 'knife');
           hitSomething = true;
         }
@@ -4180,7 +4257,8 @@ export class GameEngine {
             }
           }
           const falloff = Math.max(0, 1 - distToRemote / blastRadius);
-          const dmg = Math.max(22, Math.round(Math.max(175, maxPain) * Math.pow(falloff, 1.1) * occ));
+          const maxDroneDmg = Math.max(95, Math.round(maxPain * 0.5));
+          const dmg = Math.max(16, Math.round(maxDroneDmg * Math.pow(falloff, 1.15) * occ));
           this.remotePlayers.spawnImpactBurst(rpCenter, false);
           this.multiplayer.sendHit(rp.id, dmg, false, 'drone');
         }
@@ -4384,12 +4462,12 @@ export class GameEngine {
         }
       }
 
-      // Splash damage on all nearby players (except anyone driving another invincible car)
+      // Splash damage on all nearby players (except anyone hidden inside a mini car or drone)
       if (this.remotePlayers && this.mpState.roomCode) {
         const losOrigin = origin.clone();
         losOrigin.y += 0.14;
         for (const rp of this.remotePlayers.getRemoteSnapshots()) {
-          if (rp.eliminated || rp.drivingCar || this.isFriendlyTarget(rp.id)) continue;
+          if (rp.eliminated || rp.drivingCar || rp.drivingDrone || this.isFriendlyTarget(rp.id)) continue;
           const rpCenter = new THREE.Vector3(rp.x, rp.y + 0.9, rp.z);
           const distToRemote = rpCenter.distanceTo(origin);
           if (distToRemote >= blastRadius) continue;
@@ -4579,7 +4657,7 @@ export class GameEngine {
       const losOrigin = origin.clone();
       losOrigin.y += 0.12;
       for (const rp of this.remotePlayers.getRemoteSnapshots()) {
-        if (rp.eliminated || rp.drivingCar || this.isFriendlyTarget(rp.id)) continue;
+        if (rp.eliminated || rp.drivingCar || rp.drivingDrone || this.isFriendlyTarget(rp.id)) continue;
         const rpCenter = new THREE.Vector3(rp.x, rp.y + 0.9, rp.z);
         const toRemote = rpCenter.clone().sub(origin);
         const distToRemote = toRemote.length();
@@ -4614,8 +4692,8 @@ export class GameEngine {
       }
     }
 
-    // Status effects, camera shake & knockback on local player (immune while inside mini car!)
-    if (!this.isDrivingMiniCar()) {
+    // Status effects, camera shake & knockback on local player (immune while inside mini car or drone or spectating!)
+    if (!this.isDrivingMiniCar() && !this.isDrivingDrone() && this.eliminatedTimer === 0 && !this.isSpectating()) {
       const playerCenter = new THREE.Vector3(
         this.controller.x,
         this.controller.y + 0.9,
@@ -4776,8 +4854,26 @@ export class GameEngine {
 
   private onCanvasMouseDown = (e: MouseEvent): void => {
     if (this.phase !== 'playing') return;
-    if (this.mpState.roomCode && this.mpState.match.roundPhase !== 'playing') return;
+    if (this.mpState.roomCode && this.mpState.match.roundPhase !== 'playing') {
+      if (this.mpState.match.roundPhase === 'countdown' && e.button === 0 && !this.pointerLocked) {
+        this.requestPointerLock();
+      }
+      return;
+    }
     this.sound.unlock();
+
+    if (this.isSpectating()) {
+      if (e.button === 0 && !this.pointerLocked) {
+        this.isDraggingLook = true;
+        this.pointerDownOnCanvas = true;
+        this.pointerDownX = e.clientX;
+        this.pointerDownY = e.clientY;
+        this.lastPointerX = e.clientX;
+        this.lastPointerY = e.clientY;
+        this.requestPointerLock();
+      }
+      return;
+    }
 
     if (e.button === 2) {
       e.preventDefault();
@@ -4839,7 +4935,13 @@ export class GameEngine {
 
   private onPointerMove = (e: PointerEvent): void => {
     if (this.phase !== 'playing') return;
-    if (this.mpState.roomCode && this.mpState.match.roundPhase !== 'playing') return;
+    if (
+      this.mpState.roomCode &&
+      this.mpState.match.roundPhase !== 'playing' &&
+      this.mpState.match.roundPhase !== 'countdown'
+    ) {
+      return;
+    }
 
     if (this.calibratingCharacter || this.calibratingSheep) {
       if (this.isOrbitingCharacter) {
@@ -4926,7 +5028,7 @@ export class GameEngine {
       );
       return;
     }
-    if (this.isKamikazeMode() && !this.calibratingGun && this.eliminatedTimer === 0) {
+    if (this.isKamikazeMode() && !this.calibratingGun && this.eliminatedTimer === 0 && !this.isSpectating()) {
       e.preventDefault();
       this.cycleKamikazeBomb(e.deltaY > 0 ? 1 : -1);
     }
@@ -4993,6 +5095,16 @@ export class GameEngine {
     crouch: boolean;
     jumpHeld: boolean;
   } {
+    if (this.phase !== 'playing' || this.chatOpen || this.eliminatedTimer > 0) {
+      return {
+        forward: 0,
+        right: 0,
+        vertical: 0,
+        sprint: false,
+        crouch: false,
+        jumpHeld: false,
+      };
+    }
     const fwd = this.isMoveActionHeld('forward', 'KeyW', 'z', 'ArrowUp');
     const back = this.isMoveActionHeld('backward', 'KeyS', 's', 'ArrowDown');
     const left = this.isMoveActionHeld('left', 'KeyA', 'q', 'ArrowLeft');
@@ -5010,6 +5122,69 @@ export class GameEngine {
       crouch,
       jumpHeld: up,
     };
+  }
+
+  private stepSpectatorFlight(
+    dt: number,
+    axes: { forward: number; right: number; vertical: number; sprint: boolean },
+  ): void {
+    const moveSpeed = axes.sprint ? 12.5 : 8.5;
+    const sinY = Math.sin(this.yaw);
+    const cosY = Math.cos(this.yaw);
+    const dirX = -sinY * axes.forward + cosY * axes.right;
+    const dirZ = -cosY * axes.forward - sinY * axes.right;
+    const dirY = axes.vertical;
+    const len = Math.hypot(dirX, dirY, dirZ);
+    const velX = len > 1e-4 ? (dirX / len) * moveSpeed : 0;
+    const velY = len > 1e-4 ? (dirY / len) * moveSpeed : 0;
+    const velZ = len > 1e-4 ? (dirZ / len) * moveSpeed : 0;
+
+    if (len > 1e-4 && this.map) {
+      const subSteps = 3;
+      const subDt = dt / subSteps;
+      const r = 0.24;
+      const checkBox = new THREE.Box3();
+      const center = new THREE.Vector3();
+      const triPt = new THREE.Vector3();
+      for (let s = 0; s < subSteps; s++) {
+        this.spectatorPos.x += velX * subDt;
+        this.spectatorPos.y += velY * subDt;
+        this.spectatorPos.z += velZ * subDt;
+        for (let iter = 0; iter < 3; iter++) {
+          center.copy(this.spectatorPos);
+          checkBox.min.set(center.x - r - 0.05, center.y - r - 0.05, center.z - r - 0.05);
+          checkBox.max.set(center.x + r + 0.05, center.y + r + 0.05, center.z + r + 0.05);
+          this.map.bvh.shapecast({
+            intersectsBounds: (b) => checkBox.intersectsBox(b),
+            intersectsTriangle: (tri) => {
+              tri.closestPointToPoint(center, triPt);
+              const dx = center.x - triPt.x;
+              const dy = center.y - triPt.y;
+              const dz = center.z - triPt.z;
+              const dSq = dx * dx + dy * dy + dz * dz;
+              if (dSq > 1e-9 && dSq < r * r) {
+                const d = Math.sqrt(dSq);
+                const push = r - d;
+                center.x += (dx / d) * push;
+                center.y += (dy / d) * push;
+                center.z += (dz / d) * push;
+              }
+              return false;
+            },
+          });
+          this.spectatorPos.copy(center);
+        }
+        const bMin = this.map.bounds.min;
+        const bMax = this.map.bounds.max;
+        this.spectatorPos.x = THREE.MathUtils.clamp(this.spectatorPos.x, bMin.x + r, bMax.x - r);
+        this.spectatorPos.y = THREE.MathUtils.clamp(this.spectatorPos.y, bMin.y + r, bMax.y + 4.5);
+        this.spectatorPos.z = THREE.MathUtils.clamp(this.spectatorPos.z, bMin.z + r, bMax.z - r);
+      }
+    } else {
+      this.spectatorPos.x += velX * dt;
+      this.spectatorPos.y += velY * dt;
+      this.spectatorPos.z += velZ * dt;
+    }
   }
 
   private updateSimulation(dt: number): void {
@@ -5287,6 +5462,8 @@ export class GameEngine {
     }
 
     const isDead = this.eliminatedTimer > 0;
+    const spectatingNow = this.isSpectating();
+    const isOut = isDead || spectatingNow;
     const drivingCarNow = this.isDrivingMiniCar();
     const drivingDroneNow = this.isDrivingDrone();
     const vehicleLockedNow = drivingCarNow || drivingDroneNow;
@@ -5307,14 +5484,16 @@ export class GameEngine {
       this.controller.y,
       this.controller.z,
     );
-    if (hazards.inSlime) this.slimeEffectTimer = Math.max(this.slimeEffectTimer, 0.25);
-    if (hazards.inCryo) this.cryoEffectTimer = Math.max(this.cryoEffectTimer, 0.25);
-    if (hazards.inElectric) this.electricEffectTimer = Math.max(this.electricEffectTimer, 0.35);
-    if (hazards.inFire) this.fireEffectTimer = Math.max(this.fireEffectTimer, 0.35);
-    if (hazards.inToxic) this.toxicEffectTimer = Math.max(this.toxicEffectTimer, 0.35);
-    if (hazards.inHeal) this.healEffectTimer = Math.max(this.healEffectTimer, 0.35);
+    if (!isOut && !vehicleLockedNow) {
+      if (hazards.inSlime) this.slimeEffectTimer = Math.max(this.slimeEffectTimer, 0.25);
+      if (hazards.inCryo) this.cryoEffectTimer = Math.max(this.cryoEffectTimer, 0.25);
+      if (hazards.inElectric) this.electricEffectTimer = Math.max(this.electricEffectTimer, 0.35);
+      if (hazards.inFire) this.fireEffectTimer = Math.max(this.fireEffectTimer, 0.35);
+      if (hazards.inToxic) this.toxicEffectTimer = Math.max(this.toxicEffectTimer, 0.35);
+      if (hazards.inHeal) this.healEffectTimer = Math.max(this.healEffectTimer, 0.35);
+    }
 
-    if (hazards.vortexPull && !isDead && !vehicleLockedNow) {
+    if (hazards.vortexPull && !isOut && !vehicleLockedNow) {
       this.controller.applyImpulse(
         hazards.vortexPull.x * dt,
         hazards.vortexPull.y * dt,
@@ -5406,11 +5585,11 @@ export class GameEngine {
       }
     }
 
-    if (this.electricEffectTimer > 0 && !isDead) {
+    if (this.electricEffectTimer > 0 && !isOut && !vehicleLockedNow) {
       this.cameraShake = Math.max(this.cameraShake, 0.045);
     }
 
-    if (!isDead && !vehicleLockedNow) {
+    if (!isOut && !vehicleLockedNow) {
       const hasDotHazard =
         hazards.inFire || hazards.inToxic || hazards.inElectric || this.fireEffectTimer > 0 || this.toxicEffectTimer > 0;
       if (hasDotHazard) {
@@ -5463,7 +5642,7 @@ export class GameEngine {
     }
 
     // Kamikaze 7s escalating bomb supply
-    if (this.isKamikazeMode() && !isDead) {
+    if (this.isKamikazeMode() && !isOut) {
       if (!(this.mpState.roomCode && this.mpState.players.length >= 2)) {
         this.kamikazeSoloRemainingSec -= dt;
         if (this.kamikazeSoloRemainingSec <= 0) {
@@ -5526,16 +5705,18 @@ export class GameEngine {
     }
 
     const isDeadNow = this.eliminatedTimer > 0;
+    const spectatingNow2 = this.isSpectating();
+    const isOutNow = isDeadNow || spectatingNow2;
     const drivingCarNow2 = this.isDrivingMiniCar();
     const drivingDroneNow2 = this.isDrivingDrone();
     const rawAxes = isDeadNow
       ? { forward: 0, right: 0, vertical: 0, sprint: false, crouch: false, jumpHeld: false }
       : this.readMovementAxes();
     const axes =
-      this.chaosEffectTimer > 0 && !isDeadNow && !drivingDroneNow2
+      this.chaosEffectTimer > 0 && !isOutNow && !drivingDroneNow2
         ? { ...rawAxes, forward: -rawAxes.forward, right: -rawAxes.right }
         : rawAxes;
-    const jumpJustPressed = !isDeadNow && this.jumpQueued;
+    const jumpJustPressed = !isOutNow && this.jumpQueued;
     this.jumpQueued = false;
 
     const speedMultiplier = THREE.MathUtils.clamp(
@@ -5551,7 +5732,16 @@ export class GameEngine {
     this.stepEvents.length = 0;
     let isMovingHoriz = false;
 
-    if (drivingDroneNow2) {
+    if (spectatingNow2) {
+      this.controller.vx = 0;
+      this.controller.vy = 0;
+      this.controller.vz = 0;
+      this.sound.updateMovementAudio('idle');
+      this.sound.updateCarMotorAudio(false, 0);
+      this.sound.updateDroneFlightAudio(false, 0);
+      this.syncFirstPersonHands(true);
+      this.stepSpectatorFlight(dt, axes);
+    } else if (drivingDroneNow2) {
       this.controller.vx = 0;
       this.controller.vy = 0;
       this.controller.vz = 0;
@@ -5899,7 +6089,7 @@ export class GameEngine {
 
     const showLocalSlimeShell =
       this.slimeEffectTimer > 0 &&
-      !isDeadNow &&
+      !isOutNow &&
       !drivingCarNow2 &&
       !this.isDrivingDrone() &&
       !this.calibratingCharacter &&
@@ -5985,7 +6175,7 @@ export class GameEngine {
       !this.calibratingGun &&
       !this.calibratingCharacter &&
       !this.calibratingSheep &&
-      !isDead &&
+      !isOutNow &&
       !this.isDrivingMiniCar() &&
       !this.isDrivingDrone();
     let bestKind:
@@ -6193,6 +6383,18 @@ export class GameEngine {
   }
 
   private updateCameraTransform(dt: number, isSprinting: boolean): void {
+    if (this.isSpectating()) {
+      const targetFov = this.settings.fov + 4;
+      if (Math.abs(this.currentFov - targetFov) > 0.02) {
+        this.currentFov = THREE.MathUtils.damp(this.currentFov, targetFov, 10, dt);
+        this.camera.fov = this.currentFov;
+        this.camera.updateProjectionMatrix();
+      }
+      this.camera.position.copy(this.spectatorPos);
+      this.camera.rotation.set(this.pitch, this.yaw, 0, 'YXZ');
+      return;
+    }
+
     if (this.isDrivingDrone() && this.drone) {
       const targetFov = this.settings.fov + 4;
       if (Math.abs(this.currentFov - targetFov) > 0.02) {

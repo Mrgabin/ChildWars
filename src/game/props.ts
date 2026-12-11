@@ -1,6 +1,11 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { fetchCachedAssetBytes, loadCachedGltf } from './assetCache';
+import {
+  attachSafeOutline,
+  computeIterativeBox3,
+  optimizeObjectMaterialsAndTextures,
+  traverseIterative,
+} from './gltfUtils';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
 import {
@@ -143,56 +148,13 @@ export class RandomProp {
     maxAnisotropy: number,
     isSoftwareGl: boolean,
   ): Promise<RandomProp> {
-    const loader = new GLTFLoader();
-    loader.register((parser) => ({
-      name: 'KHR_materials_pbrSpecularGlossiness',
-      extendMaterialParams(materialIndex: number, materialParams: Record<string, unknown>) {
-        const matDef = parser.json.materials?.[materialIndex];
-        const ext = matDef?.extensions?.KHR_materials_pbrSpecularGlossiness as
-          | {
-              diffuseFactor?: [number, number, number, number];
-              diffuseTexture?: { index: number };
-              glossinessFactor?: number;
-            }
-          | undefined;
-        if (!ext) return Promise.resolve();
-        const pending: Promise<unknown>[] = [];
-        if (ext.diffuseFactor) {
-          const [r, g, b, a] = ext.diffuseFactor;
-          materialParams.color = new THREE.Color(r, g, b);
-          if (a !== undefined && a < 1) {
-            materialParams.opacity = a;
-            materialParams.transparent = true;
-          }
-        }
-        if (ext.diffuseTexture) {
-          pending.push(
-            parser.assignTexture(
-              materialParams,
-              'map',
-              ext.diffuseTexture,
-              THREE.SRGBColorSpace,
-            ),
-          );
-        }
-        if (ext.glossinessFactor !== undefined) {
-          materialParams.roughness = THREE.MathUtils.clamp(
-            1 - ext.glossinessFactor * 0.65,
-            0.2,
-            0.95,
-          );
-        }
-        materialParams.metalness = 0.05;
-        return Promise.all(pending);
-      },
-    }));
-
-    const { gltf, fromCache } = await loadCachedGltf(url, { loader });
+    const { gltf, fromCache } = await loadCachedGltf(url);
     const raw = gltf.scene;
 
     const sourceMeshes: THREE.Mesh[] = [];
     const nonMeshToRemove: THREE.Object3D[] = [];
-    raw.traverse((child) => {
+    optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
+    traverseIterative(raw, (child) => {
       if ((child as THREE.Light).isLight || (child as THREE.Camera).isCamera) {
         nonMeshToRemove.push(child);
         return;
@@ -202,39 +164,13 @@ export class RandomProp {
         sourceMeshes.push(mesh);
         mesh.castShadow = !isSoftwareGl;
         mesh.receiveShadow = true;
-
-        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-        for (const m of mats) {
-          if (!m) continue;
-          const std = m as THREE.MeshStandardMaterial;
-          if (std.map) {
-            std.map.anisotropy = Math.min(4, maxAnisotropy);
-            std.map.needsUpdate = true;
-          }
-          if (std.emissiveMap && !std.map) {
-            std.map = std.emissiveMap;
-            std.map.colorSpace = THREE.SRGBColorSpace;
-            std.map.anisotropy = Math.min(4, maxAnisotropy);
-            std.map.needsUpdate = true;
-            std.color.setHex(0xffffff);
-            std.emissiveIntensity = 0.15;
-          }
-          std.needsUpdate = true;
-        }
       }
     });
     for (const obj of nonMeshToRemove) {
       obj.removeFromParent();
     }
 
-    raw.updateMatrixWorld(true);
-    const box = new THREE.Box3();
-    for (const mesh of sourceMeshes) {
-      box.expandByObject(mesh);
-    }
-    if (box.isEmpty()) {
-      box.setFromObject(raw);
-    }
+    const box = computeIterativeBox3(raw);
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z, 0.001);
@@ -272,18 +208,14 @@ export class RandomProp {
     });
     prop.outlineMat = outlineMat;
 
-    for (const mesh of sourceMeshes) {
-      if (!mesh.geometry.attributes.normal) {
-        mesh.geometry.computeVertexNormals();
-      }
-      const outlineMesh = new THREE.Mesh(mesh.geometry, outlineMat);
-      outlineMesh.visible = false;
-      outlineMesh.castShadow = false;
-      outlineMesh.receiveShadow = false;
-      outlineMesh.raycast = () => {};
-      mesh.add(outlineMesh);
-      prop.outlineMeshes.push(outlineMesh);
-    }
+    attachSafeOutline(
+      sourceMeshes,
+      outlineMat,
+      prop.meshPivot,
+      prop.outlineMeshes,
+      prop.disposables,
+      22000,
+    );
 
     prop.spawnX = spawnPos.x;
     prop.spawnY = spawnPos.y + radius + 0.01;

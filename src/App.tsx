@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { BookOpen, Lock, MessageSquare, Send, Shield, Sparkles, Unlock, Zap } from 'lucide-react';
+import { BookOpen, Lock, MessageSquare, Send, Shield, Sparkles, Star, Unlock, UserX, Zap } from 'lucide-react';
 import { BasketballBackdrop3D } from './components/BasketballBackdrop3D';
 import { HomeScreen } from './components/HomeScreen';
 import { WikiModal } from './components/WikiModal';
@@ -42,6 +42,8 @@ import {
   DEFAULT_GAME_SETTINGS,
   DEFAULT_KEY_BINDINGS,
   isTeamModeConfig,
+  resolveRoomTeamFormat,
+  ROOM_ITEM_LABELS,
   type AudioVolumes,
   type GamePhase,
   type GameSettings,
@@ -49,6 +51,7 @@ import {
   type HudState,
   type KeyAction,
   type KeyBindings,
+  type MatchMode,
   type MultiplayerRoomState,
   type QueueMode,
   type RoomConfig,
@@ -91,6 +94,17 @@ const WEAPON_DISPLAY_NAMES: Record<string, string> = {
   dart: 'Fléchette',
   minicar: 'Mini voiture',
   drone: 'Drone kamikaze',
+};
+
+const PAUSE_MODE_LABELS: Record<MatchMode, string> = {
+  '1v1': '1v1 Duel',
+  '2v2': '2v2 Équipes',
+  '3v3': '3v3 Équipes',
+  ffa: 'Chacun pour soi',
+  '1v1_knife': '1v1 Couteau',
+  only_sheriff: 'Only Sheriff',
+  kamikaze: 'Kamikaze',
+  custom: 'Mode Custom',
 };
 
 function formatWeaponDisplayName(kind: string): string {
@@ -250,7 +264,7 @@ function createInitialHudState(roomConfig?: RoomConfig): HudState {
   const hasStartSheriff = cfg.mode === 'only_sheriff';
   const hasStartNerf =
     cfg.mode === 'kamikaze' ||
-    (cfg.mode === 'custom' && Boolean(cfg.customKamikazeLoadout));
+    ((cfg.mode === 'custom' || Boolean(cfg.customRules)) && Boolean(cfg.customKamikazeLoadout));
   const hasKnife = !hasStartSheriff && !hasStartNerf && cfg.activeItems.includes('knife');
   return {
     pointerLocked: false,
@@ -313,13 +327,14 @@ function createInitialHudState(roomConfig?: RoomConfig): HudState {
     droneHud: {
       piloting: false,
       remainingSec: 0,
-      maxDurationSec: 60,
+      maxDurationSec: 30,
       altitude: 0,
     },
     playerPain: 0,
     playerMaxPain: cfg.maxPain,
     damageFlash: 0,
     eliminated: false,
+    spectating: false,
     x: 0,
     y: 0,
     z: 0,
@@ -331,7 +346,8 @@ function createInitialHudState(roomConfig?: RoomConfig): HudState {
     kamikazeHud: {
       enabled:
         cfg.mode === 'kamikaze' ||
-        (cfg.mode === 'custom' && Boolean(cfg.customKamikazeLoadout)),
+        ((cfg.mode === 'custom' || Boolean(cfg.customRules)) &&
+          Boolean(cfg.customKamikazeLoadout)),
       inventory: [],
       activeIndex: 0,
       supplyTimerSec: 7,
@@ -976,6 +992,12 @@ export default function App() {
           match,
           pendingSuggestion: null,
         }));
+        setInGameChatOpen(false);
+        setPhase('playing');
+        setAppScreen('home');
+      },
+      onRoomKicked: () => {
+        setInGameChatOpen(false);
         setPhase('playing');
         setAppScreen('home');
       },
@@ -1095,6 +1117,10 @@ export default function App() {
     mpClientRef.current?.transferHost(targetPlayerId);
   }, []);
 
+  const handleKickPlayer = useCallback((targetPlayerId: string) => {
+    mpClientRef.current?.kickPlayer(targetPlayerId);
+  }, []);
+
   const handleSuggestRoomConfig = useCallback((config: Partial<RoomConfig>) => {
     mpClientRef.current?.suggestRoomConfig(config);
   }, []);
@@ -1128,6 +1154,8 @@ export default function App() {
   const returnToWaitingLobby = useCallback(() => {
     setRebindingAction(null);
     setPauseTab('general');
+    setInGameChatOpen(false);
+    engineRef.current?.setChatOpen(false);
     if (mpClientRef.current && mpClientRef.current.state.roomCode) {
       mpClientRef.current.returnToLobby();
       return;
@@ -1139,6 +1167,8 @@ export default function App() {
   const returnToHome = useCallback(() => {
     setRebindingAction(null);
     setPauseTab('general');
+    setInGameChatOpen(false);
+    engineRef.current?.setChatOpen(false);
     inMpRoomInGameRef.current = false;
     if (mpClientRef.current) {
       bindHomeMpCallbacks(mpClientRef.current);
@@ -1206,6 +1236,8 @@ export default function App() {
       },
       onRequestPause: () => {
         if (phaseRef.current === 'playing') {
+          setInGameChatOpen(false);
+          engine.setChatOpen(false);
           setPhase('paused');
           engine.setPhase('paused');
         }
@@ -1268,6 +1300,15 @@ export default function App() {
     return () => window.removeEventListener('keydown', captureKey, true);
   }, [rebindingAction]);
 
+  const setChatOpenSynced = useCallback((open: boolean) => {
+    engineRef.current?.setChatOpen(open);
+    setInGameChatOpen(open);
+  }, []);
+
+  useEffect(() => {
+    engineRef.current?.setChatOpen(inGameChatOpen);
+  }, [inGameChatOpen]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (rebindingAction) return;
@@ -1281,7 +1322,7 @@ export default function App() {
 
       if (!isTyping && isCaretKey && !e.repeat) {
         e.preventDefault();
-        document.exitPointerLock?.();
+        engineRef.current?.exitPointerLock();
         if (adminUnlockedRef.current) {
           setAdminMenuOpen((prev) => !prev);
         } else {
@@ -1306,7 +1347,7 @@ export default function App() {
         }
         if (inGameChatOpen) {
           e.preventDefault();
-          setInGameChatOpen(false);
+          setChatOpenSynced(false);
           return;
         }
       }
@@ -1324,13 +1365,22 @@ export default function App() {
         appScreenRef.current === 'game' &&
         phaseRef.current === 'playing' &&
         !isTyping &&
-        e.code === 'KeyT' &&
+        (e.code === 'Enter' || e.code === 'NumpadEnter') &&
         mpRoomState.roomCode
       ) {
         e.preventDefault();
-        document.exitPointerLock?.();
-        setInGameChatOpen(true);
-        window.setTimeout(() => inGameChatInputRef.current?.focus(), 30);
+        if (!inGameChatOpen) {
+          setChatOpenSynced(true);
+          window.setTimeout(() => inGameChatInputRef.current?.focus(), 20);
+        } else {
+          const clean = inGameChatInput.trim();
+          if (clean) {
+            handleSendChatMessage(clean);
+          }
+          setInGameChatInput('');
+          setChatOpenSynced(false);
+          engineRef.current?.requestPointerLock();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1343,6 +1393,9 @@ export default function App() {
     adminPromptOpen,
     adminMenuOpen,
     inGameChatOpen,
+    inGameChatInput,
+    handleSendChatMessage,
+    setChatOpenSynced,
   ]);
 
   const visibleKeyActionItems = useMemo(
@@ -1388,6 +1441,8 @@ export default function App() {
   const mpMatch = hudState.multiplayer.match;
   const isLoadingBarrierPhase =
     Boolean(hudState.multiplayer.roomCode) && mpMatch.roundPhase === 'loading';
+  const isCountdownPhase =
+    Boolean(hudState.multiplayer.roomCode) && mpMatch.roundPhase === 'countdown';
   const isRoundPlaying =
     !hudState.multiplayer.roomCode || mpMatch.roundPhase === 'playing';
   const isReplayPhase =
@@ -1682,6 +1737,7 @@ export default function App() {
           onJoinRoom={handleJoinRoom}
           onUpdateRoomConfig={handleUpdateRoomConfig}
           onTransferHost={handleTransferHost}
+          onKickPlayer={handleKickPlayer}
           onSuggestRoomConfig={handleSuggestRoomConfig}
           onResolveSuggestion={handleResolveSuggestion}
           onSendChatMessage={handleSendChatMessage}
@@ -1701,9 +1757,11 @@ export default function App() {
   const activeMapTitle =
     activeRoomConfig.mapId === 'basketball'
       ? 'Terrain Basketball'
-      : activeRoomConfig.mapId === 'squidgamemap'
-        ? 'Squid Game'
-        : 'DiningRoom';
+      : activeRoomConfig.mapId === 'cuisine'
+        ? 'Cuisine'
+        : activeRoomConfig.mapId === 'squidgamemap'
+          ? 'Squid Game'
+          : 'DiningRoom';
   const isTeamHudMode = isTeamModeConfig(hudState.multiplayer.config);
   const blueTeamScore = sortedMatchPlayers
     .filter((p) => p.team === 'blue')
@@ -2769,6 +2827,23 @@ export default function App() {
             </div>
           )}
 
+          {/* Pre-match 5-second synchronized countdown */}
+          {isCountdownPhase && (
+            <div className="absolute inset-0 flex items-center justify-center p-4 pointer-events-none">
+              <div className="rounded-2xl bg-slate-950/90 border-2 border-amber-400/80 px-8 py-6 shadow-2xl text-center space-y-2 backdrop-blur-sm">
+                <div className="text-[11px] font-mono uppercase tracking-[0.22em] text-amber-300 font-bold">
+                  Préparez-vous · Manche {mpMatch.roundNumber}
+                </div>
+                <div className="text-6xl font-black font-mono tabular-nums text-white drop-shadow-[0_4px_12px_rgba(251,191,36,0.45)]">
+                  {Math.max(1, mpMatch.countdownSec || 5)}
+                </div>
+                <div className="text-xs text-slate-300 font-semibold">
+                  Coup de sifflet et lancement dans {Math.max(1, mpMatch.countdownSec || 5)} s...
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* In-Game Public Text Chat Widget */}
           {hudState.multiplayer.roomCode &&
             !hudState.calibratingGun &&
@@ -2780,19 +2855,18 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      setInGameChatOpen((prev) => {
-                        const next = !prev;
-                        if (next) {
-                          document.exitPointerLock?.();
-                          window.setTimeout(() => inGameChatInputRef.current?.focus(), 30);
-                        }
-                        return next;
-                      });
+                      const next = !inGameChatOpen;
+                      setChatOpenSynced(next);
+                      if (next) {
+                        window.setTimeout(() => inGameChatInputRef.current?.focus(), 30);
+                      } else {
+                        engineRef.current?.requestPointerLock();
+                      }
                     }}
                     className="px-2.5 py-1 rounded bg-slate-950/80 hover:bg-slate-900 border border-slate-700 text-[11px] font-semibold text-sky-200 cursor-pointer flex items-center gap-1"
                   >
                     <MessageSquare className="w-3 h-3" />
-                    <span>[T] Chat</span>
+                    <span>[Entrée] Chat</span>
                   </button>
                 </div>
 
@@ -2838,7 +2912,8 @@ export default function App() {
                             handleSendChatMessage(clean);
                           }
                           setInGameChatInput('');
-                          setInGameChatOpen(false);
+                          setChatOpenSynced(false);
+                          engineRef.current?.requestPointerLock();
                         }}
                       >
                         <input
@@ -2850,7 +2925,7 @@ export default function App() {
                           onKeyDown={(e) => {
                             if (e.code === 'Escape') {
                               e.stopPropagation();
-                              setInGameChatOpen(false);
+                              setChatOpenSynced(false);
                             }
                           }}
                           placeholder="Message public (Entrée)..."
@@ -2869,14 +2944,28 @@ export default function App() {
               </div>
             )}
 
-          {/* Elimination notice (only when not showing killer POV replay or scoreboard) */}
-          {hudState.eliminated && isRoundPlaying && (
+          {/* Elimination notice (only when not spectating, replaying, or showing scoreboard) */}
+          {hudState.eliminated && isRoundPlaying && !hudState.spectating && (
             <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
               <div className="px-5 py-3 rounded-lg bg-red-950/90 border border-red-500/80 text-center space-y-1">
                 <div className="text-base font-bold text-red-200">
                   Vous avez crié — Perdu !!
                 </div>
                 <div className="text-xs text-red-300">Réapparition imminente...</div>
+              </div>
+            </div>
+          )}
+
+          {/* Silent Free-Fly Spectator Mode Banner */}
+          {hudState.spectating && isRoundPlaying && (
+            <div className="absolute top-20 left-1/2 -translate-x-1/2 pointer-events-none flex flex-col items-center gap-1">
+              <div className="px-4 py-1.5 rounded-lg bg-slate-950/90 border border-cyan-400/75 shadow-xl text-center space-y-0.5">
+                <div className="text-[11px] font-mono font-black uppercase tracking-widest text-cyan-300">
+                  Mode Spectateur · Caméra Libre Silencieuse
+                </div>
+                <div className="text-[10px] text-slate-300">
+                  Vol [{keyBindings.forward.label}/{keyBindings.backward.label}/{keyBindings.left.label}/{keyBindings.right.label} · {keyBindings.jump.label} Monter · {keyBindings.crouch.label} Descendre] · Collisions actives · Aucune interaction
+                </div>
               </div>
             </div>
           )}
@@ -3207,7 +3296,7 @@ export default function App() {
           </AnimatePresence>
 
           {/* Crosshair + headshot/body hitmarker */}
-          {isRoundPlaying && !hudState.drivingCar && (
+          {isRoundPlaying && !hudState.drivingCar && !hudState.spectating && (
           <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 opacity-90">
             <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">
               <circle cx="13" cy="13" r="1.5" fill="#f8fafc" />
@@ -3274,12 +3363,12 @@ export default function App() {
           )}
 
           {/* Contextual pickup or sheep-mount prompt */}
-          {hudState.pickupPromptLabel && (
+          {!hudState.spectating && hudState.pickupPromptLabel && (
             <div className="absolute left-1/2 top-[56%] -translate-x-1/2 px-3.5 py-1.5 rounded bg-slate-950/90 border border-sky-400/80 text-xs font-semibold text-sky-200 whitespace-nowrap">
               [{keyBindings.pickup.label}] Ramasser {hudState.pickupPromptLabel}
             </div>
           )}
-          {!hudState.pickupPromptLabel && hudState.sheepMountPrompt && (
+          {!hudState.spectating && !hudState.pickupPromptLabel && hudState.sheepMountPrompt && (
             <div className="absolute left-1/2 top-[56%] -translate-x-1/2 px-3.5 py-1.5 rounded bg-slate-950/90 border border-emerald-400/80 text-xs font-semibold text-emerald-200 whitespace-nowrap">
               [{keyBindings.pickup.label}] Monter sur le mouton
             </div>
@@ -3580,8 +3669,10 @@ export default function App() {
                       ? `Réglage actif${isGunKind ? ' · Clic droit Visée/Normal' : ''} · [${keyBindings.calibrate.label}] Fermer et reprendre la vue`
                       : hudState.adminUnlocked && hudState.calibratingProp
                         ? `Réglage de la taille actif · [${keyBindings.calibrate.label}] Fermer et reprendre la vue`
-                        : hudState.heldWeaponKind === 'drone'
-                          ? `Drone kamikaze · [Clic G] Activer le vol POV (60s)${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''} · [${keyBindings.drop.label}] Lâcher`
+                        : hudState.spectating
+                          ? `Spectateur libre · [${keyBindings.forward.label}/${keyBindings.backward.label}/${keyBindings.left.label}/${keyBindings.right.label} · ${keyBindings.jump.label} Monter · ${keyBindings.crouch.label} Descendre] · En attente de la manche suivante`
+                          : hudState.heldWeaponKind === 'drone'
+                            ? `Drone kamikaze · [Clic G] Activer le vol POV (30s)${hudState.slot1Label ? ` · [${keyBindings.slot1.label}] ${hudState.slot1Label}` : ''} · [${keyBindings.drop.label}] Lâcher`
                           : hudState.heldWeaponKind === 'knife'
                             ? `Couteau · [Clic G] Couper · ${hudState.slot2Label ? `[${keyBindings.slot2.label}] ${hudState.slot2Label}` : `[${keyBindings.slot2.label}] Mains vides · [${keyBindings.pickup.label}] Ramasser`}${hudState.adminUnlocked ? ` · [${keyBindings.calibrate.label}] Ajuster` : ''} · Échap Pause`
                             : hudState.heldWeaponKind === 'bomb'
@@ -4205,6 +4296,57 @@ export default function App() {
                       </div>
                     </div>
 
+                    {/* Active Room Parameters Summary */}
+                    {(() => {
+                      const roomCfg = hudState.multiplayer.config;
+                      const roomFmt = resolveRoomTeamFormat(roomCfg);
+                      const fmtText =
+                        roomFmt === 'symmetric'
+                          ? `Équipes symétriques (${Math.floor(roomCfg.maxPlayers / 2)}v${Math.floor(roomCfg.maxPlayers / 2)})`
+                          : roomFmt === 'asymmetric'
+                            ? 'Équipes asymétriques'
+                            : 'Chacun pour soi';
+                      const itemsSummary = roomCfg.randomItemsMode
+                        ? 'Aléatoire commun'
+                        : roomCfg.allowedItems.length === 0
+                          ? 'Aucun objet'
+                          : roomCfg.allowedItems.map((id) => ROOM_ITEM_LABELS[id] ?? id).join(', ');
+                      return (
+                        <div className="rounded bg-slate-900/90 border border-slate-800 p-2.5 space-y-1.5 text-[11px]">
+                          <div className="text-[10px] uppercase tracking-wider font-bold text-amber-300">
+                            Paramètres du salon
+                          </div>
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                            <div>
+                              <span className="text-slate-400 block text-[10px]">Mode</span>
+                              <span className="font-semibold text-slate-100">
+                                {PAUSE_MODE_LABELS[roomCfg.mode]}
+                                {roomCfg.customRules ? ' (Perso)' : ''}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block text-[10px]">Format</span>
+                              <span className="font-semibold text-sky-300">{fmtText}</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block text-[10px]">Carte</span>
+                              <span className="font-semibold text-emerald-300">{activeMapTitle}</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block text-[10px]">PV &amp; Durée</span>
+                              <span className="font-semibold text-amber-200">
+                                {roomCfg.maxPain} PV · {Math.round(roomCfg.roundDurationSec / 60)} min
+                              </span>
+                            </div>
+                          </div>
+                          <div className="text-[10px] text-slate-300 truncate" title={itemsSummary}>
+                            <span className="text-slate-400">Objets : </span>
+                            {itemsSummary}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
                         <span>
@@ -4221,19 +4363,19 @@ export default function App() {
                           return (
                             <div
                               key={p.id}
-                              className={`flex items-center justify-between px-3 py-1.5 rounded border text-xs ${
+                              className={`flex items-center justify-between gap-2 px-3 py-1.5 rounded border text-xs ${
                                 isSelf
                                   ? 'bg-emerald-950/40 border-emerald-600/60 text-slate-100'
                                   : 'bg-slate-900/90 border-slate-800 text-slate-200'
                               }`}
                             >
-                              <div className="flex items-center gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                                 <span
                                   className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/30"
                                   style={{ backgroundColor: skinOpt.accentHex }}
                                   title={skinOpt.label}
                                 />
-                                <span className="font-semibold">{p.name}</span>
+                                <span className="font-semibold truncate">{p.name}</span>
                                 {isHost && (
                                   <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] text-amber-300 font-semibold">
                                     Hôte
@@ -4244,8 +4386,32 @@ export default function App() {
                                     Vous
                                   </span>
                                 )}
+                                {!isHost &&
+                                  !isSelf &&
+                                  hudState.multiplayer.selfId === hudState.multiplayer.hostId && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleTransferHost(p.id)}
+                                        title={`Transférer le rôle d'hôte à ${p.name}`}
+                                        className="px-1.5 py-0.5 rounded bg-amber-500/15 hover:bg-amber-400/30 border border-amber-400/60 text-amber-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                                      >
+                                        <Star className="w-3 h-3 fill-amber-300" />
+                                        <span>Donner hôte</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleKickPlayer(p.id)}
+                                        title={`Expulser ${p.name} du salon`}
+                                        className="px-1.5 py-0.5 rounded bg-rose-950/80 hover:bg-rose-600/80 border border-rose-500/60 text-rose-200 hover:text-white text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                                      >
+                                        <UserX className="w-3 h-3" />
+                                        <span>Expulser</span>
+                                      </button>
+                                    </>
+                                  )}
                               </div>
-                              <div className="flex items-center gap-3 font-mono text-[11px]">
+                              <div className="flex items-center gap-3 font-mono text-[11px] shrink-0">
                                 <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold">
                                   {p.score}/{mpMatch.targetScore} pts
                                 </span>

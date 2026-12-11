@@ -11,6 +11,7 @@ import {
   getMaxPlayersForMode,
   getMaxPlayersForQueue,
   isTeamModeConfig,
+  resolveRoomTeamFormat,
   type KamikazeTeamSize,
   type LobbyChatMessage,
   type LobbyStatus,
@@ -25,6 +26,7 @@ import {
   type RoomConfigSuggestion,
   type RoomItemId,
   type RoundEndSummary,
+  type TeamFormat,
   type TeamId,
 } from './types';
 
@@ -162,7 +164,7 @@ export interface MultiplayerCallbacks {
 
 type TransportMode = 'unknown' | 'ws' | 'webrtc';
 
-const MAX_ROOM_PLAYERS = 10;
+const MAX_ROOM_PLAYERS = 12;
 const MAX_PLAYER_PAIN = 200;
 const RESPAWN_DELAY_MS = 2000;
 const TARGET_SCORE = 5;
@@ -171,6 +173,7 @@ const REPLAY_DURATION_MS = 4000;
 const SCOREBOARD_DURATION_MS = 4600;
 const MATCH_END_DURATION_MS = 6500;
 const LOADING_BARRIER_TIMEOUT_MS = 25000;
+const COUNTDOWN_DURATION_SEC = 5;
 const ELIM_RESOLUTION_WINDOW_MS = 280;
 const SIMULTANEOUS_ATTACK_GRACE_MS = 350;
 const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -190,6 +193,7 @@ export function createDefaultMatchState(): MultiplayerMatchState {
   return {
     roundNumber: 1,
     roundPhase: 'playing',
+    countdownSec: 0,
     targetScore: TARGET_SCORE,
     roundDurationSec: ROUND_DURATION_SEC,
     remainingSec: ROUND_DURATION_SEC,
@@ -232,31 +236,61 @@ function normalizeRoomConfig(raw: unknown, fallback?: RoomConfig): RoomConfig {
           ? Math.max(1, Math.min(5, Math.round(r.kamikazeTeamSize)))
           : base.kamikazeTeamSize ?? 5) as KamikazeTeamSize)
       : undefined;
-  const customTeamMode =
+  const modeDefaults = createDefaultRoomConfig(mode, kamikazeTeamSize ?? 5);
+  const customRules =
     mode === 'custom'
-      ? typeof r.customTeamMode === 'boolean'
-        ? r.customTeamMode
-        : Boolean(base.customTeamMode)
-      : undefined;
+      ? true
+      : typeof r.customRules === 'boolean'
+        ? r.customRules
+        : modeChanged
+          ? false
+          : Boolean(base.customRules);
+  const isFormatCustomizable = customRules || mode === 'custom' || mode === 'only_sheriff';
+  const defaultFormat = modeDefaults.teamFormat ?? 'ffa';
+  let teamFormat: TeamFormat;
+  if (!isFormatCustomizable) {
+    teamFormat = defaultFormat;
+  } else if (
+    r.teamFormat === 'ffa' ||
+    r.teamFormat === 'symmetric' ||
+    r.teamFormat === 'asymmetric'
+  ) {
+    teamFormat = r.teamFormat;
+  } else if (typeof r.customTeamMode === 'boolean') {
+    teamFormat = r.customTeamMode ? 'asymmetric' : 'ffa';
+  } else if (modeChanged) {
+    teamFormat = defaultFormat;
+  } else {
+    teamFormat = resolveRoomTeamFormat(base);
+  }
+  const customTeamMode = teamFormat !== 'ffa';
   const customKamikazeLoadout =
-    mode === 'custom'
+    mode === 'custom' || customRules
       ? typeof r.customKamikazeLoadout === 'boolean'
         ? r.customKamikazeLoadout
         : Boolean(base.customKamikazeLoadout)
       : undefined;
-  const modeDefaults = createDefaultRoomConfig(mode, kamikazeTeamSize ?? 5);
   const requestedCustomMax =
     typeof r.maxPlayers === 'number' && Number.isFinite(r.maxPlayers)
       ? r.maxPlayers
       : modeChanged
-        ? 10
+        ? modeDefaults.maxPlayers
         : base.maxPlayers;
-  const maxPlayers = getMaxPlayersForMode(mode, kamikazeTeamSize ?? 5, requestedCustomMax);
+  const maxPlayers = getMaxPlayersForMode(
+    mode,
+    kamikazeTeamSize ?? 5,
+    requestedCustomMax,
+    customRules,
+    teamFormat,
+  );
   const roundDurationSec = Math.round(clampFinite(r.roundDurationSec, 30, 900, base.roundDurationSec));
   const maxPain = Math.round(clampFinite(r.maxPain, 50, 500, base.maxPain));
 
   const mapId: MapId =
-    r.mapId === 'diningroom' || r.mapId === 'basketball' || r.mapId === 'squidgamemap'
+    r.mapId === 'diningroom' ||
+    r.mapId === 'basketball' ||
+    r.mapId === 'cuisine' ||
+    r.mapId === 'squidgamemap'
       ? r.mapId
       : modeChanged
         ? modeDefaults.mapId
@@ -275,6 +309,9 @@ function normalizeRoomConfig(raw: unknown, fallback?: RoomConfig): RoomConfig {
           validSet.has(item) && arr.indexOf(item) === idx,
       )
     : [...defaultItemFallback];
+  if (mode === 'only_sheriff' && !allowedItems.includes('nerfgun')) {
+    allowedItems.unshift('nerfgun');
+  }
   const activeItems = Array.isArray(r.activeItems)
     ? r.activeItems.filter(
         (item, idx, arr): item is RoomItemId =>
@@ -283,12 +320,18 @@ function normalizeRoomConfig(raw: unknown, fallback?: RoomConfig): RoomConfig {
     : randomItemsMode
       ? [...base.activeItems]
       : [...allowedItems];
+  if (mode === 'only_sheriff' && !activeItems.includes('nerfgun')) {
+    activeItems.unshift('nerfgun');
+  }
 
   const prevBombs =
     base.kamikazeBombs && base.kamikazeBombs.length > 0
       ? base.kamikazeBombs
       : BOMB_VARIANT_IDS;
-  const needBombPool = mode === 'kamikaze' || (mode === 'custom' && Boolean(customKamikazeLoadout));
+  const needBombPool =
+    mode === 'kamikaze' ||
+    ((mode === 'custom' || customRules) &&
+      (Boolean(customKamikazeLoadout) || allowedItems.includes('bomb')));
   const kamikazeBombs = needBombPool
     ? r.kamikazeBombs !== undefined
       ? normalizeBombPool(r.kamikazeBombs, prevBombs)
@@ -298,7 +341,9 @@ function normalizeRoomConfig(raw: unknown, fallback?: RoomConfig): RoomConfig {
   return {
     mode,
     ...(kamikazeTeamSize !== undefined ? { kamikazeTeamSize } : {}),
-    ...(customTeamMode !== undefined ? { customTeamMode } : {}),
+    teamFormat,
+    customTeamMode,
+    customRules,
     ...(customKamikazeLoadout !== undefined ? { customKamikazeLoadout } : {}),
     maxPlayers,
     roundDurationSec,
@@ -337,6 +382,7 @@ function normalizeMatchState(raw: unknown): MultiplayerMatchState {
   const r = raw as Partial<MultiplayerMatchState>;
   const phase =
     r.roundPhase === 'loading' ||
+    r.roundPhase === 'countdown' ||
     r.roundPhase === 'replay' ||
     r.roundPhase === 'scoreboard' ||
     r.roundPhase === 'match_end' ||
@@ -352,6 +398,10 @@ function normalizeMatchState(raw: unknown): MultiplayerMatchState {
         ? Math.max(1, Math.round(r.roundNumber))
         : 1,
     roundPhase: phase,
+    countdownSec:
+      typeof r.countdownSec === 'number' && Number.isFinite(r.countdownSec)
+        ? Math.max(0, Math.round(r.countdownSec))
+        : 0,
     targetScore:
       typeof r.targetScore === 'number' && Number.isFinite(r.targetScore)
         ? r.targetScore
@@ -497,6 +547,7 @@ export class MultiplayerClient {
   private guestConn: DataConnection | null = null;
   private hostRoomCode = '';
   private hostSelfId = '';
+  private hostLeaderId = '';
   private hostLobbyStatus: LobbyStatus = 'waiting';
   private hostConfig: RoomConfig = createDefaultRoomConfig('ffa');
   private hostPlayers = new Map<string, RemotePlayerSnapshot>();
@@ -509,11 +560,13 @@ export class MultiplayerClient {
   private hostHadMultiplayerMatch = false;
   private hostReadyPlayerIds = new Set<string>();
   private hostLoadingTimeout: number | null = null;
+  private hostCountdownInterval: number | null = null;
   private hostLoadingResetScores = true;
   private hostChatMessages: LobbyChatMessage[] = [];
   private hostChatStrikes = new Map<string, number>();
   private hostBannedPlayerIds = new Set<string>();
   private hostPendingSuggestion: RoomConfigSuggestion | null = null;
+  private hostLastSuggestChatAt = new Map<string, number>();
   private hostTimerInterval: number | null = null;
   private hostPhaseTimeout: number | null = null;
   private hostPendingElimTimer: number | null = null;
@@ -679,6 +732,11 @@ export class MultiplayerClient {
   public transferHost(targetPlayerId: string): void {
     if (!this.state.roomCode || !targetPlayerId) return;
     this.send({ type: 'room:transfer_host', targetPlayerId });
+  }
+
+  public kickPlayer(targetPlayerId: string): void {
+    if (!this.state.roomCode || !targetPlayerId) return;
+    this.send({ type: 'room:kick', targetPlayerId });
   }
 
   public suggestRoomConfig(config: Partial<RoomConfig>): void {
@@ -946,6 +1004,10 @@ export class MultiplayerClient {
       clearTimeout(this.hostLoadingTimeout);
       this.hostLoadingTimeout = null;
     }
+    if (this.hostCountdownInterval !== null) {
+      clearInterval(this.hostCountdownInterval);
+      this.hostCountdownInterval = null;
+    }
     if (this.hostPendingElimTimer !== null) {
       clearTimeout(this.hostPendingElimTimer);
       this.hostPendingElimTimer = null;
@@ -969,6 +1031,7 @@ export class MultiplayerClient {
     this.hostChatStrikes.clear();
     this.hostBannedPlayerIds.clear();
     this.hostPendingSuggestion = null;
+    this.hostLastSuggestChatAt.clear();
 
     if (this.guestConn) {
       try {
@@ -989,6 +1052,7 @@ export class MultiplayerClient {
     this.hostPlayers.clear();
     this.hostRoomCode = '';
     this.hostSelfId = '';
+    this.hostLeaderId = '';
     this.hostMatch = createDefaultMatchState();
     this.hostCarState = createDefaultHostCarState();
     this.hostSheepState = createDefaultHostSheepState();
@@ -1085,6 +1149,7 @@ export class MultiplayerClient {
 
       this.hostRoomCode = code;
       this.hostSelfId = id;
+      this.hostLeaderId = id;
       this.hostLobbyStatus = 'waiting';
       this.hostConfig = initialConfig
         ? normalizeRoomConfig(initialConfig, createDefaultRoomConfig('2v2'))
@@ -1211,7 +1276,11 @@ export class MultiplayerClient {
       }
       return;
     }
-    const teamCap = Math.max(1, Math.floor(this.hostConfig.maxPlayers / 2));
+    const format = resolveRoomTeamFormat(this.hostConfig);
+    const teamCap =
+      format === 'symmetric'
+        ? Math.max(1, Math.floor(this.hostConfig.maxPlayers / 2))
+        : Math.max(1, this.hostConfig.maxPlayers);
     let blueCount = 0;
     let redCount = 0;
     const unassigned: RemotePlayerSnapshot[] = [];
@@ -1339,6 +1408,7 @@ export class MultiplayerClient {
     this.hostMatch = {
       ...this.hostMatch,
       roundPhase: 'loading',
+      countdownSec: 0,
       roundDurationSec: this.hostConfig.roundDurationSec,
       remainingSec: this.hostConfig.roundDurationSec,
       roundSeed,
@@ -1364,7 +1434,7 @@ export class MultiplayerClient {
       ) {
         return;
       }
-      this.startHostRound(this.hostLoadingResetScores, true, false);
+      this.startHostCountdownPhase(this.hostLoadingResetScores, false);
     }, LOADING_BARRIER_TIMEOUT_MS);
   }
 
@@ -1378,13 +1448,105 @@ export class MultiplayerClient {
         clearTimeout(this.hostLoadingTimeout);
         this.hostLoadingTimeout = null;
       }
-      this.startHostRound(this.hostLoadingResetScores, true, false);
+      this.startHostCountdownPhase(this.hostLoadingResetScores, false);
       return;
     }
     this.broadcastHost({
       type: 'round:loading_progress',
       match: this.serializeHostMatchState(),
     });
+  }
+
+  private startHostCountdownPhase(
+    resetScores: boolean,
+    rerollSeed = true,
+  ): void {
+    this.clearHostMatchTimers();
+    this.syncHostTeams();
+    this.assignHostSpawnSlots();
+    for (const timer of this.hostRespawnTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.hostRespawnTimers.clear();
+    this.hostEliminatedAt.clear();
+
+    const roundSeed =
+      rerollSeed || !this.hostMatch.roundSeed
+        ? Math.max(1, Math.floor(Math.random() * 2147483646))
+        : this.hostMatch.roundSeed;
+    if (rerollSeed) {
+      this.hostConfig = {
+        ...this.hostConfig,
+        activeItems: resolveHostActiveItems(this.hostConfig, roundSeed),
+      };
+    }
+
+    for (const p of this.hostPlayers.values()) {
+      p.pain = 0;
+      p.maxPain = this.hostConfig.maxPain;
+      p.eliminated = false;
+      p.drivingCar = false;
+      p.drivingDrone = false;
+      p.ridingSheep = false;
+      if (resetScores) {
+        p.score = 0;
+        p.kills = 0;
+        p.deaths = 0;
+        p.headshots = 0;
+      }
+    }
+
+    this.hostCarState = createDefaultHostCarState();
+    this.hostSheepState = createDefaultHostSheepState();
+    this.hostMatch = {
+      ...this.hostMatch,
+      roundPhase: 'countdown',
+      countdownSec: COUNTDOWN_DURATION_SEC,
+      roundDurationSec: this.hostConfig.roundDurationSec,
+      remainingSec: this.hostConfig.roundDurationSec,
+      roundSeed,
+      lastRoundSummary: null,
+    };
+
+    this.broadcastHost({
+      type: 'round:countdown',
+      countdownSec: this.hostMatch.countdownSec,
+      config: this.hostConfig,
+      maxPlayers: this.hostConfig.maxPlayers,
+      match: this.serializeHostMatchState(),
+      players: Array.from(this.hostPlayers.values()).map((p) => ({ ...p })),
+    });
+
+    this.hostCountdownInterval = window.setInterval(() => {
+      if (
+        this.disposed ||
+        this.peerMode !== 'host' ||
+        this.hostLobbyStatus !== 'in_game' ||
+        this.hostMatch.roundPhase !== 'countdown'
+      ) {
+        if (this.hostCountdownInterval !== null) {
+          clearInterval(this.hostCountdownInterval);
+          this.hostCountdownInterval = null;
+        }
+        return;
+      }
+      this.hostMatch.countdownSec = Math.max(0, this.hostMatch.countdownSec - 1);
+      if (this.hostMatch.countdownSec <= 0) {
+        if (this.hostCountdownInterval !== null) {
+          clearInterval(this.hostCountdownInterval);
+          this.hostCountdownInterval = null;
+        }
+        this.startHostRound(resetScores, true, false);
+        return;
+      }
+      this.broadcastHost({
+        type: 'round:countdown',
+        countdownSec: this.hostMatch.countdownSec,
+        config: this.hostConfig,
+        maxPlayers: this.hostConfig.maxPlayers,
+        match: this.serializeHostMatchState(),
+      });
+    }, 1000);
   }
 
   private returnHostToWaitingLobby(reasonText?: string): void {
@@ -1417,13 +1579,14 @@ export class MultiplayerClient {
       ...this.hostMatch,
       roundNumber: 1,
       roundPhase: 'playing',
+      countdownSec: 0,
       roundDurationSec: this.hostConfig.roundDurationSec,
       remainingSec: this.hostConfig.roundDurationSec,
       lastRoundSummary: null,
     };
     this.broadcastHost({
       type: 'room:returned_to_lobby',
-      hostId: this.hostSelfId,
+      hostId: this.hostLeaderId,
       lobbyStatus: this.hostLobbyStatus,
       config: this.hostConfig,
       maxPlayers: this.hostConfig.maxPlayers,
@@ -1480,6 +1643,7 @@ export class MultiplayerClient {
     this.hostMatch = {
       ...this.hostMatch,
       roundPhase: 'playing',
+      countdownSec: 0,
       roundDurationSec: this.hostConfig.roundDurationSec,
       remainingSec: this.hostConfig.roundDurationSec,
       roundSeed,
@@ -1615,7 +1779,7 @@ export class MultiplayerClient {
       this.hostPhaseTimeout = null;
       if (this.disposed || this.peerMode !== 'host' || this.hostPlayers.size === 0) return;
       this.hostMatch.roundNumber += 1;
-      this.startHostRound(false, true);
+      this.startHostCountdownPhase(false, true);
     }, SCOREBOARD_DURATION_MS);
   }
 
@@ -1727,7 +1891,7 @@ export class MultiplayerClient {
           );
         } else {
           this.hostMatch.roundNumber += 1;
-          this.startHostRound(false, true);
+          this.startHostCountdownPhase(false, true);
         }
       }, scoreboardDurationMs);
     }, REPLAY_DURATION_MS);
@@ -1774,7 +1938,7 @@ export class MultiplayerClient {
       this.hostPhaseTimeout = null;
       if (this.disposed || this.peerMode !== 'host' || this.hostPlayers.size === 0) return;
       this.hostMatch.roundNumber += 1;
-      this.startHostRound(false, true);
+      this.startHostCountdownPhase(false, true);
     }, SCOREBOARD_DURATION_MS);
   }
 
@@ -1825,6 +1989,9 @@ export class MultiplayerClient {
         });
       }
     }
+    if (this.hostLeaderId === guestId) {
+      this.hostLeaderId = this.hostSelfId;
+    }
     if (this.hostPlayers.size < 2 && this.hostLobbyStatus === 'in_game') {
       this.clearHostMatchTimers();
       this.hostEliminatedAt.clear();
@@ -1832,6 +1999,7 @@ export class MultiplayerClient {
       this.hostMatch = {
         ...this.hostMatch,
         roundPhase: 'playing',
+        countdownSec: 0,
         roundDurationSec: this.hostConfig.roundDurationSec,
         remainingSec: this.hostConfig.roundDurationSec,
         lastRoundSummary: null,
@@ -1848,7 +2016,7 @@ export class MultiplayerClient {
     this.broadcastHost({
       type: 'player:left',
       playerId: guestId,
-      hostId: this.hostSelfId,
+      hostId: this.hostLeaderId,
       maxPlayers: this.hostConfig.maxPlayers,
       lobbyStatus: this.hostLobbyStatus,
       config: this.hostConfig,
@@ -1909,7 +2077,7 @@ export class MultiplayerClient {
         type: 'room:state',
         code: this.hostRoomCode,
         selfId: senderId,
-        hostId: this.hostSelfId,
+        hostId: this.hostLeaderId,
         maxPlayers: this.hostConfig.maxPlayers,
         lobbyStatus: this.hostLobbyStatus,
         config: this.hostConfig,
@@ -1924,10 +2092,11 @@ export class MultiplayerClient {
       this.broadcastHost(
         {
           type: 'player:joined',
-          hostId: this.hostSelfId,
+          hostId: this.hostLeaderId,
           maxPlayers: this.hostConfig.maxPlayers,
           lobbyStatus: this.hostLobbyStatus,
           config: this.hostConfig,
+          match: this.serializeHostMatchState(),
           player: { ...player },
           players: Array.from(this.hostPlayers.values()).map((p) => ({ ...p })),
         },
@@ -1973,7 +2142,7 @@ export class MultiplayerClient {
     if (!sender) return;
 
     if (msg.type === 'room:update_config') {
-      if (senderId !== this.hostSelfId || this.hostLobbyStatus !== 'waiting') return;
+      if (senderId !== this.hostLeaderId || this.hostLobbyStatus !== 'waiting') return;
       this.hostConfig = normalizeRoomConfig(msg.config, this.hostConfig);
       this.hostMatch = {
         ...this.hostMatch,
@@ -1997,27 +2166,72 @@ export class MultiplayerClient {
       return;
     }
 
+    if (msg.type === 'room:transfer_host') {
+      if (senderId !== this.hostLeaderId) return;
+      const targetId = typeof msg.targetPlayerId === 'string' ? msg.targetPlayerId : '';
+      const target = this.hostPlayers.get(targetId);
+      if (!target || target.id === senderId) return;
+      this.hostLeaderId = target.id;
+      this.broadcastHost({
+        type: 'room:host_transferred',
+        hostId: this.hostLeaderId,
+        players: Array.from(this.hostPlayers.values()).map((p) => ({ ...p })),
+      });
+      this.appendHostSystemChat(`${target.name} est maintenant l'hôte du salon.`);
+      return;
+    }
+
+    if (msg.type === 'room:kick') {
+      if (senderId !== this.hostLeaderId) return;
+      const targetId = typeof msg.targetPlayerId === 'string' ? msg.targetPlayerId : '';
+      const target = this.hostPlayers.get(targetId);
+      if (!target || target.id === senderId || target.id === this.hostSelfId) return;
+      const targetConn = this.hostConnections.get(targetId);
+      const targetName = target.name;
+      if (this.hostPendingSuggestion?.proposerId === targetId) {
+        this.hostPendingSuggestion = null;
+        this.broadcastHost({
+          type: 'room:suggestion_updated',
+          pendingSuggestion: null,
+        });
+      }
+      if (targetConn) {
+        this.sendToPeerConn(targetConn, {
+          type: 'room:kicked',
+          reason: "Vous avez été expulsé du salon par l'hôte.",
+        });
+      }
+      this.removeHostGuest(targetId);
+      this.appendHostSystemChat(`${targetName} a été expulsé du salon par l'hôte.`);
+      return;
+    }
+
     if (msg.type === 'room:suggest_config') {
-      if (senderId === this.hostSelfId || this.hostLobbyStatus !== 'waiting') return;
+      if (senderId === this.hostLeaderId || this.hostLobbyStatus !== 'waiting') return;
       const suggestedConfig = normalizeRoomConfig(msg.config, this.hostConfig);
+      const now = Date.now();
+      const lastChatAt = this.hostLastSuggestChatAt.get(sender.id) ?? 0;
       const suggestion: RoomConfigSuggestion = {
-        id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        id: `${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         proposerId: sender.id,
         proposerName: sender.name,
         config: suggestedConfig,
-        createdAt: Date.now(),
+        createdAt: now,
       };
       this.hostPendingSuggestion = suggestion;
       this.broadcastHost({
         type: 'room:suggestion_updated',
         pendingSuggestion: suggestion,
       });
-      this.appendHostSystemChat(`${sender.name} propose une modification des règles du salon.`);
+      if (now - lastChatAt > 12000) {
+        this.hostLastSuggestChatAt.set(sender.id, now);
+        this.appendHostSystemChat(`${sender.name} propose une modification des règles du salon.`);
+      }
       return;
     }
 
     if (msg.type === 'room:resolve_suggestion') {
-      if (senderId !== this.hostSelfId || this.hostLobbyStatus !== 'waiting' || !this.hostPendingSuggestion) {
+      if (senderId !== this.hostLeaderId || this.hostLobbyStatus !== 'waiting' || !this.hostPendingSuggestion) {
         return;
       }
       const accept = Boolean(msg.accept);
@@ -2066,7 +2280,11 @@ export class MultiplayerClient {
       if (this.hostLobbyStatus !== 'waiting' || !isTeamMode(this.hostConfig)) return;
       const requested = msg.team === 'blue' || msg.team === 'red' ? msg.team : null;
       if (!requested) return;
-      const teamCap = Math.max(1, Math.floor(this.hostConfig.maxPlayers / 2));
+      const format = resolveRoomTeamFormat(this.hostConfig);
+      const teamCap =
+        format === 'symmetric'
+          ? Math.max(1, Math.floor(this.hostConfig.maxPlayers / 2))
+          : Math.max(1, this.hostConfig.maxPlayers);
       const inTarget = Array.from(this.hostPlayers.values()).filter(
         (p) => p.team === requested && p.id !== sender.id,
       ).length;
@@ -2084,7 +2302,7 @@ export class MultiplayerClient {
     }
 
     if (msg.type === 'room:start_match') {
-      if (senderId !== this.hostSelfId) return;
+      if (senderId !== this.hostLeaderId) return;
       this.hostPendingSuggestion = null;
       this.hostLobbyStatus = 'in_game';
       this.hostHadMultiplayerMatch = this.hostPlayers.size >= 2;
@@ -2181,6 +2399,7 @@ export class MultiplayerClient {
         type: 'player:renamed',
         playerId: sender.id,
         name: sender.name,
+        players: Array.from(this.hostPlayers.values()).map((p) => ({ ...p })),
       });
       return;
     }
@@ -2191,6 +2410,7 @@ export class MultiplayerClient {
         type: 'player:skinned',
         playerId: sender.id,
         skin: sender.skin,
+        players: Array.from(this.hostPlayers.values()).map((p) => ({ ...p })),
       });
       return;
     }
@@ -2331,7 +2551,7 @@ export class MultiplayerClient {
     if (msg.type === 'sheep:event') {
       const event = typeof msg.event === 'string' ? msg.event.slice(0, 24) : '';
       if (event === 'batch_spawn') {
-        if (sender.id !== this.hostSelfId) return;
+        if (sender.id !== this.hostLeaderId) return;
         const rawEntries = Array.isArray(msg.entries) ? msg.entries : [];
         const cleanEntries: SheepBatchEntry[] = [];
         this.hostSheepState = createDefaultHostSheepState();
@@ -2413,7 +2633,7 @@ export class MultiplayerClient {
         return;
       }
       if (event === 'hide_all') {
-        if (sender.id !== this.hostSelfId) return;
+        if (sender.id !== this.hostLeaderId) return;
         this.hostSheepState = createDefaultHostSheepState();
         for (const p of this.hostPlayers.values()) p.ridingSheep = false;
         this.broadcastHost(
@@ -2970,7 +3190,9 @@ export class MultiplayerClient {
       const config = normalizeRoomConfig(msg.config, this.state.config);
       const maxPlayers = Number(msg.maxPlayers ?? config.maxPlayers);
       const lobbyStatus: LobbyStatus =
-        msg.lobbyStatus === 'in_game' ? 'in_game' : this.state.lobbyStatus;
+        msg.lobbyStatus === 'in_game' || msg.lobbyStatus === 'waiting'
+          ? msg.lobbyStatus
+          : this.state.lobbyStatus;
       const players = Array.isArray(msg.players)
         ? (msg.players as RemotePlayerSnapshot[])
         : this.state.players;
@@ -3065,6 +3287,36 @@ export class MultiplayerClient {
       return;
     }
 
+    if (msg.type === 'round:countdown') {
+      const config = msg.config
+        ? normalizeRoomConfig(msg.config, this.state.config)
+        : this.state.config;
+      const maxPlayers = Number(msg.maxPlayers ?? config.maxPlayers ?? this.state.maxPlayers);
+      const players = Array.isArray(msg.players)
+        ? (msg.players as RemotePlayerSnapshot[])
+        : this.state.players;
+      const match = msg.match
+        ? normalizeMatchState(msg.match)
+        : {
+            ...this.state.match,
+            roundPhase: 'countdown' as const,
+            countdownSec: Math.max(0, Math.round(Number(msg.countdownSec ?? 5))),
+          };
+      this.state = {
+        ...this.state,
+        lobbyStatus: 'in_game',
+        config,
+        maxPlayers,
+        players,
+        match,
+      };
+      if (Array.isArray(msg.players)) {
+        this.callbacks.onRosterSync(players, this.state.selfId);
+      }
+      this.callbacks.onStateChange({ ...this.state });
+      return;
+    }
+
     if (msg.type === 'room:returned_to_lobby') {
       const config = msg.config
         ? normalizeRoomConfig(msg.config, this.state.config)
@@ -3137,14 +3389,21 @@ export class MultiplayerClient {
       const nextConfig = msg.config
         ? normalizeRoomConfig(msg.config, this.state.config)
         : this.state.config;
+      const nextMatch = msg.match ? normalizeMatchState(msg.match) : this.state.match;
+      const nextLobbyStatus: LobbyStatus =
+        msg.lobbyStatus === 'in_game' || msg.lobbyStatus === 'waiting'
+          ? msg.lobbyStatus
+          : this.state.lobbyStatus;
       this.state = {
         ...this.state,
         hostId: typeof msg.hostId === 'string' ? msg.hostId : this.state.hostId,
         maxPlayers: Number(msg.maxPlayers ?? nextConfig.maxPlayers ?? this.state.maxPlayers),
-        lobbyStatus: msg.lobbyStatus === 'in_game' ? 'in_game' : this.state.lobbyStatus,
+        lobbyStatus: nextLobbyStatus,
         config: nextConfig,
         players: nextPlayers,
+        match: nextMatch,
       };
+      this.callbacks.onRosterSync(nextPlayers, this.state.selfId);
       this.callbacks.onRemoteState(player);
       this.callbacks.onStateChange({ ...this.state });
       return;
@@ -3159,11 +3418,15 @@ export class MultiplayerClient {
       const nextConfig = msg.config
         ? normalizeRoomConfig(msg.config, this.state.config)
         : this.state.config;
+      const nextLobbyStatus: LobbyStatus =
+        msg.lobbyStatus === 'in_game' || msg.lobbyStatus === 'waiting'
+          ? msg.lobbyStatus
+          : this.state.lobbyStatus;
       this.state = {
         ...this.state,
         hostId: typeof msg.hostId === 'string' ? msg.hostId : this.state.hostId,
         maxPlayers: Number(msg.maxPlayers ?? nextConfig.maxPlayers ?? this.state.maxPlayers),
-        lobbyStatus: msg.lobbyStatus === 'in_game' ? 'in_game' : this.state.lobbyStatus,
+        lobbyStatus: nextLobbyStatus,
         config: nextConfig,
         players: nextPlayers,
         match: nextMatch,
@@ -3176,11 +3439,15 @@ export class MultiplayerClient {
     if (msg.type === 'player:renamed') {
       const playerId = String(msg.playerId ?? '');
       const name = String(msg.name ?? '');
+      const nextPlayers = Array.isArray(msg.players)
+        ? (msg.players as RemotePlayerSnapshot[])
+        : this.state.players.map((p) => (p.id === playerId ? { ...p, name } : p));
       this.state = {
         ...this.state,
-        players: this.state.players.map((p) => (p.id === playerId ? { ...p, name } : p)),
+        players: nextPlayers,
       };
-      const found = this.state.players.find((p) => p.id === playerId);
+      this.callbacks.onRosterSync(nextPlayers, this.state.selfId);
+      const found = nextPlayers.find((p) => p.id === playerId);
       if (found && playerId !== this.state.selfId) {
         this.callbacks.onRemoteState(found);
       }
@@ -3191,11 +3458,15 @@ export class MultiplayerClient {
     if (msg.type === 'player:skinned') {
       const playerId = String(msg.playerId ?? '');
       const skin = normalizeSkinId(typeof msg.skin === 'string' ? msg.skin : undefined);
+      const nextPlayers = Array.isArray(msg.players)
+        ? (msg.players as RemotePlayerSnapshot[])
+        : this.state.players.map((p) => (p.id === playerId ? { ...p, skin } : p));
       this.state = {
         ...this.state,
-        players: this.state.players.map((p) => (p.id === playerId ? { ...p, skin } : p)),
+        players: nextPlayers,
       };
-      const found = this.state.players.find((p) => p.id === playerId);
+      this.callbacks.onRosterSync(nextPlayers, this.state.selfId);
+      const found = nextPlayers.find((p) => p.id === playerId);
       if (found && playerId !== this.state.selfId) {
         this.callbacks.onRemoteState(found);
       }

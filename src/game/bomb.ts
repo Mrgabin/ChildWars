@@ -1,5 +1,11 @@
 import * as THREE from 'three';
 import { loadCachedGltf } from './assetCache';
+import {
+  cloneObjectHierarchyIterative,
+  computeIterativeBox3,
+  optimizeObjectMaterialsAndTextures,
+  traverseIterative,
+} from './gltfUtils';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
 import {
@@ -142,7 +148,8 @@ export class BombProp {
       const { gltf, fromCache } = await loadCachedGltf(bombUrl);
       const raw = gltf.scene;
 
-      raw.traverse((child) => {
+      optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
+      traverseIterative(raw, (child) => {
         if ((child as THREE.Mesh).isMesh) {
           const mesh = child as THREE.Mesh;
           mesh.castShadow = !isSoftwareGl;
@@ -155,12 +162,6 @@ export class BombProp {
             if (/outline/i.test(m.name)) {
               isToonOutline = true;
             }
-            const std = m as THREE.MeshStandardMaterial;
-            if (std.map) {
-              std.map.anisotropy = Math.min(4, maxAnisotropy);
-              std.map.needsUpdate = true;
-            }
-            std.needsUpdate = true;
           }
           mesh.userData.__isToonOutline = isToonOutline;
           if (!isToonOutline && !mesh.geometry.attributes.normal) {
@@ -169,8 +170,7 @@ export class BombProp {
         }
       });
 
-      raw.updateMatrixWorld(true);
-      const box = new THREE.Box3().setFromObject(raw);
+      const box = computeIterativeBox3(raw);
       const size = box.getSize(new THREE.Vector3());
       const center = box.getCenter(new THREE.Vector3());
       const maxDim = Math.max(size.x, size.y, size.z, 0.001);
@@ -240,9 +240,9 @@ export class BombProp {
     proto: { templateScene: THREE.Group; outlineMat: THREE.ShaderMaterial; fromCache: boolean },
     isSoftwareGl: boolean,
   ): void {
-    const raw = proto.templateScene.clone(true);
+    const raw = cloneObjectHierarchyIterative(proto.templateScene);
     const outlineCandidates: THREE.Mesh[] = [];
-    raw.traverse((child) => {
+    traverseIterative(raw, (child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
         mesh.castShadow = !isSoftwareGl && !this.isOneShot;
@@ -348,9 +348,9 @@ export class BombProp {
     const proto = await BombProp.getOrLoadPrototype(maxAnisotropy, isSoftwareGl);
     bomb.loadedFromCache = proto.fromCache;
 
-    const raw = proto.templateScene.clone(true);
+    const raw = cloneObjectHierarchyIterative(proto.templateScene);
     const outlineCandidates: THREE.Mesh[] = [];
-    raw.traverse((child) => {
+    traverseIterative(raw, (child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
         mesh.castShadow = !isSoftwareGl;

@@ -97,6 +97,7 @@ export class SoundEngine {
   private lastNerfShootIndex = -1;
   private unlocked = false;
   private ambientDesired = false;
+  private currentMapId: MapId = 'diningroom';
   private pendingWhistle = false;
   private disposed = false;
   private currentMode: MovementAudioMode = 'idle';
@@ -109,11 +110,15 @@ export class SoundEngine {
   private decodingUrls = new Set<string>();
   private musicCached = false;
 
-  private activeSfxUrls: string[] = [...CORE_SFX_URLS];
+  private activeSfxUrls: string[] = [...CORE_SFX_URLS, familyDinnerUrl];
+
+  private activeAmbientSource: AudioBufferSourceNode | null = null;
+  private activeAmbientGain: GainNode | null = null;
 
   private activeMoveSource: AudioBufferSourceNode | null = null;
   private activeMoveGain: GainNode | null = null;
   private activeMoveMode: MovementAudioMode = 'idle';
+  private moveSyncToken = 0;
 
   private carMotorOsc: OscillatorNode | null = null;
   private carMotorSubOsc: OscillatorNode | null = null;
@@ -151,8 +156,15 @@ export class SoundEngine {
     allowWoodgun?: boolean;
     allowNerfgun?: boolean;
     allowBomb?: boolean;
+    mapId?: MapId;
   }): Promise<{ fromCacheCount: number; totalCount: number }> {
+    if (opts?.mapId) {
+      this.setMapId(opts.mapId);
+    }
     const urls = [...CORE_SFX_URLS];
+    if (this.currentMapId === 'diningroom') {
+      urls.push(familyDinnerUrl);
+    }
     if (opts?.allowWatergun) urls.push(...WATERGUN_SFX_URLS);
     if (opts?.allowWoodgun) urls.push(...WOODGUN_SFX_URLS);
     if (opts?.allowNerfgun) urls.push(...NERFGUN_SFX_URLS);
@@ -164,6 +176,15 @@ export class SoundEngine {
       if (hit) fromCacheCount++;
     }
     return { fromCacheCount, totalCount: urls.length };
+  }
+
+  public setMapId(mapId: MapId): void {
+    this.currentMapId = mapId;
+    if (mapId === 'diningroom' && !this.activeSfxUrls.includes(familyDinnerUrl)) {
+      this.activeSfxUrls.push(familyDinnerUrl);
+      void this.prefetchRawBytes(familyDinnerUrl);
+    }
+    this.syncAmbientPlayback();
   }
 
   public warmMusicCacheInBackground(): void {
@@ -216,7 +237,13 @@ export class SoundEngine {
       if (!this.disposed) {
         this.decodedBuffers.set(url, decoded);
         this.rawBuffers.delete(url);
-        if (this.activeMoveMode === this.currentMode && this.currentMode !== 'idle' && !this.activeMoveSource) {
+        if (url === familyDinnerUrl) {
+          this.syncAmbientPlayback();
+        } else if (
+          this.currentMode !== 'idle' &&
+          this.activeMoveMode === this.currentMode &&
+          !this.activeMoveSource
+        ) {
           this.syncMovementLoop();
         }
       }
@@ -243,6 +270,13 @@ export class SoundEngine {
   public setVolumes(next: AudioVolumes): void {
     this.volumes = { ...next };
     this.applyTrackVolume(this.ambientAudio, this.volumes.ambiance);
+    if (this.activeAmbientGain && this.sfxCtx) {
+      this.activeAmbientGain.gain.setTargetAtTime(
+        Math.max(0, Math.min(2.4, this.volumes.ambiance * 2.2)),
+        this.sfxCtx.currentTime,
+        0.03,
+      );
+    }
     for (const el of this.musicTracks) {
       this.applyTrackVolume(el, this.volumes.musique);
     }
@@ -284,31 +318,89 @@ export class SoundEngine {
     }
   }
 
+  private stopWebAudioAmbient(): void {
+    if (this.activeAmbientSource) {
+      try {
+        this.activeAmbientSource.stop();
+        this.activeAmbientSource.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.activeAmbientSource = null;
+    }
+    if (this.activeAmbientGain) {
+      try {
+        this.activeAmbientGain.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.activeAmbientGain = null;
+    }
+  }
+
+  private syncAmbientPlayback(): void {
+    const shouldPlayDiningAmbient =
+      !this.disposed && this.ambientDesired && this.currentMapId === 'diningroom';
+
+    if (!shouldPlayDiningAmbient) {
+      this.stopWebAudioAmbient();
+      this.pauseTrack(this.ambientAudio);
+      return;
+    }
+
+    const ctx = this.sfxCtx;
+    const buf = this.decodedBuffers.get(familyDinnerUrl);
+    if (ctx && buf && ctx.state === 'running') {
+      this.pauseTrack(this.ambientAudio);
+      if (!this.activeAmbientSource) {
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.loop = true;
+        const gain = ctx.createGain();
+        // Parents.DiningRoom.wav sits at -30.6 dB mean vs -15.5 dB music; boost gently so DiningRoom ambiance stays audible
+        gain.gain.setValueAtTime(
+          Math.max(0, Math.min(2.4, this.volumes.ambiance * 2.2)),
+          ctx.currentTime,
+        );
+        src.connect(gain);
+        gain.connect(ctx.destination);
+        src.start(0);
+        this.activeAmbientSource = src;
+        this.activeAmbientGain = gain;
+      } else if (this.activeAmbientGain) {
+        this.activeAmbientGain.gain.setTargetAtTime(
+          Math.max(0, Math.min(2.4, this.volumes.ambiance * 2.2)),
+          ctx.currentTime,
+          0.03,
+        );
+      }
+      return;
+    }
+
+    if (this.ambientAudio && this.ambientAudio.paused) {
+      const p = this.ambientAudio.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {});
+      }
+    }
+  }
+
   public setAmbientPlaying(active: boolean): void {
     this.ambientDesired = active;
+    this.syncAmbientPlayback();
     if (active) {
-      if (this.ambientAudio && this.ambientAudio.paused) {
-        const p = this.ambientAudio.play();
-        if (p && typeof p.catch === 'function') {
-          p.catch(() => {});
-        }
-      }
       if (!this.currentMusic) {
         this.startRandomMusic();
       } else if (this.currentMusic.paused) {
         this.playTrack(this.currentMusic);
       }
     } else {
-      this.pauseTrack(this.ambientAudio);
       this.pauseTrack(this.currentMusic);
     }
   }
 
   public unlock(): void {
     if (this.ambientDesired) {
-      if (this.ambientAudio && this.ambientAudio.paused) {
-        this.playTrack(this.ambientAudio);
-      }
       if (!this.currentMusic) {
         this.startRandomMusic();
       } else if (this.currentMusic.paused) {
@@ -322,6 +414,16 @@ export class SoundEngine {
         if (!this.decodedBuffers.has(url)) {
           void this.decodeCachedUrl(url);
         }
+      }
+      if (ctx.state === 'running') {
+        this.syncAmbientPlayback();
+      } else {
+        ctx
+          .resume()
+          .then(() => {
+            if (!this.disposed) this.syncAmbientPlayback();
+          })
+          .catch(() => {});
       }
       if (this.pendingWhistle) {
         if (ctx.state === 'running') {
@@ -339,9 +441,12 @@ export class SoundEngine {
             .catch(() => {});
         }
       }
-    } else if (this.pendingWhistle) {
-      this.pendingWhistle = false;
-      this.playWhistle();
+    } else {
+      this.syncAmbientPlayback();
+      if (this.pendingWhistle) {
+        this.pendingWhistle = false;
+        this.playWhistle();
+      }
     }
 
     if (this.unlocked) return;
@@ -435,14 +540,17 @@ export class SoundEngine {
   }
 
   private syncMovementLoop(): void {
-    if (!this.unlocked || this.disposed) return;
-    const mode = this.currentMode;
-
+    const token = ++this.moveSyncToken;
     this.stopWebAudioMovement();
     this.pauseTrack(this.fallbackWalkAudio);
     this.pauseTrack(this.fallbackSprintAudio);
     this.pauseTrack(this.fallbackCrouchAudio);
 
+    if (!this.unlocked || this.disposed) {
+      this.activeMoveMode = 'idle';
+      return;
+    }
+    const mode = this.currentMode;
     this.activeMoveMode = mode;
     if (mode === 'idle') return;
 
@@ -471,13 +579,25 @@ export class SoundEngine {
         : mode === 'sprint'
           ? this.fallbackSprintAudio
           : this.fallbackCrouchAudio;
-    this.playTrack(fallbackEl);
+    if (!fallbackEl) return;
+    const p = fallbackEl.play();
+    if (p && typeof p.then === 'function') {
+      p.then(() => {
+        if (this.disposed || token !== this.moveSyncToken || this.currentMode !== mode) {
+          fallbackEl.pause();
+          fallbackEl.currentTime = 0;
+        }
+      }).catch(() => {});
+    }
   }
 
   public updateMovementAudio(mode: MovementAudioMode): void {
     if (mode === this.currentMode) return;
     this.currentMode = mode;
-    if (!this.unlocked) return;
+    if (!this.unlocked) {
+      if (mode === 'idle') this.stopMovement();
+      return;
+    }
     this.syncMovementLoop();
   }
 
@@ -1176,6 +1296,7 @@ export class SoundEngine {
   }
 
   public stopMovement(): void {
+    this.moveSyncToken++;
     this.currentMode = 'idle';
     this.activeMoveMode = 'idle';
     this.stopWebAudioMovement();
@@ -1200,13 +1321,18 @@ export class SoundEngine {
   }
 
   private pauseTrack(el: HTMLAudioElement | null): void {
-    if (!el || el.paused) return;
-    el.pause();
+    if (!el) return;
+    try {
+      el.pause();
+    } catch {
+      // Ignore
+    }
   }
 
   public dispose(): void {
     this.disposed = true;
     this.stopAll();
+    this.stopWebAudioAmbient();
     const all: (HTMLAudioElement | null)[] = [
       this.ambientAudio,
       ...this.musicTracks,

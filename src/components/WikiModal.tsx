@@ -27,8 +27,8 @@ const WEAPON_ENTRIES: WikiEntry[] = [
     accent: '#a78bfa',
     summary:
       'Arme de mêlée rapide toujours disponible en emplacement 1 (sauf en mode Kamikaze ou Only Sheriff). Idéale au contact ou pour finir un adversaire affaibli.',
-    stats: ['28 dégâts au corps', '65 dégâts à la tête', 'Délai d’attaque : 0,26 s'],
-    tips: 'Dégâts ajustés sous la barre des 45 PV au corps à corps pour laisser une marge de réaction en duel.',
+    stats: ['22 dégâts au corps', '52 dégâts à la tête', 'Délai d’attaque : 0,26 s'],
+    tips: 'Dégâts calibrés à 22 / 52 en duel pour privilégier l’esquive, le placement et la précision à la tête.',
   },
   {
     id: 'woodgun',
@@ -89,14 +89,14 @@ const SPECIAL_ITEM_ENTRIES: WikiEntry[] = [
     tag: 'Mode 1v1 & Salons Custom',
     accent: '#22d3ee',
     summary:
-      'Objet tactique rare permettant de prendre le contrôle d’un drone volant en vue embarquée (POV) pendant 60 secondes maximum.',
+      'Objet tactique rare permettant de prendre le contrôle d’un drone volant en vue embarquée (POV) pendant 30 secondes maximum, avec délai de réapparition au sol de 25 s après usage.',
     stats: [
-      'Activation : Clic gauche (personnage masqué & invincible)',
+      'Activation : Clic gauche (corps invisible & invincible)',
       'Vol libre 6 directions (avant/arrière/gauche/droite/haut/bas)',
       'Détonation manuelle : touche [B] (ou Clic gauche)',
-      'Expiration à 60 s : disparaît sans explosion ni dégât',
+      'Expiration à 30 s : disparaît sans explosion · Cooldown sol 25 s',
     ],
-    tips: 'Pendant le vol, votre personnage disparaît temporairement de la carte. Déclenchez l’explosion près de votre adversaire avant la fin du chrono !',
+    tips: 'Pendant le vol, votre personnage disparaît complètement de la carte. Déclenchez l’explosion près de votre adversaire avant la fin des 30 secondes !',
   },
   {
     id: 'minicar',
@@ -123,23 +123,23 @@ const SPECIAL_ITEM_ENTRIES: WikiEntry[] = [
 const MODE_ENTRIES: WikiEntry[] = [
   {
     id: 'classic',
-    name: 'Classique (1v1, 2v2, 3v3 & Chacun pour soi)',
+    name: 'Classique (1v1 à 5v5 & Chacun pour soi)',
     tag: 'Arsenal complet · Public ou Entre amis',
     accent: '#fbbf24',
     summary:
-      'Affrontements dynamiques avec toutes les armes, objets spéciaux et montures. Créez un salon entre amis, invitez votre groupe puis lancez en Public (même équipe conservée) ou en Privé.',
-    stats: ['2 à 6 joueurs', 'Tirage commun synchronisé en mode aléatoire', 'Caméra POV du vainqueur en fin de manche'],
-    tips: 'Depuis un salon entre amis, vous pouvez passer en Mode Custom à tout moment pour modifier chaque règle.',
+      'Affrontements dynamiques avec toutes les armes, objets spéciaux et montures sur Salle à manger, Terrain Basketball ou Cuisine. Créez un salon entre amis puis lancez en Public ou en Privé avec décompte de 5 s et Mode Spectateur libre en vol.',
+    stats: ['2 à 10 joueurs (effectifs pairs ou impairs)', 'Cartes : Salle à manger, Basketball, Cuisine', 'Décompte 5 s & Caméra Spectateur libre'],
+    tips: 'En cas d’élimination alors que des survivants combattent encore, explorez la carte librement en vue spectateur sans bruit !',
   },
   {
     id: 'only_sheriff',
     name: 'Only Sheriff',
-    tag: 'Pistolet Nerf exclusif',
+    tag: 'Pistolet Nerf exclusif · 100% Custom en salon',
     accent: '#f59e0b',
     summary:
-      'Duel tendu où chaque participant démarre et reste équipé uniquement du Pistolet Nerf en emplacement 1.',
-    stats: ['2 joueurs en file rapide (ou salon)', 'Pistolet Nerf personnel verrouillé', 'Précision & visée décisives'],
-    tips: 'Travaillez vos déplacements latéraux et votre visée à la tête avec le Pistolet Nerf pour l’emporter.',
+      'Duel tendu où chaque joueur démarre avec le Pistolet Nerf en emplacement 1. En salon entre amis, le mode est désormais 100 % personnalisable jusqu’à 10 joueurs (5v5) avec choix libre de la carte et des objets additionnels.',
+    stats: ['2 joueurs en file rapide (4 cartes)', 'Jusqu’à 10 joueurs (5v5) et 100 % custom en salon', 'Pistolet Nerf personnel verrouillé'],
+    tips: 'En salon privé, activez des objets bonus, choisissez la Cuisine ou passez en 5v5 tout en gardant le Nerf obligatoire.',
   },
   {
     id: 'kamikaze',
@@ -147,7 +147,7 @@ const MODE_ENTRIES: WikiEntry[] = [
     tag: '20 bombes · Nerf [1] + Bombes [2]',
     accent: '#fb7185',
     summary:
-      'Mode explosif en équipes sur Squid Game (ou toute carte en custom). Pistolet Nerf en [1], 3 bombes de départ en [2] et largage automatique toutes les 7 secondes.',
+      'Mode explosif en équipes sur Squid Game en file rapide (ou toute carte en salon custom). Pistolet Nerf en [1], 3 bombes de départ en [2] et largage automatique toutes les 7 secondes.',
     stats: ['Inventaire séparé Nerf / Bombes', 'Jusqu’à 20 variantes de bombes', 'Compatible Grenade piégée'],
     tips: 'Utilisez la molette ou [R] sur l’emplacement bombes pour choisir la bonne variante avant de dégoupiller.',
   },
@@ -157,9 +157,9 @@ const MODE_ENTRIES: WikiEntry[] = [
     tag: 'Mode de jeu sur mesure dans les salons',
     accent: '#a78bfa',
     summary:
-      'Dans les salons entre amis, le Mode Custom permet de tout régler librement : format (Équipes ou Chacun pour soi), nombre de joueurs (2 à 10), carte, PV, durée, arsenal Kamikaze, bombes et tous les objets dont le Mouton montable et la Grenade piégée.',
-    stats: ['Salon persistant après la partie', 'Chat textuel public & modération intégrés', 'Propositions de règles par les invités'],
-    tips: 'En quittant une partie depuis un salon entre amis, vous revenez directement dans le salon avec tout votre groupe !',
+      'Dans les salons entre amis, tout est personnalisable en temps réel : format (Équipes asymétriques acceptées ou Chacun pour soi), effectifs pairs ou impairs (2 à 10), cartes dont la Cuisine, PV, durée, arsenal Kamikaze, bombes et monture Mouton.',
+    stats: ['Salon persistant · Pseudo & skin modifiables sur place', 'Chat public [Entrée] & transfert d’hôte (Étoile)', 'Équipes impaires / asymétriques autorisées'],
+    tips: 'Le bouton étoile permet à l’hôte de transférer ses droits à un ami, en salon comme depuis le menu Pause !',
   },
 ];
 

@@ -1,5 +1,11 @@
 import * as THREE from 'three';
 import { loadCachedGltf } from './assetCache';
+import {
+  cloneObjectHierarchyIterative,
+  optimizeObjectMaterialsAndTextures,
+  traverseIterative,
+  updateWorldMatricesIterative,
+} from './gltfUtils';
 import type { BombProp } from './bomb';
 import type { RandomProp, RandomPropManager } from './props';
 import type { RemotePlayerHit, RemotePlayerManager } from './remotePlayers';
@@ -57,7 +63,8 @@ export class ToothpickSystem {
     const disposables: { dispose: () => void }[] = [];
 
     const sourceMeshes: THREE.Mesh[] = [];
-    raw.traverse((child) => {
+    optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
+    traverseIterative(raw, (child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
         mesh.castShadow = false;
@@ -69,10 +76,7 @@ export class ToothpickSystem {
         for (const m of mats) {
           if (!m) continue;
           const std = m as THREE.MeshStandardMaterial;
-          if (std.map) {
-            std.map.anisotropy = Math.min(4, maxAnisotropy);
-            std.map.needsUpdate = true;
-          } else {
+          if (!std.map) {
             // Natural warm birch wood tint when toothpick GLB uses flat initialShadingGroup
             std.color.setHex(0xe5c185);
             std.roughness = 0.65;
@@ -84,7 +88,7 @@ export class ToothpickSystem {
     });
 
     // Measure actual world-space vertices to find true principal axis (since GLB may be diagonal/rotated)
-    raw.updateMatrixWorld(true);
+    updateWorldMatricesIterative(raw);
     const box = new THREE.Box3();
     const centroid = new THREE.Vector3();
     let totalVerts = 0;
@@ -185,7 +189,7 @@ export class ToothpickSystem {
       }
     }
 
-    const mesh = this.prototype.clone(true);
+    const mesh = cloneObjectHierarchyIterative(this.prototype);
     mesh.position.copy(origin);
     _lookTarget.copy(origin).add(direction);
     mesh.lookAt(_lookTarget);
@@ -218,7 +222,7 @@ export class ToothpickSystem {
       const startPos = origin.clone().addScaledVector(dir, 0.12);
       const speed = 18 + Math.random() * 16;
 
-      const mesh = this.prototype.clone(true);
+      const mesh = cloneObjectHierarchyIterative(this.prototype);
       mesh.position.copy(startPos);
       _lookTarget.copy(startPos).add(dir);
       mesh.lookAt(_lookTarget);

@@ -7,12 +7,13 @@ import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import { createSeededRng } from './src/game/rng';
 import { CHAT_BAN_STRIKE_LIMIT, checkProfanity } from './src/game/profanityFilter';
+import { pickPublicMatchmakingMap } from './src/game/types';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const MAX_ROOM_PLAYERS = 10;
+const MAX_ROOM_PLAYERS = 12;
 const DEFAULT_MAX_PAIN = 200;
 const RESPAWN_DELAY_MS = 2000;
 const TARGET_SCORE = 5;
@@ -21,11 +22,12 @@ const REPLAY_DURATION_MS = 4000;
 const SCOREBOARD_DURATION_MS = 4600;
 const MATCH_END_DURATION_MS = 6500;
 const LOADING_BARRIER_TIMEOUT_MS = 25000;
+const COUNTDOWN_DURATION_SEC = 5;
 
 const ELIM_RESOLUTION_WINDOW_MS = 280;
 const SIMULTANEOUS_ATTACK_GRACE_MS = 350;
 
-type RoundPhase = 'loading' | 'playing' | 'replay' | 'scoreboard' | 'match_end';
+type RoundPhase = 'loading' | 'countdown' | 'playing' | 'replay' | 'scoreboard' | 'match_end';
 type MatchMode =
   | '1v1'
   | '2v2'
@@ -49,7 +51,8 @@ type QueueMode =
   | 'kamikaze_4v4'
   | 'kamikaze_5v5';
 type TeamId = 'blue' | 'red';
-type MapId = 'diningroom' | 'basketball' | 'squidgamemap';
+type TeamFormat = 'ffa' | 'symmetric' | 'asymmetric';
+type MapId = 'diningroom' | 'basketball' | 'cuisine' | 'squidgamemap';
 type LobbyStatus = 'waiting' | 'in_game';
 type RoomItemId =
   | 'watergun'
@@ -108,7 +111,9 @@ const ALL_BOMB_VARIANT_IDS: string[] = [
 interface RoomConfig {
   mode: MatchMode;
   kamikazeTeamSize?: KamikazeTeamSize;
+  teamFormat?: TeamFormat;
   customTeamMode?: boolean;
+  customRules?: boolean;
   customKamikazeLoadout?: boolean;
   maxPlayers: number;
   roundDurationSec: number;
@@ -120,16 +125,48 @@ interface RoomConfig {
   kamikazeBombs?: string[];
 }
 
+function resolveTeamFormat(
+  config: Pick<RoomConfig, 'mode' | 'teamFormat' | 'customTeamMode'>,
+): TeamFormat {
+  if (
+    config.teamFormat === 'ffa' ||
+    config.teamFormat === 'symmetric' ||
+    config.teamFormat === 'asymmetric'
+  ) {
+    return config.teamFormat;
+  }
+  if (config.mode === '2v2' || config.mode === '3v3' || config.mode === 'kamikaze') {
+    return 'symmetric';
+  }
+  if (config.customTeamMode) {
+    return 'asymmetric';
+  }
+  return 'ffa';
+}
+
 function getMaxPlayersForMode(
   mode: MatchMode,
   kamikazeTeamSize: KamikazeTeamSize = 5,
   customMaxPlayers = 10,
+  customRules = false,
+  teamFormat?: TeamFormat,
 ): number {
+  const clampCustomizable = (raw: number): number => {
+    const clamped = Math.max(2, Math.min(MAX_ROOM_PLAYERS, Math.round(raw || 2)));
+    if (teamFormat === 'symmetric') {
+      return Math.max(2, Math.min(MAX_ROOM_PLAYERS, Math.floor(clamped / 2) * 2));
+    }
+    return clamped;
+  };
+  if (customRules) {
+    return clampCustomizable(customMaxPlayers);
+  }
   switch (mode) {
     case '1v1':
     case '1v1_knife':
-    case 'only_sheriff':
       return 2;
+    case 'only_sheriff':
+      return clampCustomizable(customMaxPlayers);
     case '2v2':
       return 4;
     case '3v3':
@@ -139,11 +176,14 @@ function getMaxPlayersForMode(
     case 'kamikaze':
       return Math.max(2, Math.min(10, kamikazeTeamSize * 2));
     case 'custom':
-      return Math.max(2, Math.min(10, Math.round(customMaxPlayers)));
+      return clampCustomizable(customMaxPlayers);
   }
 }
 
 function getMaxPlayersForQueue(queueMode: QueueMode): number {
+  if (queueMode === 'only_sheriff') {
+    return 2;
+  }
   if (queueMode.startsWith('kamikaze_')) {
     const n = Number(queueMode.split('_')[1]?.[0] ?? 5);
     return Math.max(2, Math.min(10, n * 2));
@@ -185,6 +225,9 @@ function createDefaultRoomConfig(
   if (mode === '1v1_knife') {
     return {
       mode,
+      teamFormat: 'ffa',
+      customTeamMode: false,
+      customRules: false,
       maxPlayers: 2,
       roundDurationSec: DEFAULT_ROUND_DURATION_SEC,
       maxPain: DEFAULT_MAX_PAIN,
@@ -197,7 +240,10 @@ function createDefaultRoomConfig(
   if (mode === 'only_sheriff') {
     return {
       mode,
-      maxPlayers: 2,
+      teamFormat: 'ffa',
+      customTeamMode: false,
+      customRules: false,
+      maxPlayers: 10,
       roundDurationSec: DEFAULT_ROUND_DURATION_SEC,
       maxPain: DEFAULT_MAX_PAIN,
       mapId: 'diningroom',
@@ -211,6 +257,9 @@ function createDefaultRoomConfig(
     return {
       mode,
       kamikazeTeamSize: clampedSize,
+      teamFormat: 'symmetric',
+      customTeamMode: true,
+      customRules: false,
       maxPlayers: clampedSize * 2,
       roundDurationSec: DEFAULT_ROUND_DURATION_SEC,
       maxPain: DEFAULT_MAX_PAIN,
@@ -224,7 +273,9 @@ function createDefaultRoomConfig(
   if (mode === 'custom') {
     return {
       mode: 'custom',
+      teamFormat: 'ffa',
       customTeamMode: false,
+      customRules: true,
       customKamikazeLoadout: false,
       maxPlayers: 10,
       roundDurationSec: DEFAULT_ROUND_DURATION_SEC,
@@ -236,8 +287,12 @@ function createDefaultRoomConfig(
       kamikazeBombs: [...ALL_BOMB_VARIANT_IDS],
     };
   }
+  const defaultTeam = mode === '2v2' || mode === '3v3';
   return {
     mode,
+    teamFormat: defaultTeam ? 'symmetric' : 'ffa',
+    customTeamMode: defaultTeam,
+    customRules: false,
     maxPlayers: getMaxPlayersForMode(mode),
     roundDurationSec: DEFAULT_ROUND_DURATION_SEC,
     maxPain: DEFAULT_MAX_PAIN,
@@ -273,7 +328,14 @@ function sanitizeKamikazeTeamSize(raw: unknown, fallback: KamikazeTeamSize = 5):
 }
 
 function sanitizeMapId(raw: unknown, fallback: MapId = 'diningroom'): MapId {
-  if (raw === 'diningroom' || raw === 'basketball' || raw === 'squidgamemap') return raw;
+  if (
+    raw === 'diningroom' ||
+    raw === 'basketball' ||
+    raw === 'cuisine' ||
+    raw === 'squidgamemap'
+  ) {
+    return raw;
+  }
   return fallback;
 }
 
@@ -346,18 +408,39 @@ function sanitizeRoomConfig(raw: unknown, prev?: RoomConfig): RoomConfig {
     mode,
     sanitizeKamikazeTeamSize(r.kamikazeTeamSize, base.kamikazeTeamSize ?? 5),
   );
+  const customRules =
+    mode === 'custom'
+      ? true
+      : typeof r.customRules === 'boolean'
+        ? r.customRules
+        : modeChanged
+          ? false
+          : Boolean(base.customRules);
   const kamikazeTeamSize =
     mode === 'kamikaze'
       ? sanitizeKamikazeTeamSize(r.kamikazeTeamSize, base.kamikazeTeamSize ?? 5)
       : undefined;
-  const customTeamMode =
-    mode === 'custom'
-      ? typeof r.customTeamMode === 'boolean'
-        ? r.customTeamMode
-        : Boolean(base.customTeamMode)
-      : undefined;
+  const isFormatCustomizable = customRules || mode === 'custom' || mode === 'only_sheriff';
+  const defaultFormat = modeDefaults.teamFormat ?? 'ffa';
+  let teamFormat: TeamFormat;
+  if (!isFormatCustomizable) {
+    teamFormat = defaultFormat;
+  } else if (
+    r.teamFormat === 'ffa' ||
+    r.teamFormat === 'symmetric' ||
+    r.teamFormat === 'asymmetric'
+  ) {
+    teamFormat = r.teamFormat;
+  } else if (typeof r.customTeamMode === 'boolean') {
+    teamFormat = r.customTeamMode ? 'asymmetric' : 'ffa';
+  } else if (modeChanged) {
+    teamFormat = defaultFormat;
+  } else {
+    teamFormat = resolveTeamFormat(base);
+  }
+  const customTeamMode = teamFormat !== 'ffa';
   const customKamikazeLoadout =
-    mode === 'custom'
+    mode === 'custom' || customRules
       ? typeof r.customKamikazeLoadout === 'boolean'
         ? r.customKamikazeLoadout
         : Boolean(base.customKamikazeLoadout)
@@ -366,15 +449,20 @@ function sanitizeRoomConfig(raw: unknown, prev?: RoomConfig): RoomConfig {
     typeof r.maxPlayers === 'number' && Number.isFinite(r.maxPlayers)
       ? r.maxPlayers
       : modeChanged
-        ? 10
+        ? modeDefaults.maxPlayers
         : base.maxPlayers;
-  const maxPlayers = getMaxPlayersForMode(mode, kamikazeTeamSize ?? 5, requestedCustomMax);
+  const maxPlayers = getMaxPlayersForMode(
+    mode,
+    kamikazeTeamSize ?? 5,
+    requestedCustomMax,
+    customRules,
+    teamFormat,
+  );
   const roundDurationSec = Math.round(
     clampFinite(r.roundDurationSec, 30, 900, base.roundDurationSec),
   );
   const maxPain = Math.round(clampFinite(r.maxPain, 50, 500, base.maxPain));
 
-  // Standard modes keep clean preset rules when selected; 'custom' mode unlocks full customization
   const mapId = sanitizeMapId(r.mapId, modeChanged ? modeDefaults.mapId : base.mapId);
   const randomItemsMode =
     typeof r.randomItemsMode === 'boolean'
@@ -387,10 +475,16 @@ function sanitizeRoomConfig(raw: unknown, prev?: RoomConfig): RoomConfig {
     r.allowedItems !== undefined
       ? sanitizeItemList(r.allowedItems, defaultItemFallback)
       : [...defaultItemFallback];
+  if (mode === 'only_sheriff' && !allowedItems.includes('nerfgun')) {
+    allowedItems.unshift('nerfgun');
+  }
 
   const prevBombs =
     base.kamikazeBombs && base.kamikazeBombs.length > 0 ? base.kamikazeBombs : ALL_BOMB_VARIANT_IDS;
-  const needBombPool = mode === 'kamikaze' || (mode === 'custom' && Boolean(customKamikazeLoadout));
+  const needBombPool =
+    mode === 'kamikaze' ||
+    ((mode === 'custom' || customRules) &&
+      (Boolean(customKamikazeLoadout) || allowedItems.includes('bomb')));
   const kamikazeBombs = needBombPool
     ? r.kamikazeBombs !== undefined
       ? sanitizeKamikazeBombs(r.kamikazeBombs, prevBombs)
@@ -398,11 +492,16 @@ function sanitizeRoomConfig(raw: unknown, prev?: RoomConfig): RoomConfig {
     : undefined;
 
   const activeItems = randomItemsMode ? [...base.activeItems] : [...allowedItems];
+  if (mode === 'only_sheriff' && !randomItemsMode && !activeItems.includes('nerfgun')) {
+    activeItems.unshift('nerfgun');
+  }
 
   return {
     mode,
     ...(kamikazeTeamSize !== undefined ? { kamikazeTeamSize } : {}),
-    ...(customTeamMode !== undefined ? { customTeamMode } : {}),
+    teamFormat,
+    customTeamMode,
+    customRules,
     ...(customKamikazeLoadout !== undefined ? { customKamikazeLoadout } : {}),
     maxPlayers,
     roundDurationSec,
@@ -549,9 +648,11 @@ interface Room {
   roundNumber: number;
   roundPhase: RoundPhase;
   remainingSec: number;
+  countdownSec: number;
   roundSeed: number;
   readyPlayerIds: Set<string>;
   loadingTimeout: ReturnType<typeof setTimeout> | null;
+  countdownInterval: ReturnType<typeof setInterval> | null;
   loadingResetScores: boolean;
   lastRoundSummary: RoundEndSummary | null;
   hadMultiplayerMatch: boolean;
@@ -678,6 +779,7 @@ function serializeMatchState(room: Room) {
     targetScore: TARGET_SCORE,
     roundDurationSec: room.config.roundDurationSec,
     remainingSec: room.remainingSec,
+    countdownSec: room.countdownSec,
     roundSeed: room.roundSeed,
     readyCount: room.readyPlayerIds.size,
     totalCount: room.players.size,
@@ -687,12 +789,7 @@ function serializeMatchState(room: Room) {
 }
 
 function isTeamMode(config: RoomConfig): boolean {
-  return (
-    config.mode === '2v2' ||
-    config.mode === '3v3' ||
-    config.mode === 'kamikaze' ||
-    (config.mode === 'custom' && Boolean(config.customTeamMode))
-  );
+  return resolveTeamFormat(config) !== 'ffa';
 }
 
 function syncRoomTeams(room: Room): void {
@@ -702,7 +799,11 @@ function syncRoomTeams(room: Room): void {
     }
     return;
   }
-  const teamCap = Math.max(1, Math.floor(room.config.maxPlayers / 2));
+  const format = resolveTeamFormat(room.config);
+  const teamCap =
+    room.isMatchmaking || format === 'symmetric'
+      ? Math.max(1, Math.floor(room.config.maxPlayers / 2))
+      : Math.max(1, room.config.maxPlayers);
   let blueCount = 0;
   let redCount = 0;
   const unassigned: ServerPlayer[] = [];
@@ -743,6 +844,10 @@ function clearRoomTimers(room: Room): void {
   if (room.loadingTimeout) {
     clearTimeout(room.loadingTimeout);
     room.loadingTimeout = null;
+  }
+  if (room.countdownInterval) {
+    clearInterval(room.countdownInterval);
+    room.countdownInterval = null;
   }
   if (room.pendingElimTimer) {
     clearTimeout(room.pendingElimTimer);
@@ -924,6 +1029,10 @@ function tryMatchQueue(qMode: QueueMode): void {
 
   const resolved = resolveModeAndSizeFromQueue(qMode);
   const config = createDefaultRoomConfig(resolved.mode, resolved.kamikazeTeamSize);
+  config.mapId = pickPublicMatchmakingMap(qMode);
+  if (qMode === 'only_sheriff') {
+    config.maxPlayers = 2;
+  }
   const teamBased = isTeamMode(config);
   const windowLimit = Math.min(queue.length, 24);
   const sizes = queue.slice(0, windowLimit).map((e) => e.players.length);
@@ -996,9 +1105,11 @@ function tryMatchQueue(qMode: QueueMode): void {
     roundNumber: 1,
     roundPhase: 'loading',
     remainingSec: config.roundDurationSec,
+    countdownSec: 0,
     roundSeed: initialSeed,
     readyPlayerIds: new Set(),
     loadingTimeout: null,
+    countdownInterval: null,
     loadingResetScores: true,
     lastRoundSummary: null,
     hadMultiplayerMatch: matchedRoster.length >= 2,
@@ -1086,6 +1197,7 @@ function beginLoadingBarrier(room: Room, resetScores: boolean): void {
     activeItems: resolveActiveItems(room.config, room.roundSeed),
   };
   room.roundPhase = 'loading';
+  room.countdownSec = 0;
   room.loadingResetScores = resetScores;
   room.readyPlayerIds.clear();
   room.remainingSec = room.config.roundDurationSec;
@@ -1124,7 +1236,7 @@ function beginLoadingBarrier(room: Room, resetScores: boolean): void {
   room.loadingTimeout = setTimeout(() => {
     room.loadingTimeout = null;
     if (!rooms.has(room.code) || room.lobbyStatus !== 'in_game' || room.roundPhase !== 'loading') return;
-    startRound(room, room.loadingResetScores, true, false);
+    startCountdownPhase(room, room.loadingResetScores, false);
   }, LOADING_BARRIER_TIMEOUT_MS);
 }
 
@@ -1138,13 +1250,90 @@ function tryAdvanceLoadingBarrier(room: Room): void {
       clearTimeout(room.loadingTimeout);
       room.loadingTimeout = null;
     }
-    startRound(room, room.loadingResetScores, true, false);
+    startCountdownPhase(room, room.loadingResetScores, false);
     return;
   }
   broadcastRoom(room, {
     type: 'round:loading_progress',
     match: serializeMatchState(room),
   });
+}
+
+function startCountdownPhase(
+  room: Room,
+  resetScores: boolean,
+  rerollSeed = true,
+): void {
+  clearRoomTimers(room);
+  syncRoomTeams(room);
+  assignSpawnSlots(room);
+  if (rerollSeed || !room.roundSeed) {
+    room.roundSeed = crypto.randomInt(1, 2147483647);
+    room.config = {
+      ...room.config,
+      activeItems: resolveActiveItems(room.config, room.roundSeed),
+    };
+  }
+  for (const p of room.players.values()) {
+    if (p.respawnTimer) {
+      clearTimeout(p.respawnTimer);
+      p.respawnTimer = null;
+    }
+    p.pain = 0;
+    p.maxPain = room.config.maxPain;
+    p.eliminated = false;
+    p.eliminatedAt = 0;
+    p.drivingCar = false;
+    p.drivingDrone = false;
+    p.ridingSheep = false;
+    if (resetScores) {
+      p.score = 0;
+      p.kills = 0;
+      p.deaths = 0;
+      p.headshots = 0;
+    }
+  }
+  room.roundPhase = 'countdown';
+  room.countdownSec = COUNTDOWN_DURATION_SEC;
+  room.remainingSec = room.config.roundDurationSec;
+  room.lastRoundSummary = null;
+  room.carState = createDefaultCarState();
+  room.sheepState = createDefaultSheepState();
+
+  broadcastRoom(room, {
+    type: 'round:countdown',
+    countdownSec: room.countdownSec,
+    config: room.config,
+    maxPlayers: room.config.maxPlayers,
+    match: serializeMatchState(room),
+    players: Array.from(room.players.values()).map(serializePlayer),
+  });
+
+  room.countdownInterval = setInterval(() => {
+    if (!rooms.has(room.code) || room.lobbyStatus !== 'in_game' || room.roundPhase !== 'countdown') {
+      if (room.countdownInterval) {
+        clearInterval(room.countdownInterval);
+        room.countdownInterval = null;
+      }
+      return;
+    }
+    room.countdownSec = Math.max(0, room.countdownSec - 1);
+    if (room.countdownSec <= 0) {
+      if (room.countdownInterval) {
+        clearInterval(room.countdownInterval);
+        room.countdownInterval = null;
+      }
+      startRound(room, resetScores, true, false);
+      return;
+    }
+    broadcastRoom(room, {
+      type: 'round:countdown',
+      countdownSec: room.countdownSec,
+      config: room.config,
+      maxPlayers: room.config.maxPlayers,
+      match: serializeMatchState(room),
+    });
+  }, 1000);
 }
 
 function startRound(
@@ -1183,6 +1372,7 @@ function startRound(
     }
   }
   room.roundPhase = 'playing';
+  room.countdownSec = 0;
   room.remainingSec = room.config.roundDurationSec;
   room.lastRoundSummary = null;
   room.carState = createDefaultCarState();
@@ -1222,6 +1412,7 @@ function returnRoomToWaitingLobby(room: Room, reasonText?: string): void {
   room.lobbyStatus = 'waiting';
   room.roundNumber = 1;
   room.roundPhase = 'playing';
+  room.countdownSec = 0;
   room.remainingSec = room.config.roundDurationSec;
   room.lastRoundSummary = null;
   room.hadMultiplayerMatch = false;
@@ -1366,7 +1557,7 @@ function endRoundByDraw(room: Room, weaponKind: string | null): void {
     room.phaseTimeout = null;
     if (!rooms.has(room.code) || room.players.size === 0) return;
     room.roundNumber += 1;
-    startRound(room, false, true);
+    startCountdownPhase(room, false, true);
   }, SCOREBOARD_DURATION_MS);
 }
 
@@ -1482,7 +1673,7 @@ function endRoundByElimination(
         }
       } else {
         room.roundNumber += 1;
-        startRound(room, false, true);
+        startCountdownPhase(room, false, true);
       }
     }, scoreboardDurationMs);
   }, REPLAY_DURATION_MS);
@@ -1528,7 +1719,7 @@ function endRoundByTimeout(room: Room): void {
     room.phaseTimeout = null;
     if (!rooms.has(room.code) || room.players.size === 0) return;
     room.roundNumber += 1;
-    startRound(room, false, true);
+    startCountdownPhase(room, false, true);
   }, SCOREBOARD_DURATION_MS);
 }
 
@@ -1602,6 +1793,7 @@ function leaveCurrentRoom(ws: WebSocket): void {
   if (room.players.size < 2 && room.lobbyStatus === 'in_game') {
     clearRoomTimers(room);
     room.roundPhase = 'playing';
+    room.countdownSec = 0;
     room.remainingSec = room.config.roundDurationSec;
     room.lastRoundSummary = null;
     room.hadMultiplayerMatch = false;
@@ -1853,9 +2045,11 @@ async function startServer(): Promise<void> {
           roundNumber: 1,
           roundPhase: 'playing',
           remainingSec: config.roundDurationSec,
+          countdownSec: 0,
           roundSeed: initialSeed,
           readyPlayerIds: new Set(),
           loadingTimeout: null,
+          countdownInterval: null,
           loadingResetScores: true,
           lastRoundSummary: null,
           hadMultiplayerMatch: false,
@@ -1926,6 +2120,7 @@ async function startServer(): Promise<void> {
             lobbyStatus: room.lobbyStatus,
             isMatchmaking: room.isMatchmaking,
             config: room.config,
+            match: serializeMatchState(room),
             player: serializePlayer(player),
             players: Array.from(room.players.values()).map(serializePlayer),
           },
@@ -1995,9 +2190,38 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (msg.type === 'room:kick') {
+        if (sender.id !== room.hostId) return;
+        const targetId = typeof msg.targetPlayerId === 'string' ? msg.targetPlayerId : '';
+        const target = room.players.get(targetId);
+        if (!target || target.id === sender.id) return;
+        const targetWs = target.ws;
+        const targetName = target.name;
+        if (room.pendingSuggestion?.proposerId === targetId) {
+          room.pendingSuggestion = null;
+          broadcastRoom(room, {
+            type: 'room:suggestion_updated',
+            pendingSuggestion: null,
+          });
+        }
+        leaveCurrentRoom(targetWs);
+        sendJson(targetWs, {
+          type: 'room:kicked',
+          reason: "Vous avez été expulsé du salon par l'hôte.",
+        });
+        if (rooms.has(room.code)) {
+          appendSystemChat(room, `${targetName} a été expulsé du salon par l'hôte.`);
+        }
+        return;
+      }
+
       if (msg.type === 'room:suggest_config') {
         if (sender.id === room.hostId || room.lobbyStatus !== 'waiting') return;
         const suggestedConfig = sanitizeRoomConfig(msg.config, room.config);
+        const prevFromSame =
+          room.pendingSuggestion && room.pendingSuggestion.proposerId === sender.id
+            ? room.pendingSuggestion
+            : null;
         const suggestion: RoomConfigSuggestion = {
           id: crypto.randomUUID().slice(0, 10),
           proposerId: sender.id,
@@ -2010,7 +2234,9 @@ async function startServer(): Promise<void> {
           type: 'room:suggestion_updated',
           pendingSuggestion: suggestion,
         });
-        appendSystemChat(room, `${sender.name} propose une modification des règles du salon.`);
+        if (!prevFromSame || Date.now() - prevFromSame.createdAt > 12000) {
+          appendSystemChat(room, `${sender.name} propose une modification des règles du salon.`);
+        }
         return;
       }
 
@@ -2064,7 +2290,11 @@ async function startServer(): Promise<void> {
         if (room.lobbyStatus !== 'waiting' || !isTeamMode(room.config)) return;
         const requested = msg.team === 'blue' || msg.team === 'red' ? msg.team : null;
         if (!requested) return;
-        const teamCap = Math.max(1, Math.floor(room.config.maxPlayers / 2));
+        const format = resolveTeamFormat(room.config);
+        const teamCap =
+          room.isMatchmaking || format === 'symmetric'
+            ? Math.max(1, Math.floor(room.config.maxPlayers / 2))
+            : Math.max(1, room.config.maxPlayers);
         const currentInTarget = Array.from(room.players.values()).filter(
           (p) => p.team === requested && p.id !== sender.id,
         ).length;
@@ -2089,10 +2319,10 @@ async function startServer(): Promise<void> {
 
       if (msg.type === 'room:start_matchmaking') {
         if (sender.id !== room.hostId || room.lobbyStatus !== 'waiting') return;
-        if (room.config.mode === 'custom') {
+        if (room.config.mode === 'custom' || room.config.customRules) {
           sendJson(ws, {
             type: 'room:error',
-            message: 'Le mode Custom se lance en partie privée entre amis.',
+            message: 'Les parties avec règles personnalisées se lancent entre amis.',
           });
           return;
         }
@@ -2259,6 +2489,7 @@ async function startServer(): Promise<void> {
           type: 'player:renamed',
           playerId: sender.id,
           name: sender.name,
+          players: Array.from(room.players.values()).map(serializePlayer),
         });
         return;
       }
@@ -2269,6 +2500,7 @@ async function startServer(): Promise<void> {
           type: 'player:skinned',
           playerId: sender.id,
           skin: sender.skin,
+          players: Array.from(room.players.values()).map(serializePlayer),
         });
         return;
       }

@@ -35,14 +35,16 @@ export function scanRoomSpawnPools(map: LoadedMap, rng: () => number = Math.rand
   const furnitureSpots: THREE.Vector3[] = [];
   const tableSpots: THREE.Vector3[] = [];
 
-  const minX = Math.max(map.bounds.min.x + 0.5, sp.x - 18.0);
-  const maxX = Math.min(map.bounds.max.x - 0.5, sp.x + 18.0);
-  const minZ = Math.max(map.bounds.min.z + 0.5, sp.z - 18.0);
-  const maxZ = Math.min(map.bounds.max.z - 0.5, sp.z + 18.0);
+  const minX = Math.max(map.bounds.min.x + 0.5, sp.x - 24.0);
+  const maxX = Math.min(map.bounds.max.x - 0.5, sp.x + 24.0);
+  const minZ = Math.max(map.bounds.min.z + 0.5, sp.z - 24.0);
+  const maxZ = Math.min(map.bounds.max.z - 0.5, sp.z + 24.0);
 
   const isDining = map.mapId === 'diningroom';
-  const step = map.mapId === 'basketball' ? 0.65 : 0.4;
-  const probeY = sp.y + 1.85;
+  const isCuisine = map.mapId === 'cuisine';
+  const diningScale = 1.45;
+  const step = map.mapId === 'basketball' || map.mapId === 'squidgamemap' ? 0.68 : 0.45;
+  const probeY = sp.y + (isDining ? 2.4 : 2.1);
   const tableCenterX = (map.bounds.min.x + map.bounds.max.x) * 0.5;
   const tableCenterZ = (map.bounds.min.z + map.bounds.max.z) * 0.5;
 
@@ -82,17 +84,17 @@ export function scanRoomSpawnPools(map: LoadedMap, rng: () => number = Math.rand
       // Inside an indoor room, require a ceiling above so we don't spawn outside walls
       if (map.isIndoor && !upHit) continue;
 
-      if (dy > 0.16 && dy <= 1.38) {
+      if (dy > 0.16 && dy <= (isDining ? 1.85 : 1.48)) {
         if (upHit && upHit.distance < 0.34) continue;
 
         const nearCenterTable =
           isDining &&
-          dy > 0.68 &&
-          dy < 1.12 &&
-          Math.abs(px - tableCenterX) < 3.6 &&
-          Math.abs(pz - tableCenterZ) < 2.2;
+          dy > 0.68 * diningScale &&
+          dy < 1.15 * diningScale &&
+          Math.abs(px - tableCenterX) < 3.6 * diningScale &&
+          Math.abs(pz - tableCenterZ) < 2.2 * diningScale;
 
-        if (nearCenterTable || (!isDining && dy > 0.5 && dy < 1.15)) {
+        if (nearCenterTable || (!isDining && dy > 0.5 && dy < 1.25)) {
           let flatTable = true;
           for (const [cx, cz] of tableCornerChecks) {
             _ray.set(new THREE.Vector3(px + cx, probeY, pz + cz), _down);
@@ -105,8 +107,8 @@ export function scanRoomSpawnPools(map: LoadedMap, rng: () => number = Math.rand
           if (flatTable) {
             tableSpots.push(hit.point.clone());
           }
-        } else if (isDining) {
-          // Chairs, nightstands, baskets, side tables, benches
+        } else if (isDining || isCuisine) {
+          // Chairs, nightstands, counters, side tables, benches
           let flatSurface = true;
           for (const [cx, cz] of furnitureCornerChecks) {
             _ray.set(new THREE.Vector3(px + cx, hit.point.y + 0.35, pz + cz), _down);
@@ -284,20 +286,23 @@ export function computeTableSpawnSpot(
   const idx = ((slotIndex % count) + count) % count;
 
   const isDining = map.mapId === 'diningroom';
+  const diningScale = 1.45;
+  const refFloorY = isDining ? -3.0 * diningScale : map.spawnPoint.y;
+  const halfSpanX = Math.max(3.2, (map.bounds.max.x - map.bounds.min.x) * 0.28);
   const twoPlayerSpots = isDining
     ? ([
-        { x: 2.0, y: -3.0, z: -5.1 },
-        { x: -9.3, y: -3.0, z: -4.8 },
+        { x: 2.0 * diningScale, y: refFloorY, z: -5.1 * diningScale },
+        { x: -9.3 * diningScale, y: refFloorY, z: -4.8 * diningScale },
       ] as const)
     : ([
         {
-          x: Math.max(map.bounds.min.x + 2.2, map.spawnPoint.x - 6.5),
-          y: map.spawnPoint.y,
+          x: Math.max(map.bounds.min.x + 1.8, map.spawnPoint.x - halfSpanX),
+          y: refFloorY,
           z: map.spawnPoint.z,
         },
         {
-          x: Math.min(map.bounds.max.x - 2.2, map.spawnPoint.x + 6.5),
-          y: map.spawnPoint.y,
+          x: Math.min(map.bounds.max.x - 1.8, map.spawnPoint.x + halfSpanX),
+          y: refFloorY,
           z: map.spawnPoint.z,
         },
       ] as const);
@@ -308,7 +313,6 @@ export function computeTableSpawnSpot(
   const cz = isDining
     ? (twoPlayerSpots[0].z + twoPlayerSpots[1].z) * 0.5
     : (map.bounds.min.z + map.bounds.max.z) * 0.5;
-  const refFloorY = isDining ? -3.0 : map.spawnPoint.y;
 
   const snapFloorNear = (px: number, pz: number, targetY: number): number => {
     _ray.set(new THREE.Vector3(px, targetY + 0.9, pz), _down);
@@ -356,14 +360,15 @@ export function computeTableSpawnSpot(
     return hit.point.y + 0.06;
   };
 
-  // Team-based opposite ends (1v1 through 5v5)
+  // Team-based opposite ends (1v1 through 6v6 / asymmetric up to 12 players)
   if (team === 'blue' || team === 'red') {
     const baseEnd = team === 'blue' ? twoPlayerSpots[0] : twoPlayerSpots[1];
     const dirToCenter = team === 'blue' ? 1 : -1;
-    const memberOrder = Math.floor(idx / 2) % 5;
-    const lateralOffsets = [0, -1.45, 1.45, -2.85, 2.85];
+    const memberOrder = Math.floor(idx / 2) % 6;
+    const rowTier = Math.floor(idx / 12);
+    const lateralOffsets = [0, -1.45, 1.45, -2.85, 2.85, -4.15];
     const teamSpread = lateralOffsets[memberOrder] ?? 0;
-    const depthStep = memberOrder >= 3 ? dirToCenter * 1.35 : 0;
+    const depthStep = (memberOrder >= 3 ? dirToCenter * 1.35 : 0) + rowTier * dirToCenter * 1.45;
     const candidates: [number, number][] = [
       [baseEnd.x + depthStep, baseEnd.z + teamSpread],
       [baseEnd.x, baseEnd.z + teamSpread],
@@ -400,11 +405,11 @@ export function computeTableSpawnSpot(
 
   const angle = (idx / count) * Math.PI * 2;
   const baseRx = isDining
-    ? 5.65
-    : Math.min(7.2, Math.max(3.5, (map.bounds.max.x - map.bounds.min.x) * 0.3));
+    ? 5.65 * diningScale
+    : Math.min(8.2, Math.max(3.2, (map.bounds.max.x - map.bounds.min.x) * 0.3));
   const baseRz = isDining
-    ? 3.25
-    : Math.min(5.2, Math.max(2.8, (map.bounds.max.z - map.bounds.min.z) * 0.28));
+    ? 3.25 * diningScale
+    : Math.min(6.0, Math.max(2.6, (map.bounds.max.z - map.bounds.min.z) * 0.28));
   const radialScaleOffsets = [1.0, 1.08, 0.92, 0.78, 1.15];
   const angleOffsets = [0, 0.16, -0.16, 0.32, -0.32];
 

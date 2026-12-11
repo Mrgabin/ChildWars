@@ -1,5 +1,12 @@
 import * as THREE from 'three';
 import { loadCachedGltf } from './assetCache';
+import {
+  attachSafeOutline,
+  cloneObjectHierarchyIterative,
+  computeIterativeBox3,
+  optimizeObjectMaterialsAndTextures,
+  traverseIterative,
+} from './gltfUtils';
 import { evaluateCursorPickup } from './pickup';
 import { scanRoomSpawnPools, shuffleInPlace, type RoomSpawnPools } from './spawn';
 import type { HeldPose } from './types';
@@ -251,7 +258,8 @@ export function loadSheepPrototype(
     const raw = gltf.scene;
 
     const nonMesh: THREE.Object3D[] = [];
-    raw.traverse((child) => {
+    optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
+    traverseIterative(raw, (child) => {
       if ((child as THREE.Light).isLight || (child as THREE.Camera).isCamera) {
         nonMesh.push(child);
         return;
@@ -260,16 +268,6 @@ export function loadSheepPrototype(
         const mesh = child as THREE.Mesh;
         mesh.castShadow = !isSoftwareGl;
         mesh.receiveShadow = true;
-        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-        for (const m of mats) {
-          if (!m) continue;
-          const std = m as THREE.MeshStandardMaterial;
-          if (std.map) {
-            std.map.anisotropy = Math.min(4, maxAnisotropy);
-            std.map.needsUpdate = true;
-          }
-          std.needsUpdate = true;
-        }
         if (!mesh.geometry.attributes.normal) {
           mesh.geometry.computeVertexNormals();
         }
@@ -277,8 +275,7 @@ export function loadSheepPrototype(
     });
     for (const obj of nonMesh) obj.removeFromParent();
 
-    raw.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(raw);
+    const box = computeIterativeBox3(raw);
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
     const maxHoriz = Math.max(size.x, size.z, 0.001);
@@ -289,8 +286,7 @@ export function loadSheepPrototype(
     // Align longest horizontal dimension along Z (facing -Z)
     if (size.x > size.z * 1.15) {
       raw.rotation.y = Math.PI / 2;
-      raw.updateMatrixWorld(true);
-      const rotBox = new THREE.Box3().setFromObject(raw);
+      const rotBox = computeIterativeBox3(raw);
       const rotCenter = rotBox.getCenter(new THREE.Vector3());
       raw.position.set(-rotCenter.x, -rotBox.min.y, -rotCenter.z);
     } else {
@@ -327,27 +323,20 @@ export function createSheepVisualRig(
   const modelTransformGroup = new THREE.Group();
 
   if (proto.templateScene) {
-    const cloned = proto.templateScene.clone(true);
+    const cloned = cloneObjectHierarchyIterative(proto.templateScene);
     const meshes: THREE.Mesh[] = [];
-    cloned.traverse((child) => {
+    traverseIterative(cloned, (child) => {
       if ((child as THREE.Mesh).isMesh) {
-        meshes.push(child as THREE.Mesh);
+        const mesh = child as THREE.Mesh;
+        mesh.castShadow = !isSoftwareGl;
+        mesh.receiveShadow = true;
+        meshes.push(mesh);
       }
     });
-    for (const mesh of meshes) {
-      mesh.castShadow = !isSoftwareGl;
-      mesh.receiveShadow = true;
-      const ol = new THREE.Mesh(mesh.geometry, proto.outlineMat);
-      ol.visible = false;
-      ol.castShadow = false;
-      ol.receiveShadow = false;
-      ol.raycast = () => {};
-      mesh.add(ol);
-      outlineMeshes.push(ol);
-    }
     modelTransformGroup.add(cloned);
     bodyPivot.add(modelTransformGroup);
     root.add(bodyPivot);
+    attachSafeOutline(meshes, proto.outlineMat, modelTransformGroup, outlineMeshes, disposables);
   } else {
     const built = buildProceduralLowPolySheep(proto.outlineMat, isSoftwareGl);
     modelTransformGroup.add(built.bodyPivot);

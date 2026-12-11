@@ -288,6 +288,10 @@ export class FirstPersonController {
     const alpha = 1 - Math.exp(-response * dt);
     this.vx += (targetVx - this.vx) * alpha;
     this.vz += (targetVz - this.vz) * alpha;
+    if (wishLen === 0 && this.grounded && Math.hypot(this.vx, this.vz) < 0.08) {
+      this.vx = 0;
+      this.vz = 0;
+    }
 
     const prevX = this.x;
     const prevY = this.y;

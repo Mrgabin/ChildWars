@@ -1,5 +1,12 @@
 import * as THREE from 'three';
 import { fetchCachedAssetBytes, loadCachedGltf } from './assetCache';
+import {
+  attachSafeOutline,
+  cloneObjectHierarchyIterative,
+  computeIterativeBox3,
+  optimizeObjectMaterialsAndTextures,
+  traverseIterative,
+} from './gltfUtils';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
 import {
@@ -26,7 +33,7 @@ export const DEFAULT_DRONE_HELD_POSE: HeldPose = {
   scale: 0.72,
 };
 
-export type DroneState = 'ground' | 'held' | 'stashed' | 'piloting' | 'spent';
+export type DroneState = 'ground' | 'held' | 'stashed' | 'piloting' | 'respawning' | 'spent';
 
 export interface DroneFlightInput {
   forward: number;
@@ -72,6 +79,8 @@ export class DroneProp {
   private spawnX = 0;
   private spawnY = 0;
   private spawnZ = 0;
+  private respawnTimer = 0;
+  private cachedScene: THREE.Scene | null = null;
   public cursorTargeted = false;
   public loadedFromCache = false;
 
@@ -80,7 +89,8 @@ export class DroneProp {
   private outlineMeshes: THREE.Mesh[] = [];
   private disposables: { dispose: () => void }[] = [];
 
-  public static readonly MAX_FLIGHT_SEC = 60.0;
+  public static readonly MAX_FLIGHT_SEC = 30.0;
+  public static readonly RESPAWN_DELAY_SEC = 25.0;
   private static readonly PICKUP_RANGE = 2.9;
   private static readonly TARGET_SIZE = 0.42;
   private static readonly COLLIDER_RADIUS = 0.16;
@@ -116,32 +126,22 @@ export class DroneProp {
   ): Promise<DroneProp> {
     const drone = new DroneProp();
     const { gltf, fromCache } = await loadCachedGltf(droneUrl);
+    drone.cachedScene = scene;
     drone.loadedFromCache = fromCache;
-    const raw = gltf.scene.clone(true);
+    const raw = cloneObjectHierarchyIterative(gltf.scene);
 
     const sourceMeshes: THREE.Mesh[] = [];
-    raw.traverse((child) => {
+    optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
+    traverseIterative(raw, (child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
         sourceMeshes.push(mesh);
         mesh.castShadow = !isSoftwareGl;
         mesh.receiveShadow = true;
-
-        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-        for (const m of mats) {
-          if (!m) continue;
-          const std = m as THREE.MeshStandardMaterial;
-          if (std.map) {
-            std.map.anisotropy = Math.min(4, maxAnisotropy);
-            std.map.needsUpdate = true;
-          }
-          std.needsUpdate = true;
-        }
       }
     });
 
-    raw.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(raw);
+    const box = computeIterativeBox3(raw);
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z, 0.001);
@@ -177,18 +177,14 @@ export class DroneProp {
       depthWrite: false,
     });
 
-    for (const mesh of sourceMeshes) {
-      if (!mesh.geometry.attributes.normal) {
-        mesh.geometry.computeVertexNormals();
-      }
-      const outlineMesh = new THREE.Mesh(mesh.geometry, outlineMat);
-      outlineMesh.visible = false;
-      outlineMesh.castShadow = false;
-      outlineMesh.receiveShadow = false;
-      outlineMesh.raycast = () => {};
-      mesh.add(outlineMesh);
-      drone.outlineMeshes.push(outlineMesh);
-    }
+    attachSafeOutline(
+      sourceMeshes,
+      outlineMat,
+      drone.meshPivot,
+      drone.outlineMeshes,
+      drone.disposables,
+      22000,
+    );
 
     const activePools = pools ?? scanRoomSpawnPools(map, rng);
     drone.randomizeSpawn(activePools, map, avoidSpots, tableBudget, rng);
@@ -238,7 +234,9 @@ export class DroneProp {
   }
 
   public resetToGround(scene: THREE.Scene, rng: () => number = Math.random): void {
+    this.cachedScene = scene;
     this.state = 'ground';
+    this.respawnTimer = 0;
     this.flightRemainingSec = 0;
     this.ledMat.opacity = 0;
     this.setCursorTargeted(false);
@@ -396,7 +394,8 @@ export class DroneProp {
 
   public detonate(): THREE.Vector3 {
     const pos = new THREE.Vector3(this.x, this.y, this.z);
-    this.state = 'spent';
+    this.state = 'respawning';
+    this.respawnTimer = DroneProp.RESPAWN_DELAY_SEC;
     this.flightRemainingSec = 0;
     this.ledMat.opacity = 0;
     this.root.visible = false;
@@ -405,7 +404,8 @@ export class DroneProp {
   }
 
   public expireHarmlessly(): void {
-    this.state = 'spent';
+    this.state = 'respawning';
+    this.respawnTimer = DroneProp.RESPAWN_DELAY_SEC;
     this.flightRemainingSec = 0;
     this.ledMat.opacity = 0;
     this.root.visible = false;
@@ -414,7 +414,8 @@ export class DroneProp {
 
   public consumeRemote(): void {
     if (this.state === 'piloting') return;
-    this.state = 'spent';
+    this.state = 'respawning';
+    this.respawnTimer = DroneProp.RESPAWN_DELAY_SEC;
     this.setCursorTargeted(false);
     this.root.visible = false;
     this.root.removeFromParent();
@@ -444,6 +445,13 @@ export class DroneProp {
     isMoving: boolean,
     flightInput?: DroneFlightInput,
   ): { expiredNow: boolean } {
+    if (this.state === 'respawning') {
+      this.respawnTimer -= dt;
+      if (this.respawnTimer <= 0 && this.cachedScene) {
+        this.resetToGround(this.cachedScene);
+      }
+      return { expiredNow: false };
+    }
     if (this.state === 'stashed' || this.state === 'spent') {
       return { expiredNow: false };
     }
@@ -555,17 +563,20 @@ export class RemoteDroneManager {
     this.templatePromise = loadCachedGltf(droneUrl)
       .then(({ gltf }) => {
         const group = new THREE.Group();
-        const raw = gltf.scene.clone(true);
-        raw.updateMatrixWorld(true);
-        const box = new THREE.Box3().setFromObject(raw);
+        const raw = cloneObjectHierarchyIterative(gltf.scene);
+        const box = computeIterativeBox3(raw);
         const size = box.getSize(new THREE.Vector3());
         const center = box.getCenter(new THREE.Vector3());
         const maxDim = Math.max(size.x, size.y, size.z, 0.001);
         const scale = 0.44 / maxDim;
         raw.scale.setScalar(scale);
         raw.position.set(-center.x * scale, -center.y * scale, -center.z * scale);
-        raw.traverse((obj) => {
+        traverseIterative(raw, (obj) => {
           obj.raycast = () => {};
+          if ((obj as THREE.Mesh).isMesh) {
+            (obj as THREE.Mesh).castShadow = false;
+            (obj as THREE.Mesh).receiveShadow = false;
+          }
         });
         group.add(raw);
         const glow = new THREE.Mesh(
@@ -613,7 +624,7 @@ export class RemoteDroneManager {
 
     void this.getTemplate().then((tpl) => {
       if (this.disposed || !tpl || !this.entries.has(playerId)) return;
-      placeholder.add(tpl.clone(true));
+      placeholder.add(cloneObjectHierarchyIterative(tpl));
     });
   }
 

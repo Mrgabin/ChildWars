@@ -507,6 +507,7 @@ export class RemotePlayerManager {
     const durationMs = variantId === 'slime' ? 2800 : 2800;
     const rSq = radius * radius;
     for (const entry of this.entries.values()) {
+      if (entry.snapshot.eliminated || entry.snapshot.drivingCar || entry.snapshot.drivingDrone) continue;
       const dx = entry.renderX - origin.x;
       const dy = entry.renderY + 0.9 - origin.y;
       const dz = entry.renderZ - origin.z;
@@ -541,16 +542,17 @@ export class RemotePlayerManager {
       entry.renderYaw = lerpAngle(entry.renderYaw, s.yaw, posAlpha);
       entry.renderPitch += (s.pitch - entry.renderPitch) * posAlpha;
 
-      entry.rig.root.visible = !s.drivingCar && !s.drivingDrone;
+      const vehicleHidden = Boolean(s.drivingCar || s.drivingDrone);
+      entry.rig.root.visible = !vehicleHidden && !s.eliminated;
       entry.rig.root.position.set(entry.renderX, entry.renderY, entry.renderZ);
       entry.rig.root.rotation.y = entry.renderYaw;
 
       const zoneFlags = sampleZones ? sampleZones(entry.renderX, entry.renderY, entry.renderZ) : null;
       entry.rig.setSlimeEncased(
-        !s.eliminated && !s.drivingCar && !s.drivingDrone && (Boolean(zoneFlags?.inSlime) || now < entry.slimeUntil),
+        !s.eliminated && !vehicleHidden && (Boolean(zoneFlags?.inSlime) || now < entry.slimeUntil),
       );
       entry.rig.setCryoEncased(
-        !s.eliminated && !s.drivingCar && !s.drivingDrone && (Boolean(zoneFlags?.inCryo) || now < entry.cryoUntil),
+        !s.eliminated && !vehicleHidden && (Boolean(zoneFlags?.inCryo) || now < entry.cryoUntil),
       );
 
       const horizSpeed = Math.hypot(s.vx, s.vz);
@@ -565,6 +567,7 @@ export class RemotePlayerManager {
         s.aiming,
         s.eliminated,
         s.ridingSheep,
+        vehicleHidden,
       );
     }
 

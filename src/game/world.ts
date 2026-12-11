@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { MeshBVH } from 'three-mesh-bvh';
 import { loadCachedGltf } from './assetCache';
+import {
+  computeIterativeBox3,
+  optimizeObjectMaterialsAndTextures,
+  traverseIterative,
+} from './gltfUtils';
 import basketballMapUrl from './map/Basketball.glb?url';
 import type { MapId } from './types';
 
@@ -10,6 +15,13 @@ const diningRoomMapGlob = import.meta.glob('./map/DiningRoom.{glb,GLB}', {
   import: 'default',
 }) as Record<string, string>;
 const diningRoomMapUrl = Object.values(diningRoomMapGlob)[0] ?? null;
+
+const cuisineMapGlob = import.meta.glob('./map/cuisine.{glb,GLB}', {
+  eager: true,
+  query: '?url',
+  import: 'default',
+}) as Record<string, string>;
+const cuisineMapUrl = Object.values(cuisineMapGlob)[0] ?? null;
 
 const squidGameMapGlob = import.meta.glob('./map/{squidgame,squidgamemap}.{glb,GLB}', {
   eager: true,
@@ -33,23 +45,6 @@ export interface LoadedMap {
 const _ray = new THREE.Ray();
 const _down = new THREE.Vector3(0, -1, 0);
 const _up = new THREE.Vector3(0, 1, 0);
-
-function traverseIterative(
-  root: THREE.Object3D,
-  visit: (obj: THREE.Object3D) => void,
-): void {
-  const stack: THREE.Object3D[] = [root];
-  const visited = new Set<THREE.Object3D>();
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    if (visited.has(node)) continue;
-    visited.add(node);
-    visit(node);
-    for (let i = node.children.length - 1; i >= 0; i--) {
-      stack.push(node.children[i]);
-    }
-  }
-}
 
 function updateWorldMatricesIterative(root: THREE.Object3D): void {
   const stack: THREE.Object3D[] = [root];
@@ -350,6 +345,8 @@ export async function loadGameMap(
   let effectiveMapId: MapId = 'diningroom';
   if (mapId === 'squidgamemap') {
     effectiveMapId = squidGameMapUrl ? 'squidgamemap' : 'basketball';
+  } else if (mapId === 'cuisine') {
+    effectiveMapId = cuisineMapUrl ? 'cuisine' : 'diningroom';
   } else if (mapId === 'basketball' || !diningRoomMapUrl) {
     effectiveMapId = 'basketball';
   }
@@ -359,18 +356,28 @@ export async function loadGameMap(
       ? 0xc8c2df
       : effectiveMapId === 'basketball'
         ? 0x9bd2f5
-        : 0xc7d9e8,
+        : effectiveMapId === 'cuisine'
+          ? 0xf3e8d8
+          : 0xc7d9e8,
   );
   scene.background = skyColor;
   scene.fog = new THREE.FogExp2(
     skyColor.getHex(),
-    effectiveMapId === 'basketball' ? 0.0022 : effectiveMapId === 'squidgamemap' ? 0.0024 : 0.0032,
+    effectiveMapId === 'basketball'
+      ? 0.0022
+      : effectiveMapId === 'squidgamemap'
+        ? 0.0024
+        : 0.0026,
   );
 
   const hemi = new THREE.HemisphereLight(
-    effectiveMapId === 'squidgamemap' ? 0xf5d0fe : 0xd8e8f8,
+    effectiveMapId === 'squidgamemap'
+      ? 0xf5d0fe
+      : effectiveMapId === 'cuisine'
+        ? 0xfff3de
+        : 0xd8e8f8,
     0x6a645a,
-    effectiveMapId === 'basketball' || effectiveMapId === 'squidgamemap' ? 1.3 : 1.15,
+    effectiveMapId === 'basketball' || effectiveMapId === 'squidgamemap' ? 1.3 : 1.25,
   );
   hemi.position.set(0, 60, 0);
   scene.add(hemi);
@@ -383,22 +390,25 @@ export async function loadGameMap(
   scene.add(sun);
   scene.add(sun.target);
 
-  const fillLight = new THREE.DirectionalLight(0xb8d4f0, 0.65);
+  const fillLight = new THREE.DirectionalLight(0xb8d4f0, 0.72);
   fillLight.position.set(-40, 28, -42);
   scene.add(fillLight);
 
   const selectedMapUrl =
     effectiveMapId === 'squidgamemap'
       ? squidGameMapUrl!
-      : effectiveMapId === 'basketball'
-        ? basketballMapUrl
-        : diningRoomMapUrl!;
+      : effectiveMapId === 'cuisine'
+        ? cuisineMapUrl!
+        : effectiveMapId === 'basketball'
+          ? basketballMapUrl
+          : diningRoomMapUrl!;
   const { gltf, fromCache } = await loadCachedGltf(selectedMapUrl, { onProgress });
   const model = gltf.scene;
 
   const allMeshes: THREE.Mesh[] = [];
   const collisionMeshes: THREE.Mesh[] = [];
 
+  optimizeObjectMaterialsAndTextures(model, maxAnisotropy, 1024);
   traverseIterative(model, (child) => {
     if ((child as THREE.Mesh).isMesh) {
       const mesh = child as THREE.Mesh;
@@ -416,22 +426,27 @@ export async function loadGameMap(
       if (mesh.name !== 'Base') {
         collisionMeshes.push(mesh);
       }
-
-      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-      for (const m of mats) {
-        if (m && 'map' in m && m.map) {
-          const tex = m.map as THREE.Texture;
-          tex.anisotropy = Math.min(4, maxAnisotropy);
-          tex.needsUpdate = true;
-        }
-      }
     }
   });
 
-  if (effectiveMapId === 'basketball') {
+  if (effectiveMapId === 'diningroom') {
+    model.scale.setScalar(1.45);
+  } else if (effectiveMapId === 'cuisine') {
+    const rawBounds = computeIterativeBox3(model);
+    const rawSize = rawBounds.getSize(new THREE.Vector3());
+    const rawCenter = rawBounds.getCenter(new THREE.Vector3());
+    const maxHoriz = Math.max(rawSize.x, rawSize.z, 0.01);
+    const scaleFactor = maxHoriz < 14 ? 17.5 / maxHoriz : 1.8;
+    model.scale.setScalar(scaleFactor);
+    model.position.set(
+      -rawCenter.x * scaleFactor,
+      -rawBounds.min.y * scaleFactor - 0.5,
+      -rawCenter.z * scaleFactor,
+    );
+  } else if (effectiveMapId === 'basketball') {
     const rawBounds = computeObjectWorldBoundsIterative(model);
     const rawCenter = rawBounds.getCenter(new THREE.Vector3());
-    const scaleFactor = 2.15;
+    const scaleFactor = 2.75;
     model.scale.setScalar(scaleFactor);
     model.position.set(
       -rawCenter.x * scaleFactor,

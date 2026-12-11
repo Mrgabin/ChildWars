@@ -1,5 +1,12 @@
 import * as THREE from 'three';
 import { fetchCachedAssetBytes, loadCachedGltf } from './assetCache';
+import {
+  attachSafeOutline,
+  cloneObjectHierarchyIterative,
+  computeIterativeBox3,
+  optimizeObjectMaterialsAndTextures,
+  traverseIterative,
+} from './gltfUtils';
 import { evaluateCursorPickup } from './pickup';
 import {
   pickRoomItemSpot,
@@ -44,7 +51,7 @@ export class FakeGrenadeProp {
 
   private static readonly PICKUP_RANGE = 2.8;
   private static readonly TARGET_HEIGHT = 0.24;
-  private static readonly RESPAWN_DELAY_SEC = 14.0;
+  private static readonly RESPAWN_DELAY_SEC = 26.0;
 
   private constructor() {
     this.root.add(this.meshPivot);
@@ -63,31 +70,20 @@ export class FakeGrenadeProp {
     const trap = new FakeGrenadeProp();
     const { gltf, fromCache } = await loadCachedGltf(fakeGrenadeUrl);
     trap.loadedFromCache = fromCache;
-    const raw = gltf.scene.clone(true);
+    const raw = cloneObjectHierarchyIterative(gltf.scene);
 
     const sourceMeshes: THREE.Mesh[] = [];
-    raw.traverse((child) => {
+    optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
+    traverseIterative(raw, (child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
         sourceMeshes.push(mesh);
         mesh.castShadow = !isSoftwareGl;
         mesh.receiveShadow = true;
-
-        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-        for (const m of mats) {
-          if (!m) continue;
-          const std = m as THREE.MeshStandardMaterial;
-          if (std.map) {
-            std.map.anisotropy = Math.min(4, maxAnisotropy);
-            std.map.needsUpdate = true;
-          }
-          std.needsUpdate = true;
-        }
       }
     });
 
-    raw.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(raw);
+    const box = computeIterativeBox3(raw);
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z, 0.001);
@@ -123,18 +119,7 @@ export class FakeGrenadeProp {
       depthWrite: false,
     });
 
-    for (const mesh of sourceMeshes) {
-      if (!mesh.geometry.attributes.normal) {
-        mesh.geometry.computeVertexNormals();
-      }
-      const outlineMesh = new THREE.Mesh(mesh.geometry, outlineMat);
-      outlineMesh.visible = false;
-      outlineMesh.castShadow = false;
-      outlineMesh.receiveShadow = false;
-      outlineMesh.raycast = () => {};
-      mesh.add(outlineMesh);
-      trap.outlineMeshes.push(outlineMesh);
-    }
+    attachSafeOutline(sourceMeshes, outlineMat, trap.meshPivot, trap.outlineMeshes, trap.disposables);
 
     const activePools = pools ?? scanRoomSpawnPools(map, rng);
     trap.randomizeSpawn(activePools, map, avoidSpots, tableBudget, rng);
