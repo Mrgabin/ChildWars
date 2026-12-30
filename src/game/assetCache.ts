@@ -1,6 +1,5 @@
 import * as THREE from 'three';
-import type { GLTF, GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { createExtendedGltfLoader } from './gltfUtils';
+import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js';
 
 export const ASSET_CACHE_NAME = 'diningroom-assets-v1';
 
@@ -165,7 +164,7 @@ export async function loadCachedGltf(
   },
 ): Promise<CachedGltfResult> {
   const { buffer, fromCache } = await fetchCachedAssetBytes(url, options?.onProgress);
-  const loader = options?.loader ?? createExtendedGltfLoader();
+  const loader = options?.loader ?? new GLTFLoader();
   const lastSlash = url.lastIndexOf('/');
   const resourceBase = lastSlash >= 0 ? url.slice(0, lastSlash + 1) : '';
   // Pass a fresh slice in case the loader mutates view state

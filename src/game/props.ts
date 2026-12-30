@@ -1,11 +1,6 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { fetchCachedAssetBytes, loadCachedGltf } from './assetCache';
-import {
-  attachSafeOutline,
-  computeIterativeBox3,
-  optimizeObjectMaterialsAndTextures,
-  traverseIterative,
-} from './gltfUtils';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
 import {
@@ -148,13 +143,56 @@ export class RandomProp {
     maxAnisotropy: number,
     isSoftwareGl: boolean,
   ): Promise<RandomProp> {
-    const { gltf, fromCache } = await loadCachedGltf(url);
+    const loader = new GLTFLoader();
+    loader.register((parser) => ({
+      name: 'KHR_materials_pbrSpecularGlossiness',
+      extendMaterialParams(materialIndex: number, materialParams: Record<string, unknown>) {
+        const matDef = parser.json.materials?.[materialIndex];
+        const ext = matDef?.extensions?.KHR_materials_pbrSpecularGlossiness as
+          | {
+              diffuseFactor?: [number, number, number, number];
+              diffuseTexture?: { index: number };
+              glossinessFactor?: number;
+            }
+          | undefined;
+        if (!ext) return Promise.resolve();
+        const pending: Promise<unknown>[] = [];
+        if (ext.diffuseFactor) {
+          const [r, g, b, a] = ext.diffuseFactor;
+          materialParams.color = new THREE.Color(r, g, b);
+          if (a !== undefined && a < 1) {
+            materialParams.opacity = a;
+            materialParams.transparent = true;
+          }
+        }
+        if (ext.diffuseTexture) {
+          pending.push(
+            parser.assignTexture(
+              materialParams,
+              'map',
+              ext.diffuseTexture,
+              THREE.SRGBColorSpace,
+            ),
+          );
+        }
+        if (ext.glossinessFactor !== undefined) {
+          materialParams.roughness = THREE.MathUtils.clamp(
+            1 - ext.glossinessFactor * 0.65,
+            0.2,
+            0.95,
+          );
+        }
+        materialParams.metalness = 0.05;
+        return Promise.all(pending);
+      },
+    }));
+
+    const { gltf, fromCache } = await loadCachedGltf(url, { loader });
     const raw = gltf.scene;
 
     const sourceMeshes: THREE.Mesh[] = [];
     const nonMeshToRemove: THREE.Object3D[] = [];
-    optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
-    traverseIterative(raw, (child) => {
+    raw.traverse((child) => {
       if ((child as THREE.Light).isLight || (child as THREE.Camera).isCamera) {
         nonMeshToRemove.push(child);
         return;
@@ -164,13 +202,39 @@ export class RandomProp {
         sourceMeshes.push(mesh);
         mesh.castShadow = !isSoftwareGl;
         mesh.receiveShadow = true;
+
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const m of mats) {
+          if (!m) continue;
+          const std = m as THREE.MeshStandardMaterial;
+          if (std.map) {
+            std.map.anisotropy = Math.min(4, maxAnisotropy);
+            std.map.needsUpdate = true;
+          }
+          if (std.emissiveMap && !std.map) {
+            std.map = std.emissiveMap;
+            std.map.colorSpace = THREE.SRGBColorSpace;
+            std.map.anisotropy = Math.min(4, maxAnisotropy);
+            std.map.needsUpdate = true;
+            std.color.setHex(0xffffff);
+            std.emissiveIntensity = 0.15;
+          }
+          std.needsUpdate = true;
+        }
       }
     });
     for (const obj of nonMeshToRemove) {
       obj.removeFromParent();
     }
 
-    const box = computeIterativeBox3(raw);
+    raw.updateMatrixWorld(true);
+    const box = new THREE.Box3();
+    for (const mesh of sourceMeshes) {
+      box.expandByObject(mesh);
+    }
+    if (box.isEmpty()) {
+      box.setFromObject(raw);
+    }
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z, 0.001);
@@ -208,14 +272,18 @@ export class RandomProp {
     });
     prop.outlineMat = outlineMat;
 
-    attachSafeOutline(
-      sourceMeshes,
-      outlineMat,
-      prop.meshPivot,
-      prop.outlineMeshes,
-      prop.disposables,
-      22000,
-    );
+    for (const mesh of sourceMeshes) {
+      if (!mesh.geometry.attributes.normal) {
+        mesh.geometry.computeVertexNormals();
+      }
+      const outlineMesh = new THREE.Mesh(mesh.geometry, outlineMat);
+      outlineMesh.visible = false;
+      outlineMesh.castShadow = false;
+      outlineMesh.receiveShadow = false;
+      outlineMesh.raycast = () => {};
+      mesh.add(outlineMesh);
+      prop.outlineMeshes.push(outlineMesh);
+    }
 
     prop.spawnX = spawnPos.x;
     prop.spawnY = spawnPos.y + radius + 0.01;
@@ -330,9 +398,8 @@ export class RandomProp {
   }
 
   public stash(): void {
-    if (this.state !== 'held' && this.state !== 'stashed') return;
+    if (this.state !== 'held') return;
     this.state = 'stashed';
-    this.root.visible = false;
     this.root.removeFromParent();
   }
 
@@ -647,15 +714,6 @@ export class RandomProp {
     this.grounded = false;
   }
 
-  public applyVortexPull(ax: number, ay: number, az: number, dt: number): void {
-    if (this.state !== 'ground') return;
-    const massScale = THREE.MathUtils.clamp(0.24 / Math.max(0.08, this.radius), 0.4, 1.35);
-    this.vx += ax * massScale * dt;
-    this.vy += ay * massScale * dt;
-    this.vz += az * massScale * dt;
-    this.grounded = false;
-  }
-
   public addAttachedDecal(
     mesh: THREE.Mesh,
     geometry: THREE.BufferGeometry,
@@ -731,15 +789,14 @@ export class RandomPropManager {
     pools?: RoomSpawnPools,
     onPropProgress?: (id: string, label: string, phase: 'start' | 'done', fromCache?: boolean) => void,
     tableBudget?: DiningRoomTableBudget,
-    rng: () => number = Math.random,
   ): Promise<RandomPropManager> {
     const mgr = new RandomPropManager();
     const entries = getRdmEntriesForMap(map.mapId);
     if (entries.length === 0) return mgr;
 
     const metas = entries.map(([path]) => inferPropMeta(path));
-    const activePools = pools ?? scanRoomSpawnPools(map, rng);
-    const spots = RandomPropManager.pickSpotsForMetas(map, activePools, avoidSpots, metas, tableBudget, rng);
+    const activePools = pools ?? scanRoomSpawnPools(map);
+    const spots = RandomPropManager.pickSpotsForMetas(map, activePools, avoidSpots, metas, tableBudget);
 
     const loadedProps = await Promise.all(
       entries.map(async ([, url], i) => {
@@ -771,7 +828,6 @@ export class RandomPropManager {
     avoidSpots: THREE.Vector3[],
     metas: { targetSize: number }[],
     tableBudget?: DiningRoomTableBudget,
-    rng: () => number = Math.random,
   ): THREE.Vector3[] {
     const sp = map.spawnPoint;
     const found: THREE.Vector3[] = [];
@@ -779,9 +835,9 @@ export class RandomPropManager {
     for (let i = 0; i < metas.length; i++) {
       const isLarge = metas[i].targetSize >= 0.45;
       const fallback = new THREE.Vector3(
-        sp.x + (rng() - 0.5) * 3.0,
+        sp.x + (Math.random() - 0.5) * 3.0,
         sp.y,
-        sp.z - 1.4 + (rng() - 0.5) * 1.6,
+        sp.z - 1.4 + (Math.random() - 0.5) * 1.6,
       );
       found.push(
         pickRoomItemSpot(pools, map, avoidSpots, {
@@ -789,7 +845,6 @@ export class RandomPropManager {
           fallback,
           tableBudget,
           allowTable: !isLarge,
-          rng,
         }),
       );
     }
@@ -957,7 +1012,6 @@ export class RandomPropManager {
     pools?: RoomSpawnPools,
     avoidSpots?: THREE.Vector3[],
     tableBudget?: DiningRoomTableBudget,
-    rng: () => number = Math.random,
   ): void {
     this.heldProp = null;
     this.targetedProp = null;
@@ -968,7 +1022,6 @@ export class RandomPropManager {
         avoidSpots,
         this.props.map((p) => ({ targetSize: p.baseTargetSize })),
         tableBudget,
-        rng,
       );
       for (let i = 0; i < this.props.length; i++) {
         this.props[i].setSpawnSpot(spots[i]);

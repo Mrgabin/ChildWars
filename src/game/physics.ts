@@ -10,8 +10,6 @@ export interface PlayerInput {
   jumpHeld: boolean;
   jumpJustPressed: boolean;
   yaw: number;     // radians
-  speedMultiplier?: number;
-  jumpMultiplier?: number;
 }
 
 export interface StepEvent {
@@ -97,16 +95,6 @@ export class FirstPersonController {
   public triggerMicroStun(duration = 0.28): void {
     this.microStunTimer = Math.max(this.microStunTimer, duration);
     this.landingImpulse = Math.max(this.landingImpulse, 0.08);
-  }
-
-  public applyImpulse(ix: number, iy: number, iz: number): void {
-    if (this.noclip) return;
-    this.vx += ix;
-    this.vy += iy;
-    this.vz += iz;
-    if (iy > 0.5) {
-      this.grounded = false;
-    }
   }
 
   public getTargetEyeHeight(): number {
@@ -249,10 +237,7 @@ export class FirstPersonController {
     }
 
     if (this.jumpBufferTimer > 0 && this.coyoteTimer > 0) {
-      this.vy =
-        FirstPersonController.JUMP_VELOCITY *
-        (this.ridingSheep ? 1.42 : 1.0) *
-        (input.jumpMultiplier ?? 1);
+      this.vy = FirstPersonController.JUMP_VELOCITY * (this.ridingSheep ? 1.42 : 1.0);
       this.grounded = false;
       this.coyoteTimer = 0;
       this.jumpBufferTimer = 0;
@@ -275,7 +260,7 @@ export class FirstPersonController {
       : this.sprinting
         ? FirstPersonController.SPRINT_SPEED
         : FirstPersonController.WALK_SPEED;
-    const mountedSpeed = (this.ridingSheep ? baseMoveSpeed * 1.58 : baseMoveSpeed) * (input.speedMultiplier ?? 1);
+    const mountedSpeed = this.ridingSheep ? baseMoveSpeed * 1.58 : baseMoveSpeed;
     const moveSpeed = this.microStunTimer > 0 ? mountedSpeed * 0.35 : mountedSpeed;
     const targetVx = wishLen > 0 ? wishX * moveSpeed : 0;
     const targetVz = wishLen > 0 ? wishZ * moveSpeed : 0;
@@ -288,10 +273,6 @@ export class FirstPersonController {
     const alpha = 1 - Math.exp(-response * dt);
     this.vx += (targetVx - this.vx) * alpha;
     this.vz += (targetVz - this.vz) * alpha;
-    if (wishLen === 0 && this.grounded && Math.hypot(this.vx, this.vz) < 0.08) {
-      this.vx = 0;
-      this.vz = 0;
-    }
 
     const prevX = this.x;
     const prevY = this.y;

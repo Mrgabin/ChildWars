@@ -1,11 +1,5 @@
 import * as THREE from 'three';
 import { loadCachedGltf } from './assetCache';
-import {
-  cloneObjectHierarchyIterative,
-  computeIterativeBox3,
-  optimizeObjectMaterialsAndTextures,
-  traverseIterative,
-} from './gltfUtils';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
 import {
@@ -17,7 +11,6 @@ import {
 import type { HeldPose } from './types';
 import type { LoadedMap } from './world';
 import bombUrl from './Objet/utiliter/bomb.glb?url';
-import { getBombVariant, type BombVariantId } from './bombVariants';
 
 export const DEFAULT_BOMB_HELD_POSE: HeldPose = {
   posX: 0.25,
@@ -29,7 +22,7 @@ export const DEFAULT_BOMB_HELD_POSE: HeldPose = {
   scale: 0.95,
 };
 
-export type BombState = 'ground' | 'held' | 'stashed' | 'thrown' | 'respawning' | 'spent';
+export type BombState = 'ground' | 'held' | 'stashed' | 'thrown' | 'respawning';
 
 const _capsuleSeg = new THREE.Line3();
 const _capsuleBox = new THREE.Box3();
@@ -54,15 +47,13 @@ export interface BombUpdateEvents {
 
 export class BombProp {
   public readonly kind = 'bomb' as const;
-  public label = 'Grenade';
-  public promptLabel = 'la grenade';
-  public variantId: BombVariantId = 'classic';
-  public isOneShot = false;
-  public stickyAttached = false;
+  public readonly label = 'Grenade';
+  public readonly promptLabel = 'la grenade';
 
   public state: BombState = 'ground';
   public root = new THREE.Group();
   private meshPivot = new THREE.Group();
+  private fuseLight: THREE.PointLight;
   private fuseGlowMat: THREE.MeshBasicMaterial;
   private fuseGlowMesh: THREE.Mesh;
 
@@ -102,13 +93,16 @@ export class BombProp {
   private constructor() {
     this.root.add(this.meshPivot);
 
-    const glowGeo = new THREE.SphereGeometry(0.044, 8, 8);
+    this.fuseLight = new THREE.PointLight(0xff4d1a, 0, 2.5, 2);
+    this.fuseLight.position.set(0, 0.11, 0);
+    this.meshPivot.add(this.fuseLight);
+
+    const glowGeo = new THREE.SphereGeometry(0.032, 8, 8);
     this.fuseGlowMat = new THREE.MeshBasicMaterial({
       color: 0xff5a1f,
       transparent: true,
       opacity: 0,
       depthWrite: false,
-      blending: THREE.AdditiveBlending,
     });
     this.fuseGlowMesh = new THREE.Mesh(glowGeo, this.fuseGlowMat);
     this.fuseGlowMesh.position.set(0, 0.11, 0);
@@ -118,11 +112,6 @@ export class BombProp {
   }
 
   public loadedFromCache = false;
-  private static resolvedProtoCache: {
-    templateScene: THREE.Group;
-    outlineMat: THREE.ShaderMaterial;
-    fromCache: boolean;
-  } | null = null;
   private static prototypeCache = new Map<
     string,
     Promise<{
@@ -148,8 +137,7 @@ export class BombProp {
       const { gltf, fromCache } = await loadCachedGltf(bombUrl);
       const raw = gltf.scene;
 
-      optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
-      traverseIterative(raw, (child) => {
+      raw.traverse((child) => {
         if ((child as THREE.Mesh).isMesh) {
           const mesh = child as THREE.Mesh;
           mesh.castShadow = !isSoftwareGl;
@@ -162,6 +150,12 @@ export class BombProp {
             if (/outline/i.test(m.name)) {
               isToonOutline = true;
             }
+            const std = m as THREE.MeshStandardMaterial;
+            if (std.map) {
+              std.map.anisotropy = Math.min(4, maxAnisotropy);
+              std.map.needsUpdate = true;
+            }
+            std.needsUpdate = true;
           }
           mesh.userData.__isToonOutline = isToonOutline;
           if (!isToonOutline && !mesh.geometry.attributes.normal) {
@@ -170,7 +164,8 @@ export class BombProp {
         }
       });
 
-      const box = computeIterativeBox3(raw);
+      raw.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(raw);
       const size = box.getSize(new THREE.Vector3());
       const center = box.getCenter(new THREE.Vector3());
       const maxDim = Math.max(size.x, size.y, size.z, 0.001);
@@ -201,9 +196,7 @@ export class BombProp {
         depthWrite: false,
       });
 
-      const result = { templateScene: raw, outlineMat, fromCache };
-      BombProp.resolvedProtoCache = result;
-      return result;
+      return { templateScene: raw, outlineMat, fromCache };
     })().catch((err) => {
       BombProp.prototypeCache.delete(key);
       throw err;
@@ -221,118 +214,6 @@ export class BombProp {
     return { fromCache: proto.fromCache };
   }
 
-  public static createDynamicSync(
-    isSoftwareGl: boolean,
-    variantId: BombVariantId = 'classic',
-    showVariantName = true,
-  ): BombProp | null {
-    const proto = BombProp.resolvedProtoCache;
-    if (!proto) return null;
-    const bomb = new BombProp();
-    bomb.isOneShot = true;
-    bomb.loadedFromCache = proto.fromCache;
-    bomb.populateFromProto(proto, isSoftwareGl);
-    bomb.setVariant(variantId, showVariantName);
-    return bomb;
-  }
-
-  private populateFromProto(
-    proto: { templateScene: THREE.Group; outlineMat: THREE.ShaderMaterial; fromCache: boolean },
-    isSoftwareGl: boolean,
-  ): void {
-    const raw = cloneObjectHierarchyIterative(proto.templateScene);
-    const outlineCandidates: THREE.Mesh[] = [];
-    traverseIterative(raw, (child) => {
-      if ((child as THREE.Mesh).isMesh) {
-        const mesh = child as THREE.Mesh;
-        mesh.castShadow = !isSoftwareGl && !this.isOneShot;
-        mesh.receiveShadow = !this.isOneShot;
-        if (!mesh.userData.__isToonOutline) {
-          outlineCandidates.push(mesh);
-        }
-      }
-    });
-
-    this.meshPivot.add(raw);
-
-    for (const mesh of outlineCandidates) {
-      const outlineMesh = new THREE.Mesh(mesh.geometry, proto.outlineMat);
-      outlineMesh.visible = false;
-      outlineMesh.castShadow = false;
-      outlineMesh.receiveShadow = false;
-      outlineMesh.raycast = () => {};
-      mesh.add(outlineMesh);
-      this.outlineMeshes.push(outlineMesh);
-    }
-  }
-
-  public setVariant(variantId: BombVariantId, showVariantName = true): void {
-    this.variantId = variantId;
-    const def = getBombVariant(variantId);
-    this.fuseGlowMat.color.setHex(def.lightColor);
-    if (showVariantName) {
-      this.label = def.name;
-      this.promptLabel = def.name;
-    } else {
-      this.label = 'Grenade';
-      this.promptLabel = 'la grenade';
-    }
-  }
-
-  public attachHeld(camera: THREE.Camera, pose?: HeldPose): void {
-    if (pose) {
-      this.heldPose = { ...pose };
-    }
-    this.state = 'held';
-    this.armed = false;
-    this.stickyAttached = false;
-    this.fuseTimer = 0;
-    this.tickAccumulator = 0;
-    this.setCursorTargeted(false);
-    this.vx = 0;
-    this.vy = 0;
-    this.vz = 0;
-    this.currentPose = {
-      ...this.heldPose,
-      posY: this.heldPose.posY - 0.12,
-      rotX: this.heldPose.rotX + 14,
-    };
-    this.root.removeFromParent();
-    camera.add(this.root);
-    this.root.visible = true;
-    this.applyHeldTransform(0, 0);
-  }
-
-  public launchFromWorld(
-    scene: THREE.Scene,
-    origin: THREE.Vector3,
-    vx: number,
-    vy: number,
-    vz: number,
-    fuseSec: number,
-  ): void {
-    this.state = 'thrown';
-    this.armed = true;
-    this.stickyAttached = false;
-    this.fuseTimer = fuseSec;
-    this.tickAccumulator = 0;
-    this.x = origin.x;
-    this.y = origin.y;
-    this.z = origin.z;
-    this.vx = vx;
-    this.vy = vy;
-    this.vz = vz;
-    this.rotVelX = (Math.random() - 0.5) * 16;
-    this.rotVelY = (Math.random() - 0.5) * 14;
-    this.rotVelZ = (Math.random() - 0.5) * 16;
-    this.grounded = false;
-    this.root.removeFromParent();
-    scene.add(this.root);
-    this.root.visible = true;
-    this.root.position.set(this.x, this.y, this.z);
-    this.meshPivot.scale.setScalar(0.75);
-  }
-
   public static async load(
     scene: THREE.Scene,
     map: LoadedMap,
@@ -342,15 +223,14 @@ export class BombProp {
     pools?: RoomSpawnPools,
     preferTable = false,
     tableBudget?: DiningRoomTableBudget,
-    rng: () => number = Math.random,
   ): Promise<BombProp> {
     const bomb = new BombProp();
     const proto = await BombProp.getOrLoadPrototype(maxAnisotropy, isSoftwareGl);
     bomb.loadedFromCache = proto.fromCache;
 
-    const raw = cloneObjectHierarchyIterative(proto.templateScene);
+    const raw = proto.templateScene.clone(true);
     const outlineCandidates: THREE.Mesh[] = [];
-    traverseIterative(raw, (child) => {
+    raw.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
         mesh.castShadow = !isSoftwareGl;
@@ -373,8 +253,8 @@ export class BombProp {
       bomb.outlineMeshes.push(outlineMesh);
     }
 
-    const activePools = pools ?? scanRoomSpawnPools(map, rng);
-    bomb.randomizeSpawn(activePools, map, avoidSpots, preferTable, tableBudget, rng);
+    const activePools = pools ?? scanRoomSpawnPools(map);
+    bomb.randomizeSpawn(activePools, map, avoidSpots, preferTable, tableBudget);
     bomb.resetToGround(scene);
 
     return bomb;
@@ -386,19 +266,17 @@ export class BombProp {
     avoidSpots: THREE.Vector3[],
     _preferTable = false,
     tableBudget?: DiningRoomTableBudget,
-    rng: () => number = Math.random,
   ): void {
     const sp = map.spawnPoint;
     const fallback = new THREE.Vector3(
-      sp.x + (rng() - 0.5) * 2.6,
+      sp.x + (Math.random() - 0.5) * 2.6,
       sp.y,
-      sp.z - 1.1 - rng() * 1.4,
+      sp.z - 1.1 - Math.random() * 1.4,
     );
     const spot = pickRoomItemSpot(pools, map, avoidSpots, {
       minSeparation: 0.8,
       fallback,
       tableBudget,
-      rng,
     });
     this.spawnX = spot.x;
     this.spawnY = spot.y + BombProp.REST_HALF_HEIGHT;
@@ -408,11 +286,11 @@ export class BombProp {
   public resetToGround(scene: THREE.Scene): void {
     this.state = 'ground';
     this.armed = false;
-    this.stickyAttached = false;
     this.fuseTimer = 0;
     this.tickAccumulator = 0;
     this.respawnTimer = 0;
     this.setCursorTargeted(false);
+    this.fuseLight.intensity = 0;
     this.fuseGlowMat.opacity = 0;
 
     this.x = this.spawnX;
@@ -497,23 +375,9 @@ export class BombProp {
     this.applyHeldTransform(0, 0);
   }
 
-  public consumeToRespawn(delaySec = 6.0): void {
-    this.armed = false;
-    this.stickyAttached = false;
-    this.fuseTimer = 0;
-    this.tickAccumulator = 0;
-    this.setCursorTargeted(false);
-    this.fuseGlowMat.opacity = 0;
-    this.root.visible = false;
-    this.root.removeFromParent();
-    this.state = 'respawning';
-    this.respawnTimer = delaySec;
-  }
-
   public stash(): void {
-    if (this.state !== 'held' && this.state !== 'stashed') return;
+    if (this.state !== 'held') return;
     this.state = 'stashed';
-    this.root.visible = false;
     this.root.removeFromParent();
   }
 
@@ -531,11 +395,10 @@ export class BombProp {
     this.applyHeldTransform(0, 0);
   }
 
-  public arm(customFuseSec?: number): boolean {
+  public arm(): boolean {
     if (this.state !== 'held' || this.armed) return false;
     this.armed = true;
-    this.stickyAttached = false;
-    this.fuseTimer = customFuseSec ?? BombProp.FUSE_DURATION;
+    this.fuseTimer = BombProp.FUSE_DURATION;
     this.tickAccumulator = 0;
     return true;
   }
@@ -665,8 +528,8 @@ export class BombProp {
       }
 
       const pulse = 0.5 + 0.5 * Math.sin(performance.now() * (urgent ? 0.036 : 0.016));
-      this.fuseGlowMat.opacity = 0.45 + pulse * 0.55;
-      this.fuseGlowMesh.scale.setScalar(0.85 + pulse * 0.65);
+      this.fuseLight.intensity = 0.8 + pulse * 1.8;
+      this.fuseGlowMat.opacity = 0.4 + pulse * 0.6;
 
       if (this.fuseTimer <= 0) {
         const boomPos = new THREE.Vector3();
@@ -678,23 +541,20 @@ export class BombProp {
           boomPos.set(this.x, this.y, this.z);
         }
         this.armed = false;
-        this.stickyAttached = false;
+        this.fuseLight.intensity = 0;
         this.fuseGlowMat.opacity = 0;
         this.root.removeFromParent();
-        if (this.isOneShot) {
-          this.state = 'spent';
-        } else {
-          this.state = 'respawning';
-          this.respawnTimer = BombProp.RESPAWN_DURATION;
-        }
+        this.state = 'respawning';
+        this.respawnTimer = BombProp.RESPAWN_DURATION;
         events.explodedAt = boomPos;
         return events;
       }
     } else {
+      this.fuseLight.intensity = 0;
       this.fuseGlowMat.opacity = 0;
     }
 
-    if (this.state === 'stashed' || this.state === 'spent') {
+    if (this.state === 'stashed') {
       return events;
     }
 
@@ -714,24 +574,16 @@ export class BombProp {
       return events;
     }
 
-    if (this.stickyAttached && this.state === 'thrown') {
-      this.root.position.set(this.x, this.y, this.z);
-      return events;
-    }
-
     // Player bumping/walking against ground grenades pushes them off tables/surfaces
     if (this.state === 'ground') {
       this.resolvePlayerPush(player);
     }
-
-    const isSticky = this.state === 'thrown' && Boolean(getBombVariant(this.variantId).sticky);
 
     // Ground or Thrown physics
     const subSteps = Math.min(4, Math.max(1, Math.ceil(dt / (1 / 120))));
     const subDt = dt / subSteps;
 
     for (let s = 0; s < subSteps; s++) {
-      if (this.stickyAttached) break;
       const prevX = this.x;
       const prevZ = this.z;
 
@@ -752,13 +604,11 @@ export class BombProp {
       _capsuleBox.expandByScalar(r + 0.15);
 
       let hitFloor = false;
-      let hitSurface = false;
       map.bvh.shapecast({
         intersectsBounds: (box) => _capsuleBox.intersectsBox(box),
         intersectsTriangle: (tri) => {
           const dist = tri.closestPointToSegment(_capsuleSeg, _triPoint, _segPoint);
           if (dist >= r) return false;
-          hitSurface = true;
 
           _delta.subVectors(_segPoint, _triPoint);
           const d = _delta.length();
@@ -794,17 +644,6 @@ export class BombProp {
       this.y = _capsuleSeg.start.y;
       this.z = _capsuleSeg.start.z;
       this.grounded = hitFloor;
-
-      if (isSticky && hitSurface) {
-        this.vx = 0;
-        this.vy = 0;
-        this.vz = 0;
-        this.rotVelX = 0;
-        this.rotVelY = 0;
-        this.rotVelZ = 0;
-        this.stickyAttached = true;
-        break;
-      }
 
       const damp = this.grounded ? 3.2 : 0.35;
       const alpha = Math.exp(-damp * subDt);
@@ -878,14 +717,6 @@ export class BombProp {
     this.rotVelX += (Math.random() - 0.5) * 10;
     this.rotVelY += (Math.random() - 0.5) * 10;
     this.rotVelZ += (Math.random() - 0.5) * 10;
-    this.grounded = false;
-  }
-
-  public applyVortexPull(ax: number, ay: number, az: number, dt: number): void {
-    if ((this.state !== 'ground' && this.state !== 'thrown') || this.stickyAttached) return;
-    this.vx += ax * dt;
-    this.vy += ay * dt;
-    this.vz += az * dt;
     this.grounded = false;
   }
 

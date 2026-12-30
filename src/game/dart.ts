@@ -1,11 +1,5 @@
 import * as THREE from 'three';
 import { fetchCachedAssetBytes, loadCachedGltf } from './assetCache';
-import {
-  attachSafeOutline,
-  optimizeObjectMaterialsAndTextures,
-  traverseIterative,
-  updateWorldMatricesIterative,
-} from './gltfUtils';
 import type { BombProp } from './bomb';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
@@ -115,8 +109,7 @@ export class DartProp {
     const sourceMeshes: THREE.Mesh[] = [];
     const flightMeshes: THREE.Mesh[] = [];
 
-    optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
-    traverseIterative(raw, (child) => {
+    raw.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
         sourceMeshes.push(mesh);
@@ -126,11 +119,22 @@ export class DartProp {
         if (/cube/i.test(mesh.name)) {
           flightMeshes.push(mesh);
         }
+
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const m of mats) {
+          if (!m) continue;
+          const std = m as THREE.MeshStandardMaterial;
+          if (std.map) {
+            std.map.anisotropy = Math.min(4, maxAnisotropy);
+            std.map.needsUpdate = true;
+          }
+          std.needsUpdate = true;
+        }
       }
     });
 
     // Align principal axis so the sharp needle tip points strictly toward +Z
-    updateWorldMatricesIterative(raw);
+    raw.updateMatrixWorld(true);
     const box = new THREE.Box3();
     const centroid = new THREE.Vector3();
     let totalVerts = 0;
@@ -242,7 +246,18 @@ export class DartProp {
       depthWrite: false,
     });
 
-    attachSafeOutline(sourceMeshes, outlineMat, dart.meshPivot, dart.outlineMeshes, dart.disposables, 22000);
+    for (const mesh of sourceMeshes) {
+      if (!mesh.geometry.attributes.normal) {
+        mesh.geometry.computeVertexNormals();
+      }
+      const outlineMesh = new THREE.Mesh(mesh.geometry, outlineMat);
+      outlineMesh.visible = false;
+      outlineMesh.castShadow = false;
+      outlineMesh.receiveShadow = false;
+      outlineMesh.raycast = () => {};
+      mesh.add(outlineMesh);
+      dart.outlineMeshes.push(outlineMesh);
+    }
 
     const activePools = pools ?? scanRoomSpawnPools(map);
     dart.randomizeSpawn(activePools, map, avoidSpots, tableBudget);
@@ -272,26 +287,24 @@ export class DartProp {
     map: LoadedMap,
     avoidSpots: THREE.Vector3[],
     tableBudget?: DiningRoomTableBudget,
-    rng: () => number = Math.random,
   ): void {
     const sp = map.spawnPoint;
     const fallback = new THREE.Vector3(
-      sp.x + (rng() - 0.5) * 2.2,
+      sp.x + (Math.random() - 0.5) * 2.2,
       sp.y,
-      sp.z - 1.3 - rng() * 1.1,
+      sp.z - 1.3 - Math.random() * 1.1,
     );
     const spot = pickRoomItemSpot(pools, map, avoidSpots, {
       minSeparation: 0.78,
       fallback,
       tableBudget,
-      rng,
     });
     this.spawnX = spot.x;
     this.spawnY = spot.y + 0.025;
     this.spawnZ = spot.z;
   }
 
-  public resetToGround(scene: THREE.Scene, rng: () => number = Math.random): void {
+  public resetToGround(scene: THREE.Scene): void {
     this.state = 'ground';
     this.setCursorTargeted(false);
     this.flyAge = 0;
@@ -304,7 +317,7 @@ export class DartProp {
     scene.add(this.root);
     this.root.visible = true;
     this.root.position.set(this.x, this.y, this.z);
-    this.root.rotation.set(0, rng() * Math.PI * 2, 0);
+    this.root.rotation.set(0, Math.random() * Math.PI * 2, 0);
     this.meshPivot.rotation.set(0, 0, 0);
     this.meshPivot.scale.setScalar(1);
   }
@@ -363,9 +376,8 @@ export class DartProp {
   }
 
   public stash(): void {
-    if (this.state !== 'held' && this.state !== 'stashed') return;
+    if (this.state !== 'held') return;
     this.state = 'stashed';
-    this.root.visible = false;
     this.root.removeFromParent();
   }
 

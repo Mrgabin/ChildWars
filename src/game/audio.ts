@@ -3,11 +3,10 @@ import {
   getCachedMediaUrl,
   warmWebCacheUrls,
 } from './assetCache';
-import type { BombVariantId } from './bombVariants';
-import type { AudioVolumes, MapId } from './types';
+import type { AudioVolumes } from './types';
 import accroupieUrl from './song/DiningRoom/AccroupieDiningRoom.wav?url';
 import courirUrl from './song/DiningRoom/CourirDiningRoom.wav?url';
-import familyDinnerUrl from './song/DiningRoom/Parents.DiningRoom.wav?url';
+import familyDinnerUrl from './song/DiningRoom/familydinner.wav?url';
 import marcheUrl from './song/DiningRoom/MarcheDiningRoom.wav?url';
 import sautDecollageUrl from './song/DiningRoom/sautDiningRoom/saut décollage.mp4?url';
 import land1Url from './song/DiningRoom/sautDiningRoom/Untitled Project (1).mp4?url';
@@ -47,7 +46,7 @@ export const DEFAULT_AUDIO_VOLUMES: AudioVolumes = {
   mouvements: 1.0,
 };
 
-const CORE_SFX_URLS = [
+const ALL_SFX_URLS = [
   marcheUrl,
   courirUrl,
   accroupieUrl,
@@ -57,22 +56,22 @@ const CORE_SFX_URLS = [
   land3Url,
   land4Url,
   land5Url,
-  whistleblowUrl,
-  dropUrl,
-  recupeUrl,
-];
-
-const WATERGUN_SFX_URLS = [watergunEquipUrl, watergunReloadUrl, watergunShootUrl];
-const WOODGUN_SFX_URLS = [woodgunReloadUrl, woodgunShootUrl];
-const NERFGUN_SFX_URLS = [
+  watergunEquipUrl,
+  watergunReloadUrl,
+  watergunShootUrl,
+  woodgunReloadUrl,
+  woodgunShootUrl,
   nerfReloadUrl,
   nerfShoot1Url,
   nerfShoot2Url,
   nerfShoot3Url,
   nerfShoot4Url,
   nerfShoot5Url,
+  bombExplosionUrl,
+  whistleblowUrl,
+  dropUrl,
+  recupeUrl,
 ];
-const BOMB_SFX_URLS = [bombExplosionUrl];
 
 /**
  * Manages ambient loop, movement loops, jump/landing clips, and item/weapon SFX.
@@ -97,8 +96,6 @@ export class SoundEngine {
   private lastNerfShootIndex = -1;
   private unlocked = false;
   private ambientDesired = false;
-  private currentMapId: MapId = 'diningroom';
-  private pendingWhistle = false;
   private disposed = false;
   private currentMode: MovementAudioMode = 'idle';
 
@@ -110,27 +107,14 @@ export class SoundEngine {
   private decodingUrls = new Set<string>();
   private musicCached = false;
 
-  private activeSfxUrls: string[] = [...CORE_SFX_URLS, familyDinnerUrl];
-
-  private activeAmbientSource: AudioBufferSourceNode | null = null;
-  private activeAmbientGain: GainNode | null = null;
-
   private activeMoveSource: AudioBufferSourceNode | null = null;
   private activeMoveGain: GainNode | null = null;
   private activeMoveMode: MovementAudioMode = 'idle';
-  private moveSyncToken = 0;
 
   private carMotorOsc: OscillatorNode | null = null;
   private carMotorSubOsc: OscillatorNode | null = null;
   private carMotorFilter: BiquadFilterNode | null = null;
   private carMotorGain: GainNode | null = null;
-
-  private droneOsc: OscillatorNode | null = null;
-  private droneSubOsc: OscillatorNode | null = null;
-  private droneLfo: OscillatorNode | null = null;
-  private droneLfoGain: GainNode | null = null;
-  private droneFilter: BiquadFilterNode | null = null;
-  private droneGain: GainNode | null = null;
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -148,43 +132,21 @@ export class SoundEngine {
       this.fallbackWalkAudio = this.createTrack(marcheUrl, true, this.volumes.mouvements);
       this.fallbackSprintAudio = this.createTrack(courirUrl, true, this.volumes.mouvements);
       this.fallbackCrouchAudio = this.createTrack(accroupieUrl, true, this.volumes.mouvements);
+
+      // Eagerly fetch SFX bytes immediately so WebAudio decode is instant on first user gesture
+      for (const url of ALL_SFX_URLS) {
+        void this.prefetchRawBytes(url);
+      }
     }
   }
 
-  public async preloadRequiredSfx(opts?: {
-    allowWatergun?: boolean;
-    allowWoodgun?: boolean;
-    allowNerfgun?: boolean;
-    allowBomb?: boolean;
-    mapId?: MapId;
-  }): Promise<{ fromCacheCount: number; totalCount: number }> {
-    if (opts?.mapId) {
-      this.setMapId(opts.mapId);
-    }
-    const urls = [...CORE_SFX_URLS];
-    if (this.currentMapId === 'diningroom') {
-      urls.push(familyDinnerUrl);
-    }
-    if (opts?.allowWatergun) urls.push(...WATERGUN_SFX_URLS);
-    if (opts?.allowWoodgun) urls.push(...WOODGUN_SFX_URLS);
-    if (opts?.allowNerfgun) urls.push(...NERFGUN_SFX_URLS);
-    if (opts?.allowBomb) urls.push(...BOMB_SFX_URLS);
-    this.activeSfxUrls = urls;
-    const results = await Promise.all(urls.map((url) => this.prefetchRawBytes(url)));
+  public async preloadAllSfx(): Promise<{ fromCacheCount: number; totalCount: number }> {
+    const results = await Promise.all(ALL_SFX_URLS.map((url) => this.prefetchRawBytes(url)));
     let fromCacheCount = 0;
     for (const hit of results) {
       if (hit) fromCacheCount++;
     }
-    return { fromCacheCount, totalCount: urls.length };
-  }
-
-  public setMapId(mapId: MapId): void {
-    this.currentMapId = mapId;
-    if (mapId === 'diningroom' && !this.activeSfxUrls.includes(familyDinnerUrl)) {
-      this.activeSfxUrls.push(familyDinnerUrl);
-      void this.prefetchRawBytes(familyDinnerUrl);
-    }
-    this.syncAmbientPlayback();
+    return { fromCacheCount, totalCount: ALL_SFX_URLS.length };
   }
 
   public warmMusicCacheInBackground(): void {
@@ -237,13 +199,7 @@ export class SoundEngine {
       if (!this.disposed) {
         this.decodedBuffers.set(url, decoded);
         this.rawBuffers.delete(url);
-        if (url === familyDinnerUrl) {
-          this.syncAmbientPlayback();
-        } else if (
-          this.currentMode !== 'idle' &&
-          this.activeMoveMode === this.currentMode &&
-          !this.activeMoveSource
-        ) {
+        if (this.activeMoveMode === this.currentMode && this.currentMode !== 'idle' && !this.activeMoveSource) {
           this.syncMovementLoop();
         }
       }
@@ -270,13 +226,6 @@ export class SoundEngine {
   public setVolumes(next: AudioVolumes): void {
     this.volumes = { ...next };
     this.applyTrackVolume(this.ambientAudio, this.volumes.ambiance);
-    if (this.activeAmbientGain && this.sfxCtx) {
-      this.activeAmbientGain.gain.setTargetAtTime(
-        Math.max(0, Math.min(2.4, this.volumes.ambiance * 2.2)),
-        this.sfxCtx.currentTime,
-        0.03,
-      );
-    }
     for (const el of this.musicTracks) {
       this.applyTrackVolume(el, this.volumes.musique);
     }
@@ -318,89 +267,31 @@ export class SoundEngine {
     }
   }
 
-  private stopWebAudioAmbient(): void {
-    if (this.activeAmbientSource) {
-      try {
-        this.activeAmbientSource.stop();
-        this.activeAmbientSource.disconnect();
-      } catch {
-        // Ignore
-      }
-      this.activeAmbientSource = null;
-    }
-    if (this.activeAmbientGain) {
-      try {
-        this.activeAmbientGain.disconnect();
-      } catch {
-        // Ignore
-      }
-      this.activeAmbientGain = null;
-    }
-  }
-
-  private syncAmbientPlayback(): void {
-    const shouldPlayDiningAmbient =
-      !this.disposed && this.ambientDesired && this.currentMapId === 'diningroom';
-
-    if (!shouldPlayDiningAmbient) {
-      this.stopWebAudioAmbient();
-      this.pauseTrack(this.ambientAudio);
-      return;
-    }
-
-    const ctx = this.sfxCtx;
-    const buf = this.decodedBuffers.get(familyDinnerUrl);
-    if (ctx && buf && ctx.state === 'running') {
-      this.pauseTrack(this.ambientAudio);
-      if (!this.activeAmbientSource) {
-        const src = ctx.createBufferSource();
-        src.buffer = buf;
-        src.loop = true;
-        const gain = ctx.createGain();
-        // Parents.DiningRoom.wav sits at -30.6 dB mean vs -15.5 dB music; boost gently so DiningRoom ambiance stays audible
-        gain.gain.setValueAtTime(
-          Math.max(0, Math.min(2.4, this.volumes.ambiance * 2.2)),
-          ctx.currentTime,
-        );
-        src.connect(gain);
-        gain.connect(ctx.destination);
-        src.start(0);
-        this.activeAmbientSource = src;
-        this.activeAmbientGain = gain;
-      } else if (this.activeAmbientGain) {
-        this.activeAmbientGain.gain.setTargetAtTime(
-          Math.max(0, Math.min(2.4, this.volumes.ambiance * 2.2)),
-          ctx.currentTime,
-          0.03,
-        );
-      }
-      return;
-    }
-
-    if (this.ambientAudio && this.ambientAudio.paused) {
-      const p = this.ambientAudio.play();
-      if (p && typeof p.catch === 'function') {
-        p.catch(() => {});
-      }
-    }
-  }
-
   public setAmbientPlaying(active: boolean): void {
     this.ambientDesired = active;
-    this.syncAmbientPlayback();
     if (active) {
+      if (this.ambientAudio && this.ambientAudio.paused) {
+        const p = this.ambientAudio.play();
+        if (p && typeof p.catch === 'function') {
+          p.catch(() => {});
+        }
+      }
       if (!this.currentMusic) {
         this.startRandomMusic();
       } else if (this.currentMusic.paused) {
         this.playTrack(this.currentMusic);
       }
     } else {
+      this.pauseTrack(this.ambientAudio);
       this.pauseTrack(this.currentMusic);
     }
   }
 
   public unlock(): void {
     if (this.ambientDesired) {
+      if (this.ambientAudio && this.ambientAudio.paused) {
+        this.playTrack(this.ambientAudio);
+      }
       if (!this.currentMusic) {
         this.startRandomMusic();
       } else if (this.currentMusic.paused) {
@@ -410,42 +301,10 @@ export class SoundEngine {
 
     const ctx = this.ensureSfxContext();
     if (ctx) {
-      for (const url of this.activeSfxUrls) {
+      for (const url of ALL_SFX_URLS) {
         if (!this.decodedBuffers.has(url)) {
           void this.decodeCachedUrl(url);
         }
-      }
-      if (ctx.state === 'running') {
-        this.syncAmbientPlayback();
-      } else {
-        ctx
-          .resume()
-          .then(() => {
-            if (!this.disposed) this.syncAmbientPlayback();
-          })
-          .catch(() => {});
-      }
-      if (this.pendingWhistle) {
-        if (ctx.state === 'running') {
-          this.pendingWhistle = false;
-          this.playWhistle();
-        } else {
-          ctx
-            .resume()
-            .then(() => {
-              if (!this.disposed && this.pendingWhistle && ctx.state === 'running') {
-                this.pendingWhistle = false;
-                this.playWhistle();
-              }
-            })
-            .catch(() => {});
-        }
-      }
-    } else {
-      this.syncAmbientPlayback();
-      if (this.pendingWhistle) {
-        this.pendingWhistle = false;
-        this.playWhistle();
       }
     }
 
@@ -469,7 +328,7 @@ export class SoundEngine {
         data[i] = Math.random() * 2 - 1;
       }
       this.noiseBuffer = buffer;
-      for (const url of this.activeSfxUrls) {
+      for (const url of ALL_SFX_URLS) {
         void this.decodeCachedUrl(url);
       }
     }
@@ -540,17 +399,14 @@ export class SoundEngine {
   }
 
   private syncMovementLoop(): void {
-    const token = ++this.moveSyncToken;
+    if (!this.unlocked || this.disposed) return;
+    const mode = this.currentMode;
+
     this.stopWebAudioMovement();
     this.pauseTrack(this.fallbackWalkAudio);
     this.pauseTrack(this.fallbackSprintAudio);
     this.pauseTrack(this.fallbackCrouchAudio);
 
-    if (!this.unlocked || this.disposed) {
-      this.activeMoveMode = 'idle';
-      return;
-    }
-    const mode = this.currentMode;
     this.activeMoveMode = mode;
     if (mode === 'idle') return;
 
@@ -579,25 +435,13 @@ export class SoundEngine {
         : mode === 'sprint'
           ? this.fallbackSprintAudio
           : this.fallbackCrouchAudio;
-    if (!fallbackEl) return;
-    const p = fallbackEl.play();
-    if (p && typeof p.then === 'function') {
-      p.then(() => {
-        if (this.disposed || token !== this.moveSyncToken || this.currentMode !== mode) {
-          fallbackEl.pause();
-          fallbackEl.currentTime = 0;
-        }
-      }).catch(() => {});
-    }
+    this.playTrack(fallbackEl);
   }
 
   public updateMovementAudio(mode: MovementAudioMode): void {
     if (mode === this.currentMode) return;
     this.currentMode = mode;
-    if (!this.unlocked) {
-      if (mode === 'idle') this.stopMovement();
-      return;
-    }
+    if (!this.unlocked) return;
     this.syncMovementLoop();
   }
 
@@ -838,150 +682,6 @@ export class SoundEngine {
     }
   }
 
-  public playDroneActivate(): void {
-    const ctx = this.ensureSfxContext();
-    if (!ctx) return;
-    const vol = Math.max(0, Math.min(1, this.volumes.objets));
-    if (vol <= 0.001) return;
-
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(340, now);
-    osc.frequency.exponentialRampToValueAtTime(860, now + 0.14);
-    osc.frequency.exponentialRampToValueAtTime(1240, now + 0.24);
-    gain.gain.setValueAtTime(0.16 * vol, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.3);
-  }
-
-  public updateDroneFlightAudio(active: boolean, speedRatio: number): void {
-    if (!active || !this.unlocked || this.disposed) {
-      this.stopDroneFlightAudio();
-      return;
-    }
-    const vol = Math.max(0, Math.min(1, this.volumes.objets));
-    if (vol <= 0.001) {
-      this.stopDroneFlightAudio();
-      return;
-    }
-    const ctx = this.ensureSfxContext();
-    if (!ctx) return;
-
-    const ratio = Math.max(0, Math.min(1.2, speedRatio));
-    const now = ctx.currentTime;
-    if (
-      !this.droneOsc ||
-      !this.droneSubOsc ||
-      !this.droneLfo ||
-      !this.droneLfoGain ||
-      !this.droneFilter ||
-      !this.droneGain
-    ) {
-      const osc = ctx.createOscillator();
-      const subOsc = ctx.createOscillator();
-      const lfo = ctx.createOscillator();
-      const lfoGain = ctx.createGain();
-      const filter = ctx.createBiquadFilter();
-      const gain = ctx.createGain();
-
-      osc.type = 'sawtooth';
-      subOsc.type = 'triangle';
-      lfo.type = 'sine';
-      lfo.frequency.setValueAtTime(28, now);
-      lfoGain.gain.setValueAtTime(0.015, now);
-
-      filter.type = 'bandpass';
-      filter.Q.setValueAtTime(1.8, now);
-      filter.frequency.setValueAtTime(880, now);
-
-      gain.gain.setValueAtTime(0.001, now);
-
-      osc.connect(filter);
-      subOsc.connect(filter);
-      filter.connect(gain);
-      lfo.connect(lfoGain);
-      lfoGain.connect(gain.gain);
-      gain.connect(ctx.destination);
-
-      osc.start(now);
-      subOsc.start(now);
-      lfo.start(now);
-
-      this.droneOsc = osc;
-      this.droneSubOsc = subOsc;
-      this.droneLfo = lfo;
-      this.droneLfoGain = lfoGain;
-      this.droneFilter = filter;
-      this.droneGain = gain;
-    }
-
-    this.droneOsc.frequency.setTargetAtTime(215 + ratio * 155, now, 0.04);
-    this.droneSubOsc.frequency.setTargetAtTime(108 + ratio * 78, now, 0.04);
-    this.droneLfo.frequency.setTargetAtTime(26 + ratio * 18, now, 0.05);
-    this.droneLfoGain.gain.setTargetAtTime((0.012 + ratio * 0.018) * vol, now, 0.05);
-    this.droneFilter.frequency.setTargetAtTime(720 + ratio * 980, now, 0.04);
-    this.droneGain.gain.setTargetAtTime((0.032 + ratio * 0.068) * vol, now, 0.05);
-  }
-
-  private stopDroneFlightAudio(): void {
-    if (this.droneOsc) {
-      try {
-        this.droneOsc.stop();
-        this.droneOsc.disconnect();
-      } catch {
-        // Ignore
-      }
-      this.droneOsc = null;
-    }
-    if (this.droneSubOsc) {
-      try {
-        this.droneSubOsc.stop();
-        this.droneSubOsc.disconnect();
-      } catch {
-        // Ignore
-      }
-      this.droneSubOsc = null;
-    }
-    if (this.droneLfo) {
-      try {
-        this.droneLfo.stop();
-        this.droneLfo.disconnect();
-      } catch {
-        // Ignore
-      }
-      this.droneLfo = null;
-    }
-    if (this.droneLfoGain) {
-      try {
-        this.droneLfoGain.disconnect();
-      } catch {
-        // Ignore
-      }
-      this.droneLfoGain = null;
-    }
-    if (this.droneFilter) {
-      try {
-        this.droneFilter.disconnect();
-      } catch {
-        // Ignore
-      }
-      this.droneFilter = null;
-    }
-    if (this.droneGain) {
-      try {
-        this.droneGain.disconnect();
-      } catch {
-        // Ignore
-      }
-      this.droneGain = null;
-    }
-  }
-
   public playCarMechanicalExplosion(): void {
     const ctx = this.ensureSfxContext();
     if (!ctx || !this.noiseBuffer) return;
@@ -1022,67 +722,7 @@ export class SoundEngine {
   }
 
   public playWhistle(): void {
-    const vol = Math.max(0, Math.min(1, Math.max(this.volumes.armes, this.volumes.objets)));
-    if (vol <= 0.001 || this.disposed) {
-      this.pendingWhistle = false;
-      return;
-    }
-
-    const ctx = this.ensureSfxContext();
-    const buffer = this.decodedBuffers.get(whistleblowUrl);
-    if (ctx && buffer) {
-      if (ctx.state === 'running') {
-        this.pendingWhistle = false;
-        const src = ctx.createBufferSource();
-        src.buffer = buffer;
-        const gain = ctx.createGain();
-        gain.gain.setValueAtTime(vol, ctx.currentTime);
-        src.connect(gain);
-        gain.connect(ctx.destination);
-        src.start(0);
-        return;
-      }
-      this.pendingWhistle = true;
-      ctx
-        .resume()
-        .then(() => {
-          if (!this.disposed && this.pendingWhistle && ctx.state === 'running') {
-            this.pendingWhistle = false;
-            this.playWhistle();
-          }
-        })
-        .catch(() => {});
-      return;
-    }
-
-    if (ctx && !this.decodedBuffers.has(whistleblowUrl)) {
-      void this.decodeCachedUrl(whistleblowUrl);
-    }
-
-    let pool = this.fallbackOneShots.get(whistleblowUrl);
-    if (!pool) {
-      pool = Array.from({ length: 4 }, () => this.createTrack(whistleblowUrl, false, vol));
-      this.fallbackOneShots.set(whistleblowUrl, pool);
-    }
-    let chosen = pool.find((el) => el.paused || el.ended);
-    if (!chosen) {
-      const idx = this.fallbackCursor.get(whistleblowUrl) ?? 0;
-      chosen = pool[idx % pool.length];
-      this.fallbackCursor.set(whistleblowUrl, idx + 1);
-    }
-    chosen.volume = vol;
-    chosen.currentTime = 0;
-    const p = chosen.play();
-    if (p && typeof p.then === 'function') {
-      this.pendingWhistle = false;
-      p.catch(() => {
-        if (!this.disposed) {
-          this.pendingWhistle = true;
-        }
-      });
-    } else {
-      this.pendingWhistle = false;
-    }
+    this.playDecodedOrFallback(whistleblowUrl, Math.max(this.volumes.armes, this.volumes.objets));
   }
 
   public playNerfShoot(): void {
@@ -1177,126 +817,7 @@ export class SoundEngine {
     osc.stop(now + (isHeadshot ? 0.17 : 0.07));
   }
 
-  public playSupplyDropChime(): void {
-    const ctx = this.ensureSfxContext();
-    if (!ctx) return;
-    const vol = Math.max(0, Math.min(1, this.volumes.objets));
-    if (vol <= 0.001) return;
-
-    const now = ctx.currentTime;
-    const notes = [587.33, 880];
-    notes.forEach((freq, idx) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      const start = now + idx * 0.07;
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(freq, start);
-      gain.gain.setValueAtTime(0.18 * vol, start);
-      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.22);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(start);
-      osc.stop(start + 0.24);
-    });
-  }
-
-  public playBombVariantExplosion(variantId: BombVariantId, forceBombSound = false): void {
-    if (
-      forceBombSound ||
-      variantId === 'classic' ||
-      variantId === 'mega' ||
-      variantId === 'cluster' ||
-      variantId === 'seismic' ||
-      variantId === 'sticky' ||
-      variantId === 'fire'
-    ) {
-      this.playBombExplosion();
-    }
-
-    const ctx = this.ensureSfxContext();
-    if (!ctx) return;
-    const vol = Math.max(0, Math.min(1, this.volumes.armes));
-    if (vol <= 0.001) return;
-    const now = ctx.currentTime;
-
-    const tone = (
-      type: OscillatorType,
-      f1: number,
-      f2: number,
-      dur: number,
-      amp: number,
-      delay = 0,
-    ) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = type;
-      osc.frequency.setValueAtTime(f1, now + delay);
-      osc.frequency.exponentialRampToValueAtTime(Math.max(25, f2), now + delay + dur);
-      gain.gain.setValueAtTime(amp * vol, now + delay);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + delay + dur);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + delay);
-      osc.stop(now + delay + dur + 0.02);
-    };
-
-    switch (variantId) {
-      case 'smoke':
-        tone('sine', 240, 80, 0.45, 0.22);
-        break;
-      case 'paint':
-        tone('sine', 420, 140, 0.22, 0.28);
-        tone('triangle', 680, 260, 0.18, 0.18, 0.04);
-        break;
-      case 'speed':
-        tone('triangle', 440, 1320, 0.32, 0.24);
-        break;
-      case 'slime':
-        tone('sine', 310, 95, 0.28, 0.3);
-        tone('sine', 190, 420, 0.2, 0.2, 0.06);
-        break;
-      case 'electric':
-        tone('sawtooth', 1400, 320, 0.25, 0.24);
-        tone('square', 920, 220, 0.22, 0.16, 0.05);
-        break;
-      case 'cryo':
-        tone('sine', 1650, 920, 0.35, 0.22);
-        tone('triangle', 2200, 1400, 0.28, 0.14, 0.05);
-        break;
-      case 'vortex':
-        tone('sawtooth', 140, 42, 0.6, 0.32);
-        break;
-      case 'bounce':
-        tone('sine', 210, 980, 0.32, 0.3);
-        break;
-      case 'repulse':
-        tone('triangle', 280, 55, 0.38, 0.34);
-        break;
-      case 'flash':
-        tone('sine', 2600, 2450, 0.55, 0.18);
-        break;
-      case 'toxic':
-        tone('sawtooth', 360, 130, 0.4, 0.22);
-        break;
-      case 'heal':
-        tone('sine', 523.25, 783.99, 0.35, 0.24);
-        tone('sine', 783.99, 1046.5, 0.32, 0.2, 0.08);
-        break;
-      case 'confetti':
-        tone('triangle', 523, 1046, 0.22, 0.25);
-        tone('triangle', 659, 1318, 0.22, 0.22, 0.06);
-        break;
-      case 'chaos':
-        tone('sawtooth', 620, 180, 0.3, 0.22);
-        tone('square', 240, 880, 0.3, 0.18, 0.08);
-        break;
-      default:
-        break;
-    }
-  }
-
   public stopMovement(): void {
-    this.moveSyncToken++;
     this.currentMode = 'idle';
     this.activeMoveMode = 'idle';
     this.stopWebAudioMovement();
@@ -1308,7 +829,6 @@ export class SoundEngine {
   public stopAll(): void {
     this.stopMovement();
     this.stopCarMotorAudio();
-    this.stopDroneFlightAudio();
     this.setAmbientPlaying(false);
   }
 
@@ -1321,18 +841,13 @@ export class SoundEngine {
   }
 
   private pauseTrack(el: HTMLAudioElement | null): void {
-    if (!el) return;
-    try {
-      el.pause();
-    } catch {
-      // Ignore
-    }
+    if (!el || el.paused) return;
+    el.pause();
   }
 
   public dispose(): void {
     this.disposed = true;
     this.stopAll();
-    this.stopWebAudioAmbient();
     const all: (HTMLAudioElement | null)[] = [
       this.ambientAudio,
       ...this.musicTracks,

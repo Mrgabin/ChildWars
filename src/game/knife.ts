@@ -1,11 +1,5 @@
 import * as THREE from 'three';
 import { loadCachedGltf } from './assetCache';
-import {
-  attachSafeOutline,
-  computeIterativeBox3,
-  optimizeObjectMaterialsAndTextures,
-  traverseIterative,
-} from './gltfUtils';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
 import type { HeldPose } from './types';
@@ -61,8 +55,8 @@ export class KnifeProp {
   private slashCooldown = 0;
   private outlineMeshes: THREE.Mesh[] = [];
 
-  private static readonly SLASH_DURATION = 0.24;
-  private static readonly SLASH_COOLDOWN = 0.26;
+  private static readonly SLASH_DURATION = 0.28;
+  private static readonly SLASH_COOLDOWN = 0.34;
   private static readonly PICKUP_RANGE = 2.8;
   private static readonly COLLIDER_RADIUS = 0.06;
   private static readonly GRAVITY = -19;
@@ -79,17 +73,28 @@ export class KnifeProp {
     const raw = gltf.scene;
 
     const sourceMeshes: THREE.Mesh[] = [];
-    optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
-    traverseIterative(raw, (child) => {
+    raw.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
         sourceMeshes.push(mesh);
         mesh.castShadow = !isSoftwareGl;
         mesh.receiveShadow = true;
+
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const m of mats) {
+          if (!m) continue;
+          const std = m as THREE.MeshStandardMaterial;
+          if (std.map) {
+            std.map.anisotropy = Math.min(4, maxAnisotropy);
+            std.map.needsUpdate = true;
+          }
+          std.needsUpdate = true;
+        }
       }
     });
 
-    const box = computeIterativeBox3(raw);
+    raw.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(raw);
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z, 0.001);
@@ -122,7 +127,18 @@ export class KnifeProp {
       depthWrite: false,
     });
 
-    attachSafeOutline(sourceMeshes, outlineMat, knife.meshPivot, knife.outlineMeshes, knife.disposables);
+    for (const mesh of sourceMeshes) {
+      if (!mesh.geometry.attributes.normal) {
+        mesh.geometry.computeVertexNormals();
+      }
+      const outlineMesh = new THREE.Mesh(mesh.geometry, outlineMat);
+      outlineMesh.visible = false;
+      outlineMesh.castShadow = false;
+      outlineMesh.receiveShadow = false;
+      outlineMesh.raycast = () => {};
+      mesh.add(outlineMesh);
+      knife.outlineMeshes.push(outlineMesh);
+    }
 
     knife.disposables.push({
       dispose: () => {
@@ -204,10 +220,9 @@ export class KnifeProp {
   }
 
   public holster(): void {
-    if (this.state === 'ground') return;
+    if (this.state !== 'held') return;
     this.state = 'stashed';
     this.slashTimer = 0;
-    this.root.visible = false;
     this.root.removeFromParent();
   }
 
@@ -217,15 +232,6 @@ export class KnifeProp {
     this.vy += Math.max(1.2, impulseDir.y * strength * 0.7 + 1.8);
     this.vz += impulseDir.z * strength;
     this.angVel += (Math.random() - 0.5) * 6;
-    this.grounded = false;
-  }
-
-  public applyVortexPull(ax: number, ay: number, az: number, dt: number): void {
-    if (this.state !== 'ground') return;
-    this.vx += ax * dt;
-    this.vy += ay * dt;
-    this.vz += az * dt;
-    this.angVel += (Math.random() - 0.5) * 3 * dt;
     this.grounded = false;
   }
 

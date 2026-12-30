@@ -1,11 +1,6 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { fetchCachedAssetBytes, loadCachedGltf } from './assetCache';
-import {
-  attachSafeOutline,
-  computeIterativeBox3,
-  optimizeObjectMaterialsAndTextures,
-  traverseIterative,
-} from './gltfUtils';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
 import {
@@ -20,18 +15,12 @@ import watergunUrl from './Objet/utiliter/watergun.glb?url';
 import woodgunUrl from './Objet/utiliter/woodgun.glb?url';
 import nerfgunUrl from './Objet/utiliter/nerf_jolt_pistol.glb?url';
 
-export type GunKind = 'watergun' | 'woodgun' | 'nerfgun';
-
-const GUN_ASSET_URLS: Record<GunKind, string> = {
-  watergun: watergunUrl,
-  woodgun: woodgunUrl,
-  nerfgun: nerfgunUrl,
-};
-
-export function prefetchWeaponAssets(
-  kinds: GunKind[] = ['watergun', 'woodgun', 'nerfgun'],
-): Promise<unknown>[] {
-  return kinds.map((kind) => fetchCachedAssetBytes(GUN_ASSET_URLS[kind]));
+export function prefetchWeaponAssets(): Promise<unknown>[] {
+  return [
+    fetchCachedAssetBytes(watergunUrl),
+    fetchCachedAssetBytes(woodgunUrl),
+    fetchCachedAssetBytes(nerfgunUrl),
+  ];
 }
 
 export const DEFAULT_HELD_POSE: HeldPose = {
@@ -107,6 +96,8 @@ interface WeaponSpec {
   defaultHeldPose: HeldPose;
   defaultAimPose: HeldPose;
 }
+
+type GunKind = 'watergun' | 'woodgun' | 'nerfgun';
 
 const WEAPON_SPECS: Record<GunKind, WeaponSpec> = {
   watergun: {
@@ -243,38 +234,94 @@ export class WaterGunProp {
   ): Promise<WaterGunProp> {
     const spec = WEAPON_SPECS[kind];
     const prop = new WaterGunProp(kind, spec);
-    const { gltf, fromCache } = await loadCachedGltf(spec.url);
+    const loader = new GLTFLoader();
+    if (kind === 'watergun') {
+      loader.register((parser) => ({
+        name: 'KHR_materials_pbrSpecularGlossiness',
+        extendMaterialParams(materialIndex: number, materialParams: Record<string, unknown>) {
+          const matDef = parser.json.materials?.[materialIndex];
+          const ext = matDef?.extensions?.KHR_materials_pbrSpecularGlossiness as
+            | {
+                diffuseFactor?: [number, number, number, number];
+                diffuseTexture?: { index: number };
+                glossinessFactor?: number;
+              }
+            | undefined;
+          if (!ext) return Promise.resolve();
+          const pending: Promise<unknown>[] = [];
+          if (ext.diffuseFactor) {
+            const [r, g, b, a] = ext.diffuseFactor;
+            materialParams.color = new THREE.Color(r, g, b);
+            if (a !== undefined && a < 1) {
+              materialParams.opacity = a;
+              materialParams.transparent = true;
+            }
+          }
+          if (ext.diffuseTexture) {
+            pending.push(
+              parser.assignTexture(
+                materialParams,
+                'map',
+                ext.diffuseTexture,
+                THREE.SRGBColorSpace,
+              ),
+            );
+          }
+          if (ext.glossinessFactor !== undefined) {
+            materialParams.roughness = THREE.MathUtils.clamp(
+              1 - ext.glossinessFactor * 0.65,
+              0.2,
+              0.95,
+            );
+          }
+          materialParams.metalness = 0.05;
+          return Promise.all(pending);
+        },
+      }));
+    }
+    const { gltf, fromCache } = await loadCachedGltf(spec.url, { loader });
     prop.loadedFromCache = fromCache;
     const raw = gltf.scene;
 
     const sourceMeshes: THREE.Mesh[] = [];
-    optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
-    traverseIterative(raw, (child) => {
+    raw.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
         sourceMeshes.push(mesh);
         mesh.castShadow = !isSoftwareGl;
         mesh.receiveShadow = true;
 
-        if (kind === 'watergun') {
-          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-          for (const m of mats) {
-            if (!m) continue;
-            const std = m as THREE.MeshStandardMaterial;
-            if (!std.map) {
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const m of mats) {
+          if (!m) continue;
+          const std = m as THREE.MeshStandardMaterial;
+          if (kind === 'watergun') {
+            // Convert KHR_materials_pbrSpecularGlossiness emissive-baked skin cleanly
+            if (std.emissiveMap) {
+              std.map = std.emissiveMap;
+              std.map.colorSpace = THREE.SRGBColorSpace;
+              std.map.anisotropy = Math.min(4, maxAnisotropy);
+              std.map.needsUpdate = true;
+              std.color.setHex(0xffffff);
+              std.emissive.setHex(0xffffff);
+              std.emissiveIntensity = 0.25;
+            } else {
               std.color.setHex(0xd96b34);
+              std.emissiveIntensity = 0.25;
             }
-            std.emissive.setHex(std.map ? 0xffffff : 0x000000);
-            std.emissiveIntensity = std.map ? 0.25 : 0;
             std.roughness = 0.36;
             std.metalness = 0.1;
-            std.needsUpdate = true;
+          } else if (std.map) {
+            std.map.anisotropy = Math.min(4, maxAnisotropy);
+            std.map.needsUpdate = true;
           }
+          std.needsUpdate = true;
         }
       }
     });
 
-    const box = computeIterativeBox3(raw);
+    raw.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(raw);
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z, 0.001);
@@ -310,7 +357,18 @@ export class WaterGunProp {
       depthWrite: false,
     });
 
-    attachSafeOutline(sourceMeshes, outlineMat, prop.meshPivot, prop.outlineMeshes, prop.disposables);
+    for (const mesh of sourceMeshes) {
+      if (!mesh.geometry.attributes.normal) {
+        mesh.geometry.computeVertexNormals();
+      }
+      const outlineMesh = new THREE.Mesh(mesh.geometry, outlineMat);
+      outlineMesh.visible = false;
+      outlineMesh.castShadow = false;
+      outlineMesh.receiveShadow = false;
+      outlineMesh.raycast = () => {};
+      mesh.add(outlineMesh);
+      prop.outlineMeshes.push(outlineMesh);
+    }
 
     // Find a randomized open spot in the room
     const activePools = pools ?? scanRoomSpawnPools(map);
@@ -342,26 +400,24 @@ export class WaterGunProp {
     map: LoadedMap,
     avoidSpots: THREE.Vector3[],
     tableBudget?: DiningRoomTableBudget,
-    rng: () => number = Math.random,
   ): void {
     const sp = map.spawnPoint;
     const fallback = new THREE.Vector3(
-      sp.x + (rng() - 0.5) * 2.4,
+      sp.x + (Math.random() - 0.5) * 2.4,
       sp.y,
-      sp.z - 1.2 - rng() * 1.2,
+      sp.z - 1.2 - Math.random() * 1.2,
     );
     const spot = pickRoomItemSpot(pools, map, avoidSpots, {
       minSeparation: 0.85,
       fallback,
       tableBudget,
-      rng,
     });
     this.spawnX = spot.x;
     this.spawnY = spot.y + WaterGunProp.REST_HALF_HEIGHT;
     this.spawnZ = spot.z;
   }
 
-  public resetToGround(scene: THREE.Scene, rng: () => number = Math.random): void {
+  public resetToGround(scene: THREE.Scene): void {
     this.state = 'ground';
     this.aiming = false;
     this.setCursorTargeted(false);
@@ -375,7 +431,7 @@ export class WaterGunProp {
     this.vx = 0;
     this.vy = 0;
     this.vz = 0;
-    this.yaw = rng() * Math.PI * 2;
+    this.yaw = Math.random() * Math.PI * 2;
     this.angVel = 0;
     this.grounded = false;
 
@@ -523,12 +579,11 @@ export class WaterGunProp {
   }
 
   public stash(): void {
-    if (this.state !== 'held' && this.state !== 'stashed') return;
+    if (this.state !== 'held') return;
     this.state = 'stashed';
     this.aiming = false;
     this.reloadTimer = 0;
     this.recoilKick = 0;
-    this.root.visible = false;
     this.root.removeFromParent();
   }
 
@@ -553,15 +608,6 @@ export class WaterGunProp {
     this.vy += Math.max(1.2, impulseDir.y * strength * 0.7 + 1.8);
     this.vz += impulseDir.z * strength;
     this.angVel += (Math.random() - 0.5) * 6;
-    this.grounded = false;
-  }
-
-  public applyVortexPull(ax: number, ay: number, az: number, dt: number): void {
-    if (this.state !== 'ground') return;
-    this.vx += ax * dt;
-    this.vy += ay * dt;
-    this.vz += az * dt;
-    this.angVel += (Math.random() - 0.5) * 3 * dt;
     this.grounded = false;
   }
 

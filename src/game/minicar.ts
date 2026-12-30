@@ -1,11 +1,5 @@
 import * as THREE from 'three';
 import { loadCachedGltf } from './assetCache';
-import {
-  attachSafeOutline,
-  computeIterativeBox3,
-  optimizeObjectMaterialsAndTextures,
-  traverseIterative,
-} from './gltfUtils';
 import { FirstPersonController } from './physics';
 import { evaluateCursorPickup } from './pickup';
 import type { BombProp } from './bomb';
@@ -904,8 +898,7 @@ export class MiniCarProp {
     const raw = gltf.scene;
 
     const sourceMeshes: THREE.Mesh[] = [];
-    optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
-    traverseIterative(raw, (child) => {
+    raw.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
         sourceMeshes.push(mesh);
@@ -927,12 +920,17 @@ export class MiniCarProp {
             std.emissive = new THREE.Color(0xffe066);
             std.emissiveIntensity = 1.6;
           }
+          if (std.map) {
+            std.map.anisotropy = Math.min(4, maxAnisotropy);
+            std.map.needsUpdate = true;
+          }
           std.needsUpdate = true;
         }
       }
     });
 
-    const box = computeIterativeBox3(raw);
+    raw.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(raw);
     const size = box.getSize(new THREE.Vector3());
     const center = box.getCenter(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z, 0.001);
@@ -970,7 +968,18 @@ export class MiniCarProp {
       depthWrite: false,
     });
 
-    attachSafeOutline(sourceMeshes, outlineMat, car.meshPivot, car.outlineMeshes, car.disposables);
+    for (const mesh of sourceMeshes) {
+      if (!mesh.geometry.attributes.normal) {
+        mesh.geometry.computeVertexNormals();
+      }
+      const outlineMesh = new THREE.Mesh(mesh.geometry, outlineMat);
+      outlineMesh.visible = false;
+      outlineMesh.castShadow = false;
+      outlineMesh.receiveShadow = false;
+      outlineMesh.raycast = () => {};
+      mesh.add(outlineMesh);
+      car.outlineMeshes.push(outlineMesh);
+    }
 
     car.disposables.push({
       dispose: () => {
@@ -1144,9 +1153,8 @@ export class MiniCarProp {
   }
 
   public stash(): void {
-    if (this.state !== 'held' && this.state !== 'stashed') return;
+    if (this.state !== 'held') return;
     this.state = 'stashed';
-    this.root.visible = false;
     this.root.removeFromParent();
   }
 
@@ -1644,14 +1652,6 @@ export class MiniCarProp {
     this.vx += impulseDir.x * strength * 0.7;
     this.vy += Math.max(0.7, impulseDir.y * strength * 0.45 + 0.9);
     this.vz += impulseDir.z * strength * 0.7;
-    this.grounded = false;
-  }
-
-  public applyVortexPull(ax: number, ay: number, az: number, dt: number): void {
-    if (this.state !== 'ground') return;
-    this.vx += ax * dt * 0.75;
-    this.vy += ay * dt * 0.75;
-    this.vz += az * dt * 0.75;
     this.grounded = false;
   }
 

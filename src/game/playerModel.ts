@@ -1,8 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { loadCachedGltf } from './assetCache';
-import { optimizeObjectMaterialsAndTextures, traverseIterative } from './gltfUtils';
-import { createHeldVisualAttachment } from './heldVisuals';
 import { createSheepVisualRig, type SheepPrototype, type SheepVisualRig } from './sheep';
 import type { HeldPose } from './types';
 
@@ -41,24 +39,6 @@ const KNOWN_SKIN_META: Record<
     label: 'Jax',
     subtitle: 'Personnage Fortnite',
     accentHex: '#f59e0b',
-  },
-  'bonnie_the_rabbit_-_fortnite': {
-    order: 3,
-    label: 'Bonnie',
-    subtitle: 'Skin Fortnite',
-    accentHex: '#a855f7',
-  },
-  mrbeast_fortnite_skin: {
-    order: 4,
-    label: 'MrBeast',
-    subtitle: 'Skin Fortnite',
-    accentHex: '#06b6d4',
-  },
-  fall_guys_trice_skin: {
-    order: 5,
-    label: 'Trice',
-    subtitle: 'Skin Fall Guys',
-    accentHex: '#f43f5e',
   },
 };
 
@@ -132,16 +112,6 @@ export const DEFAULT_CHARACTER_POSE: HeldPose = {
   rotY: 0,
   rotZ: 0,
   scale: 1.08,
-};
-
-export const DEFAULT_SHEEP_RIDER_POSE: HeldPose = {
-  posX: 0,
-  posY: 0.2,
-  posZ: 0,
-  rotX: 0,
-  rotY: 0,
-  rotZ: 0,
-  scale: 1.63,
 };
 
 export interface RigBoneLayout {
@@ -221,7 +191,6 @@ export interface PlayerRigInstance {
     aiming: boolean,
     eliminated: boolean,
     ridingSheep?: boolean,
-    hidden?: boolean,
   ) => void;
   getHitVolumes: (
     outHeadCenter: THREE.Vector3,
@@ -229,10 +198,6 @@ export interface PlayerRigInstance {
     outBodyEnd: THREE.Vector3,
   ) => { headRadius: number; bodyRadius: number };
   setPose: (pose: HeldPose) => void;
-  setSheepRiderPose: (pose: HeldPose) => void;
-  setSheepModelPose: (pose: HeldPose) => void;
-  setSlimeEncased: (active: boolean) => void;
-  setCryoEncased: (active: boolean) => void;
   dispose: () => void;
 }
 
@@ -251,7 +216,6 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
 // 7: leftShin (calf/foot), 8: rightShin (calf/foot),
 // 9: leftForearm (lowerarm/hand), 10: rightForearm (lowerarm/hand)
 function mapNameToRigBone(name: string): number {
-  if (/^facial_/i.test(name)) return 2;
   if (
     /^(?:head|hat|faceline|hair|mask|nose|forehead|neck|faceattach|fx_visor|fx_eye|earpiece|teeth)/i.test(
       name,
@@ -354,10 +318,9 @@ export async function loadCharacterPrototype(
     const { gltf, fromCache } = await loadCachedGltf(skin.modelUrl);
     const raw = gltf.scene;
     raw.updateMatrixWorld(true);
-    optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
 
     // Update any embedded SkinnedMesh skeletons before sampling rest pose
-    traverseIterative(raw, (child) => {
+    raw.traverse((child) => {
       const sm = child as THREE.SkinnedMesh;
       if (sm.isSkinnedMesh && sm.skeleton) {
         sm.skeleton.update();
@@ -375,7 +338,7 @@ export async function loadCharacterPrototype(
     const jointWorldPositions = new Map<number, THREE.Vector3>();
     const _tmpPos = new THREE.Vector3();
 
-    traverseIterative(raw, (child) => {
+    raw.traverse((child) => {
       const mapped = mapNameToRigBone(child.name);
       if (mapped >= 0) {
         child.getWorldPosition(_tmpPos);
@@ -387,12 +350,12 @@ export async function loadCharacterPrototype(
           rightWorldXCount++;
         }
         if (
-          /^(?:waist_36|spine_2_20|head(?:_\d+)?|head_19|leg_1_l|leg_1_r|leg_2_l|leg_2_r|arm_1_l|arm_1_r|arm_2_l|arm_2_r|pelvis(?:_\d+)?|spine_02(?:_\d+)?|thigh_[lr](?:_\d+)?|calf_[lr](?:_\d+)?|upperarm_[lr](?:_\d+)?|lowerarm_[lr](?:_\d+)?)$/i.test(
+          /^(?:waist_36|spine_2_20|head_19|leg_1_l|leg_1_r|leg_2_l|leg_2_r|arm_1_l|arm_1_r|arm_2_l|arm_2_r|pelvis(?:_\d+)?|spine_02(?:_\d+)?|neck_01(?:_\d+)?|thigh_[lr](?:_\d+)?|calf_[lr](?:_\d+)?|upperarm_[lr](?:_\d+)?|lowerarm_[lr](?:_\d+)?)$/i.test(
             child.name,
           )
         ) {
           jointWorldPositions.set(mapped, _tmpPos.clone());
-        } else if (mapped === 2 && !jointWorldPositions.has(2) && /^neck_01(?:_\d+)?$/i.test(child.name)) {
+        } else if (mapped === 2 && !jointWorldPositions.has(2) && /^head(?:_\d+)?$/i.test(child.name)) {
           jointWorldPositions.set(2, _tmpPos.clone());
         }
         if (/nose/i.test(child.name) && !(child as THREE.Mesh).isMesh) {
@@ -446,7 +409,7 @@ export async function loadCharacterPrototype(
     let anyLowerArmWeights = false;
     let anyShinWeights = false;
 
-    traverseIterative(raw, (child) => {
+    raw.traverse((child) => {
       if (!(child as THREE.Mesh).isMesh) return;
       const mesh = child as THREE.Mesh;
       const isSkinned = Boolean((mesh as THREE.SkinnedMesh).isSkinnedMesh);
@@ -641,17 +604,9 @@ export async function loadCharacterPrototype(
       }
     }
 
-    const isFallGuysSkin = skin.id.toLowerCase().includes('fall_guys');
-    const targetStandHeight = isFallGuysSkin ? 1.48 : STAND_HEIGHT;
     const size = solidBox.getSize(new THREE.Vector3());
     const center = solidBox.getCenter(new THREE.Vector3());
-    let effectiveHeight = Math.max(0.001, size.y);
-    const headJointRaw = jointWorldPositions.get(2);
-    if (headJointRaw && solidBox.max.y - headJointRaw.y > 0.22 * size.y) {
-      // Preserve body proportion for skins with tall ears/hats (e.g. Bonnie rabbit ears)
-      effectiveHeight = Math.max(0.5, (headJointRaw.y - solidBox.min.y) * 1.13);
-    }
-    const normScale = targetStandHeight / effectiveHeight;
+    const normScale = STAND_HEIGHT / Math.max(0.001, size.y);
 
     const alignMat = new THREE.Matrix4().makeTranslation(
       -center.x,
@@ -712,36 +667,6 @@ export async function loadCharacterPrototype(
           if (!p.hasExplicitHipsWeights && w[1] > 0.99 && explicitSum < 1.01) {
             const y = pos.getY(i);
             const spineT = smoothstep(0.64, 0.88, y);
-            w[1] = spineT;
-            w[0] = 1 - spineT;
-          }
-        } else if (isFallGuysSkin) {
-          const h = targetStandHeight;
-          const x = pos.getX(i);
-          const y = pos.getY(i);
-          const absX = Math.abs(x);
-          if (absX > 0.23 * h && y < 0.72 * h) {
-            // Evaluate arms BEFORE legs so hanging bean arms/hands never bind to legs
-            const armBlend = smoothstep(0.20 * h, 0.29 * h, absX);
-            const torsoBlend = 1 - armBlend;
-            const spineT = smoothstep(0.26 * h, 0.44 * h, y);
-            if (x < 0) w[5] = armBlend;
-            else w[6] = armBlend;
-            w[1] = torsoBlend * spineT;
-            w[0] = torsoBlend * (1 - spineT);
-          } else if (y < 0.26 * h) {
-            const hipBlend = smoothstep(0.18 * h, 0.28 * h, y);
-            const legWeight = 1 - hipBlend;
-            const sideT = smoothstep(-0.03 * h, 0.03 * h, x);
-            w[3] = legWeight * (1 - sideT);
-            w[4] = legWeight * sideT;
-            w[0] = hipBlend;
-          } else if (y >= 0.66 * h && (absX <= 0.34 * h || y >= 0.74 * h)) {
-            const headBlend = smoothstep(0.62 * h, 0.74 * h, y);
-            w[2] = headBlend;
-            w[1] = 1 - headBlend;
-          } else {
-            const spineT = smoothstep(0.26 * h, 0.44 * h, y);
             w[1] = spineT;
             w[0] = 1 - spineT;
           }
@@ -845,7 +770,7 @@ export async function loadCharacterPrototype(
         ? transformJoint(10)
         : new THREE.Vector3(rArmW.x, rArmW.y - 0.25, rArmW.z);
 
-      // Gentle A-pose relaxation so rigged coats/shoulders never twist or collapse inward
+      // Compute A-pose outward angle of upper arm so we can bring arms cleanly down to athletic sides
       let armRestFixZ = 0;
       if (jointWorldPositions.has(9) || jointWorldPositions.has(10)) {
         const dxL = lForearmW.x - lArmW.x;
@@ -855,12 +780,12 @@ export async function loadCharacterPrototype(
         const dyR = rForearmW.y - rArmW.y;
         const outRadR = Math.atan2(dxR, -dyR);
         const avgOutRad = (Math.max(0, outRadL) + Math.max(0, outRadR)) * 0.5;
-        if (avgOutRad > 0.38) {
-          armRestFixZ = Math.min(0.22, Math.max(0, (avgOutRad - 0.38) * 0.45));
+        if (avgOutRad > 0.22) {
+          armRestFixZ = Math.min(0.95, Math.max(0, avgOutRad - 0.16));
         }
       }
 
-      const headTop = targetStandHeight;
+      const headTop = STAND_HEIGHT;
       const headRadius = THREE.MathUtils.clamp((headTop - headW.y) * 0.44, 0.22, 0.34);
 
       layout = {
@@ -882,27 +807,6 @@ export async function loadCharacterPrototype(
         headHitRadius: headRadius,
         bodyHitRadius: 0.28,
       };
-    } else if (isFallGuysSkin) {
-      const h = targetStandHeight;
-      layout = {
-        hipsPos: [0, 0.26 * h, 0],
-        spinePos: [0, 0.20 * h, 0],
-        headPos: [0, 0.24 * h, 0],
-        leftLegPos: [-0.09 * h, -0.02 * h, 0],
-        rightLegPos: [0.09 * h, -0.02 * h, 0],
-        leftArmPos: [-0.21 * h, 0.14 * h, 0],
-        rightArmPos: [0.21 * h, 0.14 * h, 0],
-        leftShinPos: [0, -0.14 * h, 0],
-        rightShinPos: [0, -0.14 * h, 0],
-        leftForearmPos: [0, -0.16 * h, 0],
-        rightForearmPos: [0, -0.16 * h, 0],
-        armRestFixZ: 0,
-        hasForearms: false,
-        hasShins: false,
-        headHitOffset: 0.16 * h,
-        headHitRadius: 0.20 * h,
-        bodyHitRadius: 0.25 * h,
-      };
     }
 
     const materialResult: THREE.Material | THREE.Material[] = useMultiMat
@@ -913,7 +817,7 @@ export async function loadCharacterPrototype(
       skinId: skin.id,
       geometry: merged,
       material: materialResult,
-      height: targetStandHeight,
+      height: STAND_HEIGHT,
       layout,
       fromCache,
     };
@@ -973,7 +877,6 @@ export function createPlayerRigInstance(
   const rightForearm = new THREE.Bone();
   rightForearm.position.set(...layout.rightForearmPos);
   rightArm.add(rightForearm);
-  const heldVisual = createHeldVisualAttachment(rightForearm);
 
   const bones = [
     hips,
@@ -990,8 +893,10 @@ export function createPlayerRigInstance(
   ];
   const skeleton = new THREE.Skeleton(bones);
 
-  // Share prototype materials across rigs to avoid duplicate GPU shader/material allocations (BUG-01)
-  const skinnedMesh = new THREE.SkinnedMesh(proto.geometry, proto.material);
+  const mat = Array.isArray(proto.material)
+    ? proto.material.map((m) => m.clone())
+    : proto.material.clone();
+  const skinnedMesh = new THREE.SkinnedMesh(proto.geometry, mat);
   skinnedMesh.castShadow = !isSoftwareGl;
   skinnedMesh.receiveShadow = true;
   skinnedMesh.frustumCulled = false;
@@ -1002,19 +907,17 @@ export function createPlayerRigInstance(
   // Normalized character model already faces -Z (camera yaw=0 forward direction)
   const modelPivot = new THREE.Group();
   let currentPose: HeldPose = { ...DEFAULT_CHARACTER_POSE };
-  let sheepRiderPose: HeldPose = { ...DEFAULT_SHEEP_RIDER_POSE };
-  let lastRidingSheep = false;
-  const applyModelPivotPose = (pose: HeldPose) => {
-    modelPivot.position.set(pose.posX, pose.posY, pose.posZ);
+  const applyModelPivotPose = () => {
+    modelPivot.position.set(currentPose.posX, currentPose.posY, currentPose.posZ);
     modelPivot.rotation.set(
-      THREE.MathUtils.degToRad(pose.rotX),
-      THREE.MathUtils.degToRad(pose.rotY),
-      THREE.MathUtils.degToRad(pose.rotZ),
+      THREE.MathUtils.degToRad(currentPose.rotX),
+      THREE.MathUtils.degToRad(currentPose.rotY),
+      THREE.MathUtils.degToRad(currentPose.rotZ),
       'YXZ',
     );
-    modelPivot.scale.setScalar(pose.scale);
+    modelPivot.scale.setScalar(currentPose.scale);
   };
-  applyModelPivotPose(currentPose);
+  applyModelPivotPose();
   modelPivot.add(skinnedMesh);
   root.add(modelPivot);
 
@@ -1042,89 +945,11 @@ export function createPlayerRigInstance(
     depthTest: true,
     depthWrite: false,
   });
-  const nameBaseY = proto.height + 0.3;
   const nameSprite = new THREE.Sprite(spriteMat);
   nameSprite.scale.set(1.15, 0.30, 1);
-  nameSprite.position.set(0, nameBaseY, 0);
+  nameSprite.position.set(0, 2.02, 0);
   nameSprite.raycast = () => {};
   root.add(nameSprite);
-
-  // Gelatinous slime encasement ball (lazy-created on first slime hit)
-  let slimeGroup: THREE.Group | null = null;
-  let slimeOuterMat: THREE.MeshStandardMaterial | null = null;
-  let slimeInnerMat: THREE.MeshStandardMaterial | null = null;
-  let slimeActive = false;
-  let cryoMesh: THREE.Mesh | null = null;
-  let cryoMat: THREE.MeshStandardMaterial | null = null;
-  let cryoActive = false;
-
-  const ensureSlimeVisual = () => {
-    if (slimeGroup) return;
-    slimeGroup = new THREE.Group();
-    slimeGroup.position.set(0, 0.92, 0);
-    slimeOuterMat = new THREE.MeshStandardMaterial({
-      color: 0x84cc16,
-      emissive: 0x4d7c0f,
-      emissiveIntensity: 0.45,
-      roughness: 0.08,
-      metalness: 0.04,
-      transparent: true,
-      opacity: 0.48,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    });
-    const outerBlob = new THREE.Mesh(SHARED_SLIME_BLOB_GEO, slimeOuterMat);
-    outerBlob.scale.set(0.76, 1.08, 0.76);
-    outerBlob.raycast = () => {};
-    slimeGroup.add(outerBlob);
-
-    slimeInnerMat = new THREE.MeshStandardMaterial({
-      color: 0xd9f99d,
-      emissive: 0x84cc16,
-      emissiveIntensity: 0.55,
-      roughness: 0.1,
-      transparent: true,
-      opacity: 0.65,
-      depthWrite: false,
-    });
-    const bubbleOffsets: [number, number, number, number][] = [
-      [0.34, 0.45, 0.22, 0.13],
-      [-0.36, -0.22, 0.28, 0.16],
-      [0.24, -0.45, -0.32, 0.11],
-      [-0.28, 0.52, -0.26, 0.12],
-      [0.05, 0.12, 0.46, 0.10],
-    ];
-    for (const [bx, by, bz, br] of bubbleOffsets) {
-      const b = new THREE.Mesh(SHARED_SLIME_BUBBLE_GEO, slimeInnerMat);
-      b.position.set(bx, by, bz);
-      b.scale.setScalar(br);
-      b.raycast = () => {};
-      slimeGroup.add(b);
-    }
-    slimeGroup.visible = false;
-    root.add(slimeGroup);
-  };
-
-  const ensureCryoVisual = () => {
-    if (cryoMesh) return;
-    cryoMat = new THREE.MeshStandardMaterial({
-      color: 0xbae6fd,
-      emissive: 0x38bdf8,
-      emissiveIntensity: 0.45,
-      roughness: 0.12,
-      metalness: 0.18,
-      transparent: true,
-      opacity: 0.42,
-      depthWrite: false,
-      flatShading: true,
-    });
-    cryoMesh = new THREE.Mesh(SHARED_CRYO_CRYSTAL_GEO, cryoMat);
-    cryoMesh.position.set(0, 0.92, 0);
-    cryoMesh.scale.set(0.74, 1.05, 0.74);
-    cryoMesh.raycast = () => {};
-    cryoMesh.visible = false;
-    root.add(cryoMesh);
-  };
 
   let lastTagKey = '';
   const updateNameTag = (
@@ -1197,36 +1022,12 @@ export function createPlayerRigInstance(
     aiming: boolean,
     eliminated: boolean,
     ridingSheep = false,
-    hidden = false,
   ) => {
-    if (eliminated || hidden) {
+    if (eliminated) {
       root.visible = false;
-      if (sheepRig) sheepRig.root.visible = false;
-      if (slimeGroup) slimeGroup.visible = false;
-      if (cryoMesh) cryoMesh.visible = false;
       return;
     }
     root.visible = true;
-
-    if (slimeGroup) {
-      slimeGroup.visible = slimeActive;
-      if (slimeActive) {
-        const t = performance.now() * 0.006;
-        const wx = 1 + Math.sin(t) * 0.09;
-        const wy = 1 - Math.sin(t * 1.15) * 0.08;
-        const wz = 1 + Math.cos(t * 0.9) * 0.09;
-        slimeGroup.scale.set(wx, wy, wz);
-        slimeGroup.position.y = (crouching ? 0.62 : 0.92) + Math.sin(t * 1.4) * 0.03;
-        slimeGroup.rotation.y += dt * 0.85;
-      }
-    }
-    if (cryoMesh) {
-      cryoMesh.visible = cryoActive;
-      if (cryoActive) {
-        cryoMesh.position.y = crouching ? 0.62 : 0.92;
-        cryoMesh.rotation.y += dt * 0.55;
-      }
-    }
 
     if (sheepRig) {
       sheepRig.root.visible = ridingSheep;
@@ -1257,12 +1058,11 @@ export function createPlayerRigInstance(
       speedBlend *
       (1 - airBlend);
 
-    lastRidingSheep = ridingSheep;
-    const activePose = ridingSheep ? sheepRiderPose : currentPose;
-    applyModelPivotPose(activePose);
+    const mountYOffset = ridingSheep ? 0.42 : 0;
+    modelPivot.position.y = currentPose.posY + mountYOffset;
 
-    // Hips height & crouch squat (articulated knees squat cleanly without burying feet)
-    const crouchDropFrac = layout.hasShins ? 0.36 : 0.32;
+    // Hips height & crouch squat (articulated knees squat cleanly without burying shins)
+    const crouchDropFrac = layout.hasShins ? 0.36 : 0.52;
     hips.position.y = ridingSheep
       ? baseHipsY * 0.90 + (grounded ? bob : 0.03)
       : baseHipsY - crouchBlend * (baseHipsY * crouchDropFrac) + bob + airBlend * 0.06;
@@ -1285,7 +1085,7 @@ export function createPlayerRigInstance(
     head.rotation.x = THREE.MathUtils.clamp(pitch * 0.68, -0.75, 0.75) - spine.rotation.x * 0.45;
     head.rotation.y = -hipTwist * 0.25;
     nameSprite.position.y =
-      (nameBaseY - crouchBlend * 0.55) * activePose.scale + activePose.posY;
+      (2.02 - crouchBlend * 0.60) * currentPose.scale + currentPose.posY + mountYOffset;
 
     // Legs (seated straddle on sheep, or walk/sprint/crouch stride)
     if (ridingSheep) {
@@ -1373,8 +1173,6 @@ export function createPlayerRigInstance(
       leftForearm.rotation.x = 0;
       rightForearm.rotation.x = 0;
     }
-
-    heldVisual.setHeldKind(eliminated ? null : heldKind);
   };
 
   const _headWorld = new THREE.Vector3();
@@ -1383,12 +1181,11 @@ export function createPlayerRigInstance(
     outBodyStart: THREE.Vector3,
     outBodyEnd: THREE.Vector3,
   ) => {
-    const activeScale = lastRidingSheep ? sheepRiderPose.scale : currentPose.scale;
     root.updateMatrixWorld(true);
     head.getWorldPosition(_headWorld);
     outHeadCenter.set(
       _headWorld.x,
-      _headWorld.y + layout.headHitOffset * activeScale,
+      _headWorld.y + layout.headHitOffset * currentPose.scale,
       _headWorld.z,
     );
 
@@ -1401,51 +1198,25 @@ export function createPlayerRigInstance(
     );
 
     return {
-      headRadius: layout.headHitRadius * activeScale,
-      bodyRadius: layout.bodyHitRadius * activeScale,
+      headRadius: layout.headHitRadius * currentPose.scale,
+      bodyRadius: layout.bodyHitRadius * currentPose.scale,
     };
   };
 
   const setPose = (pose: HeldPose) => {
     currentPose = { ...pose };
-    if (!lastRidingSheep) {
-      applyModelPivotPose(currentPose);
-      nameSprite.position.y = (nameBaseY - crouchBlend * 0.55) * currentPose.scale + currentPose.posY;
-    }
-  };
-
-  const setSheepRiderPose = (pose: HeldPose) => {
-    sheepRiderPose = { ...pose };
-    if (lastRidingSheep) {
-      applyModelPivotPose(sheepRiderPose);
-      nameSprite.position.y =
-        (nameBaseY - crouchBlend * 0.55) * sheepRiderPose.scale + sheepRiderPose.posY;
-    }
-  };
-
-  const setSheepModelPose = (pose: HeldPose) => {
-    sheepRig?.setModelPose(pose);
-  };
-
-  const setSlimeEncased = (active: boolean) => {
-    slimeActive = active;
-    if (active) ensureSlimeVisual();
-    if (slimeGroup) slimeGroup.visible = active;
-  };
-
-  const setCryoEncased = (active: boolean) => {
-    cryoActive = active;
-    if (active) ensureCryoVisual();
-    if (cryoMesh) cryoMesh.visible = active;
+    applyModelPivotPose();
+    nameSprite.position.y = (2.02 - crouchBlend * 0.60) * currentPose.scale + currentPose.posY;
   };
 
   const dispose = () => {
-    heldVisual.dispose();
     sheepRig?.dispose();
-    slimeOuterMat?.dispose();
-    slimeInnerMat?.dispose();
-    cryoMat?.dispose();
     root.removeFromParent();
+    if (Array.isArray(mat)) {
+      for (const m of mat) m.dispose();
+    } else {
+      mat.dispose();
+    }
     tagTexture.dispose();
     spriteMat.dispose();
   };
@@ -1470,14 +1241,6 @@ export function createPlayerRigInstance(
     updateAnimation,
     getHitVolumes,
     setPose,
-    setSheepRiderPose,
-    setSheepModelPose,
-    setSlimeEncased,
-    setCryoEncased,
     dispose,
   };
 }
-
-const SHARED_SLIME_BLOB_GEO = new THREE.SphereGeometry(1, 16, 12);
-const SHARED_SLIME_BUBBLE_GEO = new THREE.SphereGeometry(1, 8, 6);
-const SHARED_CRYO_CRYSTAL_GEO = new THREE.OctahedronGeometry(1, 0);

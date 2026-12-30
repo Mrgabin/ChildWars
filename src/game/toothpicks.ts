@@ -1,11 +1,5 @@
 import * as THREE from 'three';
 import { loadCachedGltf } from './assetCache';
-import {
-  cloneObjectHierarchyIterative,
-  optimizeObjectMaterialsAndTextures,
-  traverseIterative,
-  updateWorldMatricesIterative,
-} from './gltfUtils';
 import type { BombProp } from './bomb';
 import type { RandomProp, RandomPropManager } from './props';
 import type { RemotePlayerHit, RemotePlayerManager } from './remotePlayers';
@@ -40,8 +34,8 @@ export class ToothpickSystem {
   private stuck: StuckToothpick[] = [];
   private disposables: { dispose: () => void }[] = [];
 
-  private static readonly MAX_FLYING = 64;
-  private static readonly MAX_STUCK = 70;
+  private static readonly MAX_FLYING = 140;
+  private static readonly MAX_STUCK = 120;
   private static readonly SPEED = 34;
   private static readonly GRAVITY = -9.5;
 
@@ -63,11 +57,10 @@ export class ToothpickSystem {
     const disposables: { dispose: () => void }[] = [];
 
     const sourceMeshes: THREE.Mesh[] = [];
-    optimizeObjectMaterialsAndTextures(raw, maxAnisotropy, 512);
-    traverseIterative(raw, (child) => {
+    raw.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
-        mesh.castShadow = false;
+        mesh.castShadow = !isSoftwareGl;
         mesh.receiveShadow = true;
         mesh.raycast = () => {};
         sourceMeshes.push(mesh);
@@ -76,7 +69,10 @@ export class ToothpickSystem {
         for (const m of mats) {
           if (!m) continue;
           const std = m as THREE.MeshStandardMaterial;
-          if (!std.map) {
+          if (std.map) {
+            std.map.anisotropy = Math.min(4, maxAnisotropy);
+            std.map.needsUpdate = true;
+          } else {
             // Natural warm birch wood tint when toothpick GLB uses flat initialShadingGroup
             std.color.setHex(0xe5c185);
             std.roughness = 0.65;
@@ -88,7 +84,7 @@ export class ToothpickSystem {
     });
 
     // Measure actual world-space vertices to find true principal axis (since GLB may be diagonal/rotated)
-    updateWorldMatricesIterative(raw);
+    raw.updateMatrixWorld(true);
     const box = new THREE.Box3();
     const centroid = new THREE.Vector3();
     let totalVerts = 0;
@@ -189,7 +185,7 @@ export class ToothpickSystem {
       }
     }
 
-    const mesh = cloneObjectHierarchyIterative(this.prototype);
+    const mesh = this.prototype.clone(true);
     mesh.position.copy(origin);
     _lookTarget.copy(origin).add(direction);
     mesh.lookAt(_lookTarget);
@@ -222,7 +218,7 @@ export class ToothpickSystem {
       const startPos = origin.clone().addScaledVector(dir, 0.12);
       const speed = 18 + Math.random() * 16;
 
-      const mesh = cloneObjectHierarchyIterative(this.prototype);
+      const mesh = this.prototype.clone(true);
       mesh.position.copy(startPos);
       _lookTarget.copy(startPos).add(dir);
       mesh.lookAt(_lookTarget);
